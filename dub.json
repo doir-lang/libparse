@@ -1,0 +1,72 @@
+{
+	"name": "libparse",
+	"description": "ECRS-backed lossless CST, committed PEG + Pratt parser, example-based fix-its, and transport-free LSP query layer for -betterC D",
+	"license": "MIT",
+	"targetType": "staticLibrary",
+	"sourcePaths": ["source"],
+	"importPaths": ["source"],
+	"dependencies": {
+		"bc-threads": {
+			"repository": "git+https://github.com/doir-lang/bc-threads.git",
+			"version": "89a3cdfcf551b3f4d5f61fb2d1e5c976591de3e2"
+		},
+		"libfp": {
+			"repository": "git+https://github.com/doir-lang/libfp.git",
+			"version": "4d686a74f49faade799816f3860a41c93d208933"
+		},
+		"libdiagnose": {
+			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
+			"version": "b2c5f42824d361e570db30e4cea04a71732c4b23"
+		},
+		"libecrs": {
+			"repository": "git+https://github.com/doir-lang/libECRS.git",
+			"version": "2deda3938833cece514919d7218191ecfaa7dcc2"
+		}
+	},
+	"subConfigurations": {
+		"bc-threads": "library",
+		"libdiagnose": "library",
+		"libecrs": "library"
+	},
+	"dflags-ldc": ["-betterC", "-checkaction=C"],
+	"dflags-dmd": ["-betterC", "-checkaction=C"],
+	"configurations": [
+		{
+			"name": "library",
+			"targetType": "staticLibrary"
+		},
+		{
+			"name": "capi-static",
+			"targetType": "staticLibrary",
+			"targetPath": "bin",
+			"targetName": "parse"
+		},
+		{
+			"name": "capi-shared",
+			"targetType": "dynamicLibrary",
+			"targetPath": "bin",
+			"targetName": "parse"
+		},
+		{
+			"name": "example",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "parse-example",
+			"mainSourceFile": "examples/example.d",
+			"sourcePaths": ["source", "examples"],
+			"importPaths": ["source", "examples"]
+		},
+		{
+			"name": "unittest",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "parse-tests",
+			"mainSourceFile": "tests/runner.d",
+			"sourcePaths": ["source", "tests"],
+			"importPaths": ["source", "tests"],
+			"stringImportPaths": ["tests/fixtures"],
+			"dflags-ldc": ["-betterC", "-checkaction=C"],
+			"dflags-dmd": ["-betterC", "-checkaction=C"]
+		}
+	]
+}

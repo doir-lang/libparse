@@ -1,0 +1,35 @@
+# DOIR+: ergonomic syntax that tools/doirp.py lowers to DOIR. It extends doir.peg and may only add rules: Identifier, Constant, SourceInfo, Terminator, change_language, _ and wsc come from there.
+# No operators: every operation is a function call (regular, `infix`, or |> pipe).
+plus_program <- _ statement* !.
+
+# Statements: embedded language blocks, declarations (':=' inferred or ':' typed), or bare expressions
+statement <- change_language / declaration / expression_statement
+declaration <- exported? Identifier wsc (inferred / declared) wsc statement_end
+exported <- 'export' !UnicodeIdentifierContinue _
+inferred <- ':=' _ expr
+declared <- ':' _ plus_type (wsc '=' _ expr)?
+expression_statement <- expr wsc statement_end
+statement_end <- (SourceInfo wsc)? (Terminator / &'}') _
+
+# Expressions: optional type annotation over pipes (x |> f(y)) over infix (a `op` b) over calls ([mod] f(x))
+expr <- pipe_expr (wsc ':' _ plus_type)?
+pipe_expr <- infix_expr (wsc pipe)*
+pipe <- '|>' _ call_modifier? Identifier (wsc call_suffix)?
+infix_expr <- call_expr (wsc infix)*
+infix <- '`' wsc Identifier wsc '`' _ call_expr
+call_expr <- call_modifier? primary (wsc call_suffix)*
+call_modifier <- ('flatten' / 'inline' / 'tail') !UnicodeIdentifierContinue _
+call_suffix <- '(' _ (expr _ (',' _ expr _)*)? ')'
+
+# Primaries: inline functions, function types, parenthesized expressions, blocks, constants, or identifiers
+primary <- function_literal / function_type / paren_expr / plus_block / Constant / Identifier
+function_literal <- function_type wsc ('=>' _ expr / '=' _ plus_block)
+paren_expr <- '(' _ expr _ ')'
+plus_block <- '{' _ statement* '}'
+
+# Types: function types, constructed type calls, or names
+plus_type <- function_type / type_call / Identifier
+type_call <- Identifier wsc call_suffix
+function_type <- '(' _ (plus_parameter _ (',' _ plus_parameter _)*)? ')' (wsc '->' _ plus_type)?
+plus_parameter <- Identifier _ ':' _ (deduced / plus_type (wsc '=' _ (Constant / Identifier))?)
+deduced <- 'deduced' !UnicodeIdentifierContinue _ 'type' !UnicodeIdentifierContinue

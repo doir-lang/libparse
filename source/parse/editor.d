@@ -1,0 +1,646 @@
+/// Transport-free LSP query layer and `libdiagnose` integration over ECRS-backed CSTs: diagnostics with quick-fixes, semantic tokens, folding ranges, document symbols, and node-at-offset queries.
+module parse.editor;
+
+static import diagnose.diagnostics;
+static import diagnose.render;
+static import diagnose.source_location;
+static import ecrs.context;
+static import ecrs.registry;
+static import fp.dynarray;
+static import fp.lifecycle;
+static import fp.pointer;
+static import fp.string;
+static import parse.cst;
+static import parse.grammar;
+static import std.typecons;
+
+@nogc nothrow:
+
+
+// --- public types and constants ----------------------------------------------
+
+/// Category of a folding range reported for editor collapse controls.
+enum FoldingKind : ubyte {
+	region, /// Explicit foldable syntax region.
+	comment, /// Multi-line block or line comment.
+	block, /// Multi-line delimited block (`{}`, `()`, `[]`).
+}
+
+/// Category of a document symbol reported for outline views and go-to-symbol.
+enum SymbolKind : ubyte {
+	declaration, /// Named declaration or binding.
+	function_, /// Function declaration.
+	block, /// Named block or scope.
+	item, /// General top-level item.
+}
+
+/// Transport-free semantic highlighting token anchored in UTF-8 bytes and 1-based line/column coordinates.
+struct SemanticToken {
+	size_t startByte = 0; /// Inclusive start byte offset in the document.
+	size_t byteLength = 0; /// Byte length of the highlighted token.
+	size_t line = 1; /// 1-based starting line number.
+	size_t column = 1; /// 1-based starting byte column.
+	parse.grammar.SemanticKind kind = parse.grammar.SemanticKind.none; /// Semantic token classification.
+	uint modifiers = 0; /// Bitmask of language-defined modifiers.
+}
+
+/// Transport-free collapsible source region with 1-based line bounds and byte offsets.
+struct FoldingRange {
+	size_t startLine = 1; /// 1-based first line of the foldable range.
+	size_t endLine = 1; /// 1-based last line of the foldable range (strictly greater than `startLine`).
+	size_t startByte = 0; /// Inclusive start byte offset.
+	size_t endByte = 0; /// Exclusive end byte offset.
+	FoldingKind kind = FoldingKind.block; /// Folding category.
+}
+
+/// Transport-free outline symbol extracted from an ECRS CST.
+struct DocumentSymbol {
+	fp.string.String name; /// Owned display name sliced from the symbol's identifier child.
+	size_t spanStart = 0; /// Inclusive byte offset of the entire declaration.
+	size_t spanEnd = 0; /// Exclusive byte offset of the entire declaration.
+	size_t selectionStart = 0; /// Inclusive byte offset of the symbol's name.
+	size_t selectionEnd = 0; /// Exclusive byte offset of the symbol's name.
+	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity; /// Backing CST entity in the ECRS store.
+	size_t parentIndex = fp.pointer.notFound; /// Index of the enclosing symbol in the returned array, or `notFound`.
+	SymbolKind kind = SymbolKind.declaration; /// Symbol category.
+}
+
+/// Result of querying the deepest CST node at a byte offset.
+struct NodeQueryResult {
+	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity; /// Matched CST entity, or `invalidEntity`.
+	parse.grammar.RuleId ruleId = parse.grammar.invalidRule; /// Rule id of the matched entity, if any.
+	parse.cst.ByteSpan span; /// Half-open byte span of the matched entity.
+	parse.cst.NodeKind kind = parse.cst.NodeKind.rule; /// Node kind.
+}
+
+
+// --- libdiagnose integration -------------------------------------------------
+
+/// Populates `manager` with the document's `DocumentSource` and every ECRS `DiagnosticInfo` entity attached to `root`, translating attached `QuickFix` edits into `diagnose.diagnostics.Diagnostic.Fix` entries.
+///
+/// Params:
+///   manager = Target `libdiagnose` manager.
+///   filename = Display file name registered in `manager`.
+///   store = ECRS store holding the parsed CST and diagnostics.
+///   root = Document root entity inside `store`.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import diagnose.diagnostics;
+/// static import parse.grammar;
+/// static import parse.peg;
+/// static import parse.vm;
+/// parse.grammar.Grammar grammar;
+/// scope(exit) parse.grammar.free(grammar);
+/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- 'ok' !.\n");
+/// scope(exit) parse.peg.free(loaded);
+/// auto compiled = parse.grammar.compileGrammar(grammar);
+/// scope(exit) parse.grammar.free(compiled);
+/// auto parsed = parse.vm.parseDocument(compiled, "bad");
+/// scope(exit) parse.vm.free(parsed);
+/// diagnose.diagnostics.Manager manager;
+/// scope(exit) diagnose.diagnostics.free(manager);
+/// assert(populateDiagnoseManager(manager, "test.doir", parsed.tree.store, parsed.tree.root));
+/// assert(diagnose.diagnostics.hasErrors(manager));
+/// ---
+bool populateDiagnoseManager(ref diagnose.diagnostics.Manager manager, const(char)[] filename, ref const ecrs.context.Context store, ecrs.registry.EntityId root) @trusted {
+	if (root == ecrs.registry.invalidEntity) return true;
+	const source = parse.cst.sourceOf(store, root);
+	if (!diagnose.diagnostics.addSource(manager, filename, source)) return false;
+
+	const diagEntities = parse.cst.diagnosticsOf(store, root);
+	foreach (entity; diagEntities) {
+		const info = ecrs.context.findComponent!(parse.cst.DiagnosticInfo)(store, entity);
+		if (info is null) continue;
+		if (!pushConvertedDiagnostic(manager, filename, *info)) return false;
+	}
+	return true;
+}
+
+/// Renders every ECRS diagnostic attached to `root` through `diagnose.render.render`, returning the formatted UTF-8 text or null on allocation refusal.
+///
+/// Params:
+///   filename = Display file name shown in diagnostic headers.
+///   store = ECRS store holding the parsed CST and diagnostics.
+///   root = Document root entity inside `store`.
+///   config = Formatting options controlling ANSI colors, character set, and tab width.
+///
+/// Returns: Owned rendered `fp.string.String`, or null on refusal.
+///
+/// Examples:
+/// ---
+/// static import diagnose.render;
+/// static import fp.string;
+/// static import parse.grammar;
+/// static import parse.peg;
+/// static import parse.vm;
+/// parse.grammar.Grammar grammar;
+/// scope(exit) parse.grammar.free(grammar);
+/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- 'ok' !.\n");
+/// scope(exit) parse.peg.free(loaded);
+/// auto compiled = parse.grammar.compileGrammar(grammar);
+/// scope(exit) parse.grammar.free(compiled);
+/// auto parsed = parse.vm.parseDocument(compiled, "bad");
+/// scope(exit) parse.vm.free(parsed);
+/// auto rendered = renderDiagnostics("sample.doir", parsed.tree.store, parsed.tree.root, diagnose.render.RenderConfig(4, diagnose.render.ColorMode.plain, diagnose.render.CharSet.ascii));
+/// assert(!rendered.isNull);
+/// scope(exit) fp.string.free(rendered.get);
+/// assert(fp.string.contains(rendered.get, "sample.doir", 0));
+/// ---
+std.typecons.Nullable!(fp.string.String) renderDiagnostics(const(char)[] filename, ref const ecrs.context.Context store, ecrs.registry.EntityId root, diagnose.render.RenderConfig config = diagnose.render.RenderConfig.init) @trusted {
+	diagnose.diagnostics.Manager manager;
+	scope(exit) diagnose.diagnostics.free(manager);
+	if (!populateDiagnoseManager(manager, filename, store, root)) return typeof(return).init;
+	return diagnose.render.render(manager, config);
+}
+
+
+// --- transport-free LSP queries ----------------------------------------------
+
+/// Collects ordered semantic tokens from the ECRS CST rooted at `root` based on rule `SemanticKind` and comment trivia.
+/// Release the returned array with `fp.dynarray.free`.
+///
+/// Params:
+///   grammar = Compiled grammar supplying `SemanticKind` metadata.
+///   store = ECRS store holding the CST.
+///   root = Document root entity.
+///
+/// Returns: Newly allocated `DynamicArray!SemanticToken`.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// static import parse.grammar;
+/// static import parse.peg;
+/// static import parse.vm;
+/// parse.grammar.Grammar grammar;
+/// scope(exit) parse.grammar.free(grammar);
+/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- ident !.\n@token\nident <- [a-z]+\n");
+/// scope(exit) parse.peg.free(loaded);
+/// parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "ident"), parse.grammar.SemanticKind.identifier);
+/// auto compiled = parse.grammar.compileGrammar(grammar);
+/// scope(exit) parse.grammar.free(compiled);
+/// auto parsed = parse.vm.parseDocument(compiled, "alpha");
+/// scope(exit) parse.vm.free(parsed);
+/// auto tokens = collectSemanticTokens(compiled, parsed.tree.store, parsed.tree.root);
+/// scope(exit) fp.dynarray.free(tokens);
+/// assert(fp.dynarray.size(tokens) == 1);
+/// assert(tokens[0].kind == parse.grammar.SemanticKind.identifier);
+/// ---
+fp.dynarray.DynamicArray!SemanticToken collectSemanticTokens(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root) @trusted {
+	fp.dynarray.DynamicArray!SemanticToken tokens;
+	if (root == ecrs.registry.invalidEntity) return tokens;
+	const source = parse.cst.sourceOf(store, root);
+
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
+	scope(exit) fp.dynarray.free(worklist);
+	if (!fp.dynarray.pushBack(worklist, root)) return tokens;
+
+	while (fp.dynarray.size(worklist) > 0) {
+		immutable entity = *fp.dynarray.back(worklist);
+		cast(void) fp.dynarray.removeLast(worklist);
+		immutable node = parse.cst.syntaxNodeOf(store, entity);
+		parse.grammar.SemanticKind kind = parse.grammar.SemanticKind.none;
+		if (node.ruleId < fp.dynarray.size(grammar.rules))
+			kind = grammar.rules[node.ruleId].semanticKind;
+		if (kind != parse.grammar.SemanticKind.none && node.byteLength > 0) {
+			immutable span = parse.cst.spanOf(store, entity);
+			immutable position = diagnose.source_location.lineColumn(source, span.startByte <= source.length ? span.startByte : source.length);
+			if (!fp.dynarray.pushBack(tokens, SemanticToken(span.startByte, node.byteLength, position.line, position.column, kind, 0))) {
+				fp.dynarray.free(tokens);
+				return tokens;
+			}
+			// Leaf semantic tokens suppress descending into internal sub-characters.
+			if (node.kind == parse.cst.NodeKind.token || node.kind == parse.cst.NodeKind.trivia || kind == parse.grammar.SemanticKind.comment || kind == parse.grammar.SemanticKind.string_ || kind == parse.grammar.SemanticKind.number || kind == parse.grammar.SemanticKind.identifier)
+				continue;
+		}
+		const kids = parse.cst.childrenOf(store, entity);
+		foreach_reverse (child; kids)
+			if (!fp.dynarray.pushBack(worklist, child)) {
+				fp.dynarray.free(tokens);
+				return tokens;
+			}
+	}
+	return tokens;
+}
+
+/// Collects multi-line folding ranges for delimited blocks, `RuleRole.foldable` rules, and multi-line comments.
+/// Release the returned array with `fp.dynarray.free`.
+///
+/// Params:
+///   grammar = Compiled grammar supplying delimiter and role metadata.
+///   store = ECRS store holding the CST.
+///   root = Document root entity.
+///
+/// Returns: Newly allocated `DynamicArray!FoldingRange`.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// static import parse.grammar;
+/// static import parse.peg;
+/// static import parse.vm;
+/// parse.grammar.Grammar grammar;
+/// scope(exit) parse.grammar.free(grammar);
+/// auto loaded = parse.peg.parsePegInto(grammar, "@braces\nblock <- '{' [a-z\\n ]* '}' !.\n");
+/// scope(exit) parse.peg.free(loaded);
+/// auto compiled = parse.grammar.compileGrammar(grammar);
+/// scope(exit) parse.grammar.free(compiled);
+/// auto parsed = parse.vm.parseDocument(compiled, "{\n  a\n}");
+/// scope(exit) parse.vm.free(parsed);
+/// auto ranges = collectFoldingRanges(compiled, parsed.tree.store, parsed.tree.root);
+/// scope(exit) fp.dynarray.free(ranges);
+/// assert(fp.dynarray.size(ranges) == 1);
+/// assert(ranges[0].startLine == 1);
+/// assert(ranges[0].endLine == 3);
+/// ---
+fp.dynarray.DynamicArray!FoldingRange collectFoldingRanges(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root) @trusted {
+	fp.dynarray.DynamicArray!FoldingRange ranges;
+	if (root == ecrs.registry.invalidEntity) return ranges;
+	const source = parse.cst.sourceOf(store, root);
+
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
+	scope(exit) fp.dynarray.free(worklist);
+	if (!fp.dynarray.pushBack(worklist, root)) return ranges;
+
+	while (fp.dynarray.size(worklist) > 0) {
+		immutable entity = *fp.dynarray.back(worklist);
+		cast(void) fp.dynarray.removeLast(worklist);
+		immutable node = parse.cst.syntaxNodeOf(store, entity);
+		if (node.ruleId < fp.dynarray.size(grammar.rules) && node.byteLength > 0) {
+			const rule = &grammar.rules[node.ruleId];
+			bool isFoldable = false;
+			FoldingKind foldKind = FoldingKind.block;
+			if (rule.delimiterKind != parse.grammar.DelimiterKind.none) {
+				isFoldable = true;
+				foldKind = FoldingKind.block;
+			} else if (rule.role == parse.grammar.RuleRole.foldable) {
+				isFoldable = true;
+				foldKind = FoldingKind.region;
+			} else if (rule.semanticKind == parse.grammar.SemanticKind.comment) {
+				isFoldable = true;
+				foldKind = FoldingKind.comment;
+			}
+			if (isFoldable) {
+				immutable span = parse.cst.spanOf(store, entity);
+				immutable startPos = diagnose.source_location.lineColumn(source, span.startByte <= source.length ? span.startByte : source.length);
+				immutable endPos = diagnose.source_location.lineColumn(source, span.endByte <= source.length ? span.endByte : source.length);
+				if (endPos.line > startPos.line) {
+					if (!fp.dynarray.pushBack(ranges, FoldingRange(startPos.line, endPos.line, span.startByte, span.endByte, foldKind))) {
+						fp.dynarray.free(ranges);
+						return ranges;
+					}
+				}
+			}
+		}
+		const kids = parse.cst.childrenOf(store, entity);
+		foreach_reverse (child; kids)
+			if (!fp.dynarray.pushBack(worklist, child)) {
+				fp.dynarray.free(ranges);
+				return ranges;
+			}
+	}
+	return ranges;
+}
+
+/// Collects hierarchical document symbols from `RuleRole.symbol` and `TopLevelPolicy.topLevelItem` nodes in the ECRS CST.
+/// Release the returned array with `fp.dynarray.free`.
+///
+/// Params:
+///   grammar = Compiled grammar supplying symbol and semantic metadata.
+///   store = ECRS store holding the CST.
+///   root = Document root entity.
+///
+/// Returns: Newly allocated `DynamicArray!DocumentSymbol`.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// static import fp.string;
+/// static import parse.grammar;
+/// static import parse.peg;
+/// static import parse.vm;
+/// parse.grammar.Grammar grammar;
+/// scope(exit) parse.grammar.free(grammar);
+/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- decl* !.\n@symbol\ndecl <- ident '=' num ';'\n@token\nident <- [a-z]+\n@token\nnum <- [0-9]+\n");
+/// scope(exit) parse.peg.free(loaded);
+/// parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "ident"), parse.grammar.SemanticKind.identifier);
+/// auto compiled = parse.grammar.compileGrammar(grammar);
+/// scope(exit) parse.grammar.free(compiled);
+/// auto parsed = parse.vm.parseDocument(compiled, "alpha=1;beta=2;");
+/// scope(exit) parse.vm.free(parsed);
+/// auto symbols = collectDocumentSymbols(compiled, parsed.tree.store, parsed.tree.root);
+/// scope(exit) fp.dynarray.free(symbols);
+/// assert(fp.dynarray.size(symbols) == 2);
+/// assert(fp.string.equal(symbols[0].name, "alpha"));
+/// assert(fp.string.equal(symbols[1].name, "beta"));
+/// ---
+fp.dynarray.DynamicArray!DocumentSymbol collectDocumentSymbols(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root) @trusted {
+	fp.dynarray.DynamicArray!DocumentSymbol symbols;
+	if (root == ecrs.registry.invalidEntity) return symbols;
+
+	struct VisitFrame {
+		ecrs.registry.EntityId entity;
+		size_t parentSymbol;
+	}
+	fp.dynarray.DynamicArray!VisitFrame worklist;
+	scope(exit) fp.dynarray.free(worklist);
+	if (!fp.dynarray.pushBack(worklist, VisitFrame(root, fp.pointer.notFound))) return symbols;
+
+	while (fp.dynarray.size(worklist) > 0) {
+		immutable frame = *fp.dynarray.back(worklist);
+		cast(void) fp.dynarray.removeLast(worklist);
+		immutable node = parse.cst.syntaxNodeOf(store, frame.entity);
+		size_t currentParent = frame.parentSymbol;
+		if (node.ruleId < fp.dynarray.size(grammar.rules) && node.byteLength > 0) {
+			const rule = &grammar.rules[node.ruleId];
+			if (rule.role == parse.grammar.RuleRole.symbol || rule.topLevel == parse.grammar.TopLevelPolicy.topLevelItem) {
+				immutable nameEntity = findFirstIdentifierChild(grammar, store, frame.entity);
+				if (nameEntity != ecrs.registry.invalidEntity) {
+					const nameText = parse.cst.textOf(store, root, nameEntity);
+					if (nameText.length > 0) {
+						immutable fullSpan = parse.cst.spanOf(store, frame.entity);
+						immutable nameSpan = parse.cst.spanOf(store, nameEntity);
+						DocumentSymbol symbol;
+						std.typecons.Nullable!(fp.string.String) copied;
+						copied = fp.string.clone(nameText);
+						if (copied.isNull) {
+							fp.dynarray.free(symbols);
+							return symbols;
+						}
+						symbol.name = copied.get;
+						symbol.spanStart = fullSpan.startByte;
+						symbol.spanEnd = fullSpan.endByte;
+						symbol.selectionStart = nameSpan.startByte;
+						symbol.selectionEnd = nameSpan.endByte;
+						symbol.entity = frame.entity;
+						symbol.parentIndex = frame.parentSymbol;
+						symbol.kind = SymbolKind.declaration;
+						if (!fp.dynarray.pushBack(symbols, symbol)) {
+							fp.dynarray.free(symbols);
+							return symbols;
+						}
+						currentParent = fp.dynarray.size(symbols) - 1;
+					}
+				}
+			}
+		}
+		const kids = parse.cst.childrenOf(store, frame.entity);
+		foreach_reverse (child; kids)
+			if (!fp.dynarray.pushBack(worklist, VisitFrame(child, currentParent))) {
+				fp.dynarray.free(symbols);
+				return symbols;
+			}
+	}
+	return symbols;
+}
+
+/// Returns metadata for the deepest CST entity containing `byteOffset`.
+///
+/// Params:
+///   store = ECRS store holding the CST.
+///   root = Document root entity.
+///   byteOffset = Target UTF-8 byte offset.
+///
+/// Returns: `NodeQueryResult` describing the matched CST node.
+///
+/// Examples:
+/// ---
+/// static import parse.grammar;
+/// static import parse.peg;
+/// static import parse.vm;
+/// parse.grammar.Grammar grammar;
+/// scope(exit) parse.grammar.free(grammar);
+/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- 'ab' 'cd' !.\n");
+/// scope(exit) parse.peg.free(loaded);
+/// auto compiled = parse.grammar.compileGrammar(grammar);
+/// scope(exit) parse.grammar.free(compiled);
+/// auto parsed = parse.vm.parseDocument(compiled, "abcd");
+/// scope(exit) parse.vm.free(parsed);
+/// immutable hit = queryNodeAtOffset(parsed.tree.store, parsed.tree.root, 3);
+/// assert(hit.entity != ecrs.registry.invalidEntity);
+/// assert(hit.span.startByte <= 3);
+/// assert(hit.span.endByte >= 3);
+/// ---
+NodeQueryResult queryNodeAtOffset(ref const ecrs.context.Context store, ecrs.registry.EntityId root, size_t byteOffset) {
+	immutable entity = parse.cst.nodeAtOffset(store, root, byteOffset);
+	if (entity == ecrs.registry.invalidEntity) return NodeQueryResult.init;
+	immutable node = parse.cst.syntaxNodeOf(store, entity);
+	return NodeQueryResult(entity, node.ruleId, parse.cst.spanOf(store, entity), node.kind);
+}
+
+/// Collects the full ancestor chain from the deepest CST node at `byteOffset` up to `root`.
+/// Release the returned array with `fp.dynarray.free`.
+///
+/// Params:
+///   store = ECRS store holding the CST.
+///   root = Document root entity.
+///   byteOffset = Target UTF-8 byte offset.
+///
+/// Returns: Newly allocated `DynamicArray!NodeQueryResult`, ordered deepest-first.
+///
+/// Examples:
+/// ---
+/// static import fp.dynarray;
+/// static import parse.grammar;
+/// static import parse.peg;
+/// static import parse.vm;
+/// parse.grammar.Grammar grammar;
+/// scope(exit) parse.grammar.free(grammar);
+/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- item !.\nitem <- 'ok'\n");
+/// scope(exit) parse.peg.free(loaded);
+/// auto compiled = parse.grammar.compileGrammar(grammar);
+/// scope(exit) parse.grammar.free(compiled);
+/// auto parsed = parse.vm.parseDocument(compiled, "ok");
+/// scope(exit) parse.vm.free(parsed);
+/// auto chain = collectAncestorsAtOffset(parsed.tree.store, parsed.tree.root, 1);
+/// scope(exit) fp.dynarray.free(chain);
+/// assert(fp.dynarray.size(chain) >= 2);
+/// assert(chain[fp.dynarray.size(chain) - 1].entity == parsed.tree.root);
+/// ---
+fp.dynarray.DynamicArray!NodeQueryResult collectAncestorsAtOffset(ref const ecrs.context.Context store, ecrs.registry.EntityId root, size_t byteOffset) @trusted {
+	fp.dynarray.DynamicArray!NodeQueryResult chain;
+	ecrs.registry.EntityId current = parse.cst.nodeAtOffset(store, root, byteOffset);
+	foreach (step; 0 .. parse.cst.maxCstDepth) {
+		if (current == ecrs.registry.invalidEntity) break;
+		immutable node = parse.cst.syntaxNodeOf(store, current);
+		if (!fp.dynarray.pushBack(chain, NodeQueryResult(current, node.ruleId, parse.cst.spanOf(store, current), node.kind))) {
+			fp.dynarray.free(chain);
+			return chain;
+		}
+		if (current == root) break;
+		current = parse.cst.parentOf(store, current);
+	}
+	return chain;
+}
+
+
+// --- helpers -----------------------------------------------------------------
+
+private diagnose.diagnostics.Kind mapSeverity(parse.cst.DiagnosticSeverity severity) {
+	final switch (severity) {
+		case parse.cst.DiagnosticSeverity.info:
+			return diagnose.diagnostics.Kind.info;
+		case parse.cst.DiagnosticSeverity.warning:
+			return diagnose.diagnostics.Kind.warning;
+		case parse.cst.DiagnosticSeverity.error:
+			return diagnose.diagnostics.Kind.error;
+	}
+}
+
+private bool pushConvertedDiagnostic(ref diagnose.diagnostics.Manager manager, const(char)[] filename, ref const parse.cst.DiagnosticInfo info) @trusted {
+	diagnose.diagnostics.Diagnostic diagnostic;
+	diagnostic.kind = mapSeverity(info.severity);
+	diagnostic.code = fp.string.slice(info.code);
+	diagnostic.location = diagnose.source_location.Location(diagnose.source_location.ByteRange(filename, info.startByte, info.endByte));
+
+	std.typecons.Nullable!(fp.string.String) headline;
+	headline = fp.string.clone(fp.string.size(info.message) > 0 ? fp.string.slice(info.message) : "syntax error");
+	if (headline.isNull) return false;
+	diagnostic.message = headline.get;
+
+	std.typecons.Nullable!(fp.string.String) label;
+	label = fp.string.clone(fp.string.size(info.expected) > 0 ? fp.string.slice(info.expected) : fp.string.slice(diagnostic.message));
+	if (label.isNull) {
+		diagnose.diagnostics.free(diagnostic);
+		return false;
+	}
+	diagnose.diagnostics.Diagnostic.Annotation annotation;
+	annotation.range = diagnose.source_location.Location(diagnose.source_location.ByteRange(filename, info.startByte, info.endByte));
+	annotation.color = diagnose.diagnostics.Ansi.red;
+	annotation.message = label.get;
+	if (!fp.dynarray.pushBack(diagnostic.annotations, annotation)) {
+		diagnose.diagnostics.free(diagnostic);
+		return false;
+	}
+
+	foreach (i; 0 .. fp.dynarray.size(info.fixes)) {
+		const fix = &info.fixes[i];
+		foreach (j; 0 .. fp.dynarray.size(fix.edits)) {
+			const edit = &fix.edits[j];
+			std.typecons.Nullable!(fp.string.String) titleCopy;
+			titleCopy = fp.string.clone(fix.title);
+			std.typecons.Nullable!(fp.string.String) replCopy;
+			replCopy = fp.string.clone(edit.replacement);
+			if (titleCopy.isNull || replCopy.isNull) {
+				if (!titleCopy.isNull) fp.string.free(titleCopy.get);
+				if (!replCopy.isNull) fp.string.free(replCopy.get);
+				diagnose.diagnostics.free(diagnostic);
+				return false;
+			}
+			diagnose.diagnostics.Diagnostic.Fix converted;
+			converted.range = diagnose.source_location.Location(diagnose.source_location.ByteRange(filename, edit.startByte, edit.endByte));
+			converted.title = titleCopy.get;
+			converted.replacement = replCopy.get;
+			converted.preferred = fix.preferred;
+			if (!fp.dynarray.pushBack(diagnostic.fixes, converted)) {
+				diagnose.diagnostics.free(diagnostic);
+				return false;
+			}
+		}
+	}
+	return diagnose.diagnostics.push(manager, diagnostic) !is null;
+}
+
+private ecrs.registry.EntityId findFirstIdentifierChild(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root) @trusted {
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
+	scope(exit) fp.dynarray.free(worklist);
+	const rootKids = parse.cst.childrenOf(store, root);
+	foreach_reverse (child; rootKids)
+		if (!fp.dynarray.pushBack(worklist, child)) return ecrs.registry.invalidEntity;
+
+	while (fp.dynarray.size(worklist) > 0) {
+		immutable entity = *fp.dynarray.back(worklist);
+		cast(void) fp.dynarray.removeLast(worklist);
+		immutable node = parse.cst.syntaxNodeOf(store, entity);
+		if (node.ruleId < fp.dynarray.size(grammar.rules)) {
+			const rule = &grammar.rules[node.ruleId];
+			if (rule.semanticKind == parse.grammar.SemanticKind.identifier) return entity;
+			// Do not steal an identifier from a nested symbol declaration.
+			if (rule.role == parse.grammar.RuleRole.symbol || rule.topLevel == parse.grammar.TopLevelPolicy.topLevelItem)
+				continue;
+		}
+		const kids = parse.cst.childrenOf(store, entity);
+		foreach_reverse (child; kids)
+			if (!fp.dynarray.pushBack(worklist, child)) return ecrs.registry.invalidEntity;
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+
+// --- tests -------------------------------------------------------------------
+
+version(unittest) {
+	static import parse.fixit;
+	static import parse.peg;
+	static import parse.vm;
+}
+
+@system unittest {
+	// Full editor query layer over a real DOIR document: semantic tokens, folding ranges, document symbols, node-at-offset, and libdiagnose rendering.
+	static immutable string doirPeg = import("doir.peg");
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, doirPeg);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "doir.peg loads");
+
+	parse.grammar.setRuleTopLevel(grammar, parse.grammar.findRule(grammar, "assignment"), parse.grammar.TopLevelPolicy.topLevelItem);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "assignment"), parse.grammar.RuleRole.symbol);
+	parse.grammar.setRuleDelimiter(grammar, parse.grammar.findRule(grammar, "Block"), parse.grammar.DelimiterKind.braces);
+	parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "Identifier"), parse.grammar.SemanticKind.identifier);
+	parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "Constant"), parse.grammar.SemanticKind.number);
+	parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "LongComment"), parse.grammar.SemanticKind.comment);
+	parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "LineComment"), parse.grammar.SemanticKind.comment);
+
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "annotated DOIR grammar compiles");
+
+	static immutable string source = "/* file header\n   line 2 */\nmain : (v: std.u8) -> std.u8 = {\n\tinner : std.u8 = 7\n}\n";
+	auto parsed = parse.vm.parseDocument(compiled, source);
+	scope(exit) parse.vm.free(parsed);
+	assert(parsed.ok, "DOIR document parses cleanly");
+
+	auto tokens = collectSemanticTokens(compiled, parsed.tree.store, parsed.tree.root);
+	scope(exit) fp.dynarray.free(tokens);
+	assert(fp.dynarray.size(tokens) >= 4, "semantic tokens cover comments, identifiers, and constants");
+	assert(tokens[0].kind == parse.grammar.SemanticKind.comment, "first semantic token is block comment");
+
+	auto folds = collectFoldingRanges(compiled, parsed.tree.store, parsed.tree.root);
+	scope(exit) fp.dynarray.free(folds);
+	assert(fp.dynarray.size(folds) == 2, "folding ranges cover multi-line comment and block");
+	assert(folds[0].kind == FoldingKind.comment, "first fold is multi-line comment");
+	assert(folds[1].kind == FoldingKind.block, "second fold is brace block");
+
+	auto symbols = collectDocumentSymbols(compiled, parsed.tree.store, parsed.tree.root);
+	scope(exit) fp.dynarray.free(symbols);
+	assert(fp.dynarray.size(symbols) == 2, "both outer `main` and inner `inner` symbols discovered");
+	assert(fp.string.equal(symbols[0].name, "main"), "outer symbol named `main`");
+	assert(fp.string.equal(symbols[1].name, "inner"), "inner symbol named `inner`");
+	assert(symbols[1].parentIndex == 0, "inner symbol nests under outer symbol");
+
+	immutable innerPos = fp.string.find(source, "inner", 0);
+	auto chain = collectAncestorsAtOffset(parsed.tree.store, parsed.tree.root, innerPos + 1);
+	scope(exit) fp.dynarray.free(chain);
+	assert(fp.dynarray.size(chain) >= 3, "node-at-offset ancestor chain reaches from leaf up to root");
+	assert(chain[fp.dynarray.size(chain) - 1].entity == parsed.tree.root, "ancestor chain terminates at document root");
+
+	// Render a fix-it diagnostic through libdiagnose cleanly.
+	parse.fixit.FixitSet set;
+	scope(exit) parse.fixit.free(set);
+	immutable example = parse.fixit.addExample(set, "D001", "DOIR declarations require `: Type`", "Insert `: _`", "$name:Identifier = $value:Constant", "$name : _ = $value");
+	assert(parse.fixit.addSampleBinding(set, example, "name", "x"), "bind name");
+	assert(parse.fixit.addSampleBinding(set, example, "value", "1"), "bind value");
+	auto table = parse.fixit.compileFixits(compiled, set);
+	scope(exit) parse.fixit.free(table);
+	auto broken = parse.fixit.parseWithFixits(compiled, table, "x = 1");
+	scope(exit) parse.vm.free(broken);
+	auto rendered = renderDiagnostics("broken.doir", broken.tree.store, broken.tree.root, diagnose.render.RenderConfig(4, diagnose.render.ColorMode.plain, diagnose.render.CharSet.ascii));
+	assert(!rendered.isNull, "libdiagnose renders ECRS diagnostic");
+	scope(exit) fp.string.free(rendered.get);
+	assert(fp.string.contains(rendered.get, "D001", 0), "rendered output includes diagnostic code");
+	assert(fp.string.contains(rendered.get, "broken.doir", 0), "rendered output includes filename");
+}

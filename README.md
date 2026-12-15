@@ -1,0 +1,40 @@
+# libparse
+
+Reusable, LSP-first, early-error-recovery parsing library for `-betterC` D (LDC), storing parsed CSTs, source text, diagnostics, and quick-fixes directly in `libECRS` (`ecrs.context.Context`).
+
+## Modules
+
+- `parse.grammar`: Committed/predictive PEG + Pratt precedence-climbing IR, lexical hook callbacks, static grammar checks (`FIRST`/`FOLLOW` sets, disjoint predictive dispatch, prefix-shadowing, unreachable-alternative, uncommitted-keyword, and left-recursion diagnostics), and bytecode compiler.
+- `parse.peg`: Self-contained `.peg` grammar loader supporting Unicode character classes, grammar extension merging, cut (`^`), labeled cut (`^label`), recovery (`~label(...)`), and rule metadata annotations.
+- `parse.cst`: ECRS-backed lossless Green/Red CST (`SyntaxNode`, `Children`, `Parent`, `ByteOffset`, `DocumentSource`, `DiagnosticInfo`, `DocumentDiagnostics`), `ecrs.tree.View` integration, verbatim round-trip printing, and balanced-delimiter / top-level incremental anchor replacement.
+- `parse.vm`: Parsing-machine bytecode VM with cut/commit, labeled failure recovery preserving partial CST nodes, built-in Pratt precedence climbing, lexical hooks, bounded 1-2 token automatic typo repair, and ECRS incremental reparsing.
+- `parse.fixit`: Example-based `bad` -> `good` diagnostics and quick-fixes with Tier-1 failure fingerprints, Tier-2 failure-only error productions capturing metavariable subtrees and splicing verbatim spans/trivia, and build-time self-verification with collision detection.
+- `parse.editor`: Transport-free LSP query layer (semantic tokens, folding ranges, document symbols, node-at-offset) and `libdiagnose` Ariadne rendering.
+- `parse.capi` + `include/libparse.h`: Thin C99 embedding ABI for `DOIR`, `.doir` libraries, `creek`, and C/C++ callers.
+
+## Example
+
+```d
+parse.grammar.Grammar grammar;
+scope(exit) parse.grammar.free(grammar);
+auto loaded = parse.peg.parsePegInto(grammar, "prog <- 'hello' ' ' [a-z]+ !.\n");
+scope(exit) parse.peg.free(loaded);
+assert(loaded.ok);
+auto compiled = parse.grammar.compileGrammar(grammar);
+scope(exit) parse.grammar.free(compiled);
+assert(compiled.ok);
+auto parsed = parse.vm.parseDocument(compiled, "hello world");
+scope(exit) parse.vm.free(parsed);
+assert(parsed.ok);
+```
+
+## Testing
+
+```sh
+dub test --compiler=ldc2
+python3 tools/doctest.py
+python3 tools/lint.py
+python3 tools/coverage.py
+python3 tools/wasi.py --node --single-threaded
+python3 tools/wasi.py --node
+```

@@ -1,0 +1,15 @@
+.dub/
+dub.selections.json
+*.o
+*.obj
+*.lst
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+parse-test*
+parse-example*
+bin/
+__pycache__/
+*.pyc
