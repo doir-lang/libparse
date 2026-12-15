@@ -1,10 +1,11 @@
 /// Self-hosted PEG grammar loader built directly on `libparse`: parses `.peg` text into an ECRS CST using `parse.vm` and lowers the ECRS CST into a `parse.grammar.Grammar`.
-/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@trivia`, `@token`, `@inline`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`, `@pratt`, `@extend(...)`), inline Pratt precedence tiers and arms, and trailing verbatim inline `{ ... }` action blocks.
+/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@trivia`, `@token`, `@inline`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`, `@pratt`, `@extend(...)`), inline Pratt precedence tiers and arms, declarative `@fixit` blocks, and trailing verbatim inline `{ ... }` action blocks.
 module parse.peg;
 
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
+static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.ascii;
@@ -32,6 +33,7 @@ struct PegLoadResult {
 	fp.string.String errorMessage; /// Owned error message when `ok` is false.
 	size_t errorOffset = 0; /// Byte offset in the PEG source where an error occurred.
 	size_t rulesLoaded = 0; /// Number of rule definitions loaded from this source.
+	size_t fixitsLoaded = 0; /// Number of `@fixit` declarations loaded from this source.
 	bool ok = false; /// True if the PEG source parsed and lowered cleanly.
 }
 
@@ -210,12 +212,16 @@ PegLoadResult lowerPegCst(ref parse.grammar.Grammar grammar, ref const parse.gra
 	const kids = parse.cst.childrenOf(store, root);
 	foreach (child; kids) {
 		immutable node = parse.cst.syntaxNodeOf(store, child);
-		if (node.ruleId != lower.ids.ruleDef) continue;
-		if (!lowerRuleDef(lower, child, result)) return result;
-		result.rulesLoaded += 1;
+		if (node.ruleId == lower.ids.ruleDef) {
+			if (!lowerRuleDef(lower, child, result)) return result;
+			result.rulesLoaded += 1;
+		} else if (lower.ids.fixitDef != parse.grammar.invalidRule && node.ruleId == lower.ids.fixitDef) {
+			if (!lowerFixitDef(lower, child, result)) return result;
+			result.fixitsLoaded += 1;
+		}
 	}
-	if (result.rulesLoaded == 0) {
-		setLoadError(result, 0, "PEG source defines no rules");
+	if (result.rulesLoaded == 0 && result.fixitsLoaded == 0) {
+		setLoadError(result, 0, "PEG source defines no rules or fix-its");
 		return result;
 	}
 	result.ok = !lower.failed;
@@ -230,6 +236,14 @@ PegLoadResult lowerPegCst(ref parse.grammar.Grammar grammar, ref const parse.gra
 private struct MetaRuleIds {
 	parse.grammar.RuleId grammar = parse.grammar.invalidRule;
 	parse.grammar.RuleId ruleDef = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixitDef = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixitHeader = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixitField = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixitSampleField = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixitSample = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixitKeyValue = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixitKey = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixitValue = parse.grammar.invalidRule;
 	parse.grammar.RuleId attribute = parse.grammar.invalidRule;
 	parse.grammar.RuleId attrArgs = parse.grammar.invalidRule;
 	parse.grammar.RuleId attrItem = parse.grammar.invalidRule;
@@ -280,6 +294,14 @@ private MetaRuleIds allocateMetaRuleIds(ref parse.grammar.Grammar meta) {
 	MetaRuleIds ids;
 	ids.grammar = parse.grammar.addRule(meta, "Grammar");
 	ids.ruleDef = parse.grammar.addRule(meta, "RuleDef");
+	ids.fixitDef = parse.grammar.addRule(meta, "FixitDef");
+	ids.fixitHeader = parse.grammar.addRule(meta, "FixitHeader");
+	ids.fixitField = parse.grammar.addRule(meta, "FixitField");
+	ids.fixitSampleField = parse.grammar.addRule(meta, "FixitSampleField");
+	ids.fixitSample = parse.grammar.addRule(meta, "FixitSample");
+	ids.fixitKeyValue = parse.grammar.addRule(meta, "FixitKeyValue");
+	ids.fixitKey = parse.grammar.addRule(meta, "FixitKey");
+	ids.fixitValue = parse.grammar.addRule(meta, "FixitValue");
 	ids.attribute = parse.grammar.addRule(meta, "Attribute");
 	ids.attrArgs = parse.grammar.addRule(meta, "AttrArgs");
 	ids.attrItem = parse.grammar.addRule(meta, "AttrItem");
@@ -331,6 +353,14 @@ private MetaRuleIds resolveMetaIds(ref const parse.grammar.CompiledGrammar meta)
 	MetaRuleIds ids;
 	ids.grammar = parse.grammar.findCompiledRule(meta, "Grammar");
 	ids.ruleDef = parse.grammar.findCompiledRule(meta, "RuleDef");
+	ids.fixitDef = parse.grammar.findCompiledRule(meta, "FixitDef");
+	ids.fixitHeader = parse.grammar.findCompiledRule(meta, "FixitHeader");
+	ids.fixitField = parse.grammar.findCompiledRule(meta, "FixitField");
+	ids.fixitSampleField = parse.grammar.findCompiledRule(meta, "FixitSampleField");
+	ids.fixitSample = parse.grammar.findCompiledRule(meta, "FixitSample");
+	ids.fixitKeyValue = parse.grammar.findCompiledRule(meta, "FixitKeyValue");
+	ids.fixitKey = parse.grammar.findCompiledRule(meta, "FixitKey");
+	ids.fixitValue = parse.grammar.findCompiledRule(meta, "FixitValue");
 	ids.attribute = parse.grammar.findCompiledRule(meta, "Attribute");
 	ids.attrArgs = parse.grammar.findCompiledRule(meta, "AttrArgs");
 	ids.attrItem = parse.grammar.findCompiledRule(meta, "AttrItem");
@@ -434,6 +464,7 @@ private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds 
 		return false;
 	parse.grammar.setRuleBody(meta, ids.ident, identExpr);
 	parse.grammar.setRuleBody(meta, ids.attrName, identExpr);
+	parse.grammar.setRuleBody(meta, ids.fixitKey, identExpr);
 	parse.grammar.setRuleBody(meta, ids.attrKey, identExpr);
 	parse.grammar.setRuleBody(meta, ids.attrValue, attrValueExpr);
 	parse.grammar.setRuleBody(meta, ids.tierName, identExpr);
@@ -483,8 +514,10 @@ private bool defineMetaSyntaxRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 	immutable ws = parse.grammar.exprRuleRef(meta, ids.spacing);
 	immutable eof = parse.grammar.exprNot(meta, parse.grammar.exprAnyChar(meta));
 
-	if (!setRuleSeq(meta, ids.grammar, [ws, parse.grammar.exprOneOrMore(meta, parse.grammar.exprRuleRef(meta, ids.ruleDef)), eof])) return false;
+	immutable topItem = choiceOf(meta, [parse.grammar.exprRuleRef(meta, ids.fixitDef), parse.grammar.exprRuleRef(meta, ids.ruleDef)]);
+	if (!setRuleSeq(meta, ids.grammar, [ws, parse.grammar.exprOneOrMore(meta, topItem), eof])) return false;
 	if (!setRuleSeq(meta, ids.ruleDef, [parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.attribute)), parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "<-"), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.actionBlock)), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.prattItem))])) return false;
+	if (!defineMetaFixitRules(meta, ids, ws)) return false;
 	if (!setRuleSeq(meta, ids.attribute, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprRuleRef(meta, ids.attrName), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.attrArgs)), ws])) return false;
 	if (!defineMetaPrattRules(meta, ids, ws)) return false;
 	if (!defineMetaActionRules(meta, ids, ws)) return false;
@@ -501,6 +534,75 @@ private bool defineMetaSyntaxRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 	if (!setRuleChoice(meta, ids.ruleHeader, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprLiteral(meta, "--"), parse.grammar.exprLiteral(meta, "|"), headerRule])) return false;
 
 	return defineMetaExpressionRules(meta, ids, ws);
+}
+
+private bool defineMetaFixitRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
+	static immutable uint[2][4] identContinue = [['0', '9'], ['A', 'Z'], ['_', '_'], ['a', 'z']];
+	immutable notIdentContinue = parse.grammar.exprNot(meta, parse.grammar.exprCharClass(meta, identContinue[]));
+	if (notIdentContinue == parse.grammar.invalidExpr) return false;
+
+	if (!setRuleSeq(meta, ids.fixitDef, [
+		parse.grammar.exprLiteral(meta, "@fixit"),
+		notIdentContinue,
+		ws,
+		parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.fixitHeader)),
+		parse.grammar.exprLiteral(meta, "{"),
+		ws,
+		parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.fixitField)),
+		parse.grammar.exprLiteral(meta, "}"),
+		ws,
+	])) return false;
+	if (!setRuleSeq(meta, ids.fixitHeader, [
+		parse.grammar.exprLiteral(meta, "("),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.fixitValue),
+		ws,
+		parse.grammar.exprLiteral(meta, ")"),
+		ws,
+	])) return false;
+	immutable fieldBody = choiceOf(meta, [
+		parse.grammar.exprRuleRef(meta, ids.fixitSampleField),
+		parse.grammar.exprRuleRef(meta, ids.fixitKeyValue),
+	]);
+	immutable fieldSeparator = parse.grammar.exprOptional(meta, choiceOf(meta, [
+		parse.grammar.exprLiteral(meta, ","),
+		parse.grammar.exprLiteral(meta, ";"),
+	]));
+	if (!setRuleSeq(meta, ids.fixitField, [fieldBody, fieldSeparator, ws])) return false;
+	immutable sampleTail = seqOf(meta, [
+		parse.grammar.exprLiteral(meta, ","),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.fixitSample),
+	]);
+	if (!setRuleSeq(meta, ids.fixitSampleField, [
+		parse.grammar.exprLiteral(meta, "sample"),
+		notIdentContinue,
+		ws,
+		parse.grammar.exprLiteral(meta, ":"),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.fixitSample),
+		parse.grammar.exprZeroOrMore(meta, sampleTail),
+	])) return false;
+	if (!setRuleSeq(meta, ids.fixitSample, [
+		parse.grammar.exprRuleRef(meta, ids.ident),
+		ws,
+		parse.grammar.exprLiteral(meta, "="),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.stringLit),
+		ws,
+	])) return false;
+	if (!setRuleSeq(meta, ids.fixitKeyValue, [
+		parse.grammar.exprRuleRef(meta, ids.fixitKey),
+		ws,
+		parse.grammar.exprLiteral(meta, ":"),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.fixitValue),
+		ws,
+	])) return false;
+	return setRuleChoice(meta, ids.fixitValue, [
+		parse.grammar.exprRuleRef(meta, ids.stringLit),
+		parse.grammar.exprRuleRef(meta, ids.attrValue),
+	]);
 }
 
 private bool defineMetaPrattRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
@@ -588,6 +690,9 @@ private bool defineMetaActionRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 private void configureMetaAnnotations(ref parse.grammar.Grammar meta, MetaRuleIds ids) {
 	parse.grammar.setRuleTopLevel(meta, ids.ruleDef, parse.grammar.TopLevelPolicy.topLevelItem);
 	parse.grammar.setRuleRole(meta, ids.ruleDef, parse.grammar.RuleRole.symbol);
+	parse.grammar.setRuleTopLevel(meta, ids.fixitDef, parse.grammar.TopLevelPolicy.topLevelItem);
+	parse.grammar.setRuleDelimiter(meta, ids.fixitDef, parse.grammar.DelimiterKind.braces);
+	parse.grammar.setRuleDelimiter(meta, ids.fixitHeader, parse.grammar.DelimiterKind.parens);
 	parse.grammar.setRuleDelimiter(meta, ids.attrArgs, parse.grammar.DelimiterKind.parens);
 	parse.grammar.setRuleDelimiter(meta, ids.actionBlock, parse.grammar.DelimiterKind.braces);
 	parse.grammar.setRuleDelimiter(meta, ids.actionNested, parse.grammar.DelimiterKind.braces);
@@ -601,6 +706,8 @@ private void configureMetaAnnotations(ref parse.grammar.Grammar meta, MetaRuleId
 	parse.grammar.setRuleSemantic(meta, ids.ident, parse.grammar.SemanticKind.identifier);
 	parse.grammar.setRuleRole(meta, ids.attrName, parse.grammar.RuleRole.token);
 	parse.grammar.setRuleSemantic(meta, ids.attrName, parse.grammar.SemanticKind.keyword);
+	parse.grammar.setRuleRole(meta, ids.fixitKey, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.fixitKey, parse.grammar.SemanticKind.keyword);
 	parse.grammar.setRuleRole(meta, ids.attrKey, parse.grammar.RuleRole.token);
 	parse.grammar.setRuleSemantic(meta, ids.attrKey, parse.grammar.SemanticKind.identifier);
 	parse.grammar.setRuleRole(meta, ids.attrValue, parse.grammar.RuleRole.token);
@@ -854,6 +961,10 @@ private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrE
 	}
 	if (tag == "pratt") return applyPrattAttribute(lower, offset, arguments[0 .. argCount], attributes, result);
 	if (tag == "extend") return applyExtendAttribute(lower, offset, arguments[0 .. argCount], attributes, result);
+	if (tag == "fixit") {
+		failLower(lower, result, offset, "`@fixit` requires a `{ ... }` body and stands alone rather than annotating a rule");
+		return false;
+	}
 	if (argCount > 0) {
 		failLower(lower, result, offset, "unexpected argument on zero-argument rule annotation");
 		return false;
@@ -1009,6 +1120,201 @@ private bool lowerPrattRule(ref LowerContext lower, parse.grammar.RuleId ruleId,
 		immutable armEntity = findChildByRule(*lower.store, child, lower.ids.prattArm);
 		if (armEntity != ecrs.registry.invalidEntity) {
 			if (!lowerPrattArm(lower, ruleId, prattId, armEntity, currentTier, result)) return false;
+		}
+	}
+	return true;
+}
+
+private struct PendingFixit {
+	fp.string.String code;
+	fp.string.String badTemplate;
+	fp.string.String goodTemplate;
+	fp.string.String message;
+	fp.string.String fixTitle;
+	fp.dynarray.DynamicArray!(parse.grammar.MetaSample) samples;
+	parse.grammar.FixitTier tier = parse.grammar.FixitTier.automatic;
+	bool hasCode = false;
+	bool hasBad = false;
+	bool hasGood = false;
+	bool hasMessage = false;
+	bool hasTitle = false;
+	bool hasTier = false;
+}
+
+private bool parseFixitTierName(const(char)[] value, ref parse.grammar.FixitTier tier) {
+	if (value == "auto" || value == "automatic") tier = parse.grammar.FixitTier.automatic;
+	else if (value == "fingerprint") tier = parse.grammar.FixitTier.fingerprint;
+	else if (value == "errorProduction") tier = parse.grammar.FixitTier.errorProduction;
+	else return false;
+	return true;
+}
+
+private struct FixitValueResult {
+	bool ok = false;
+	bool wasString = false;
+}
+
+private FixitValueResult lowerFixitValue(ref LowerContext lower, ecrs.registry.EntityId valueEntity, ref fp.string.String output, ref PegLoadResult result) @trusted {
+	size_t tokenOffset = 0;
+	const rawString = directTokenText(lower, valueEntity, lower.ids.stringLit, tokenOffset);
+	if (rawString.length > 0) {
+		immutable ok = decodeStringLiteral(lower, rawString, tokenOffset, output, result);
+		return FixitValueResult(ok, true);
+	}
+	const bareValue = directTokenText(lower, valueEntity, lower.ids.attrValue, tokenOffset);
+	if (bareValue.length == 0) {
+		failLower(lower, result, parse.cst.spanOf(*lower.store, valueEntity).startByte, "missing value in `@fixit` field");
+		return FixitValueResult.init;
+	}
+	if (!fp.string.append(output, bareValue)) {
+		failLower(lower, result, tokenOffset, "allocation refused");
+		return FixitValueResult.init;
+	}
+	return FixitValueResult(true, false);
+}
+
+private bool assignFixitStringField(ref LowerContext lower, size_t offset, bool wasString, ref fp.string.String decoded, ref fp.string.String target, ref bool present, bool allowEmpty, ref PegLoadResult result) {
+	if (!wasString) {
+		failLower(lower, result, offset, "expected quoted string literal in `@fixit` field");
+		return false;
+	}
+	if (present) {
+		failLower(lower, result, offset, "duplicate field in `@fixit` block");
+		return false;
+	}
+	if (!allowEmpty && fp.string.size(decoded) == 0) {
+		failLower(lower, result, offset, "`@fixit` string field must not be empty");
+		return false;
+	}
+	target = decoded;
+	decoded = fp.string.String.init;
+	present = true;
+	return true;
+}
+
+private bool lowerFixitSampleField(ref LowerContext lower, ecrs.registry.EntityId sampleFieldEntity, ref PendingFixit pending, ref PegLoadResult result) @trusted {
+	foreach (child; parse.cst.childrenOf(*lower.store, sampleFieldEntity)) {
+		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.fixitSample) continue;
+		size_t nameOffset = 0;
+		const varName = directTokenText(lower, child, lower.ids.ident, nameOffset);
+		size_t stringOffset = 0;
+		const rawSample = directTokenText(lower, child, lower.ids.stringLit, stringOffset);
+		if (varName.length == 0 || rawSample.length < 2) {
+			failLower(lower, result, parse.cst.spanOf(*lower.store, child).startByte, "malformed `sample:` binding in `@fixit`");
+			return false;
+		}
+		parse.grammar.MetaSample entry;
+		if (!fp.string.append(entry.name, varName) || !decodeStringLiteral(lower, rawSample, stringOffset, entry.sampleText, result)) {
+			fp.lifecycle.endLifetime(entry);
+			if (!lower.failed) failLower(lower, result, nameOffset, "allocation refused while storing `@fixit` sample");
+			return false;
+		}
+		if (!fp.dynarray.pushBack(pending.samples, entry)) {
+			failLower(lower, result, nameOffset, "allocation refused while storing `@fixit` sample");
+			return false;
+		}
+	}
+	return true;
+}
+
+private bool lowerFixitKeyValue(ref LowerContext lower, ecrs.registry.EntityId pairEntity, ref PendingFixit pending, ref PegLoadResult result) @trusted {
+	size_t keyOffset = 0;
+	const fieldKey = directTokenText(lower, pairEntity, lower.ids.fixitKey, keyOffset);
+	immutable valueEntity = findChildByRule(*lower.store, pairEntity, lower.ids.fixitValue);
+	if (fieldKey.length == 0 || valueEntity == ecrs.registry.invalidEntity) {
+		failLower(lower, result, parse.cst.spanOf(*lower.store, pairEntity).startByte, "malformed field in `@fixit` block");
+		return false;
+	}
+	if (fieldKey == "sample") {
+		failLower(lower, result, keyOffset, "expected `sample: name = \"text\"` binding in `@fixit`");
+		return false;
+	}
+	fp.string.String decoded;
+	scope(exit) fp.string.free(decoded);
+	immutable valueResult = lowerFixitValue(lower, valueEntity, decoded, result);
+	if (!valueResult.ok) return false;
+
+	if (fieldKey == "bad")
+		return assignFixitStringField(lower, keyOffset, valueResult.wasString, decoded, pending.badTemplate, pending.hasBad, false, result);
+	if (fieldKey == "good")
+		return assignFixitStringField(lower, keyOffset, valueResult.wasString, decoded, pending.goodTemplate, pending.hasGood, true, result);
+	if (fieldKey == "message")
+		return assignFixitStringField(lower, keyOffset, valueResult.wasString, decoded, pending.message, pending.hasMessage, false, result);
+	if (fieldKey == "title")
+		return assignFixitStringField(lower, keyOffset, valueResult.wasString, decoded, pending.fixTitle, pending.hasTitle, true, result);
+	if (fieldKey == "code") {
+		if (pending.hasCode) {
+			failLower(lower, result, keyOffset, "duplicate `code` in `@fixit` block");
+			return false;
+		}
+		pending.code = decoded;
+		decoded = fp.string.String.init;
+		pending.hasCode = true;
+		return true;
+	}
+	if (fieldKey == "tier") {
+		if (pending.hasTier) {
+			failLower(lower, result, keyOffset, "duplicate `tier` in `@fixit` block");
+			return false;
+		}
+		if (valueResult.wasString || !parseFixitTierName(fp.string.slice(decoded), pending.tier)) {
+			failLower(lower, result, keyOffset, "expected `auto`, `automatic`, `fingerprint`, or `errorProduction` for `@fixit` tier");
+			return false;
+		}
+		pending.hasTier = true;
+		return true;
+	}
+	failLower(lower, result, keyOffset, "unknown field in `@fixit` block (expected `bad`, `good`, `message`, `title`, `sample`, `code`, or `tier`)");
+	return false;
+}
+
+private bool lowerFixitDef(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
+	PendingFixit pending;
+	scope(exit) fp.lifecycle.endLifetime(pending);
+	immutable offset = parse.cst.spanOf(*lower.store, entity).startByte;
+
+	immutable headerEntity = findChildByRule(*lower.store, entity, lower.ids.fixitHeader);
+	if (headerEntity != ecrs.registry.invalidEntity) {
+		immutable valueEntity = findChildByRule(*lower.store, headerEntity, lower.ids.fixitValue);
+		if (valueEntity == ecrs.registry.invalidEntity || !lowerFixitValue(lower, valueEntity, pending.code, result).ok)
+			return false;
+		pending.hasCode = true;
+	}
+	foreach (child; parse.cst.childrenOf(*lower.store, entity)) {
+		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.fixitField) continue;
+		immutable sampleField = findChildByRule(*lower.store, child, lower.ids.fixitSampleField);
+		if (sampleField != ecrs.registry.invalidEntity) {
+			if (!lowerFixitSampleField(lower, sampleField, pending, result)) return false;
+			continue;
+		}
+		immutable pairEntity = findChildByRule(*lower.store, child, lower.ids.fixitKeyValue);
+		if (pairEntity != ecrs.registry.invalidEntity) {
+			if (!lowerFixitKeyValue(lower, pairEntity, pending, result)) return false;
+		}
+	}
+	if (!pending.hasBad) {
+		failLower(lower, result, offset, "missing `bad` field in `@fixit` block");
+		return false;
+	}
+	if (!pending.hasGood) {
+		failLower(lower, result, offset, "missing `good` field in `@fixit` block");
+		return false;
+	}
+	if (!pending.hasMessage) {
+		failLower(lower, result, offset, "missing `message` field in `@fixit` block");
+		return false;
+	}
+	const titleText = pending.hasTitle ? fp.string.slice(pending.fixTitle) : fp.string.slice(pending.message);
+	immutable exampleIndex = parse.grammar.addFixitExample(lower.target.fixits, fp.string.slice(pending.code), fp.string.slice(pending.message), titleText, fp.string.slice(pending.badTemplate), fp.string.slice(pending.goodTemplate), pending.tier);
+	if (exampleIndex == fp.pointer.notFound) {
+		failLower(lower, result, offset, "allocation refused while storing `@fixit` declaration");
+		return false;
+	}
+	foreach (i; 0 .. fp.dynarray.size(pending.samples)) {
+		if (!parse.grammar.addFixitSample(lower.target.fixits, exampleIndex, fp.string.slice(pending.samples[i].name), fp.string.slice(pending.samples[i].sampleText))) {
+			cast(void) fp.dynarray.resize(lower.target.fixits.examples, exampleIndex);
+			failLower(lower, result, offset, "allocation refused while storing `@fixit` sample");
+			return false;
 		}
 	}
 	return true;
@@ -1334,14 +1640,12 @@ private uint readEscapedUnit(const(char)[] slice, ref size_t cursor, ref bool ok
 	}
 }
 
-private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result) @trusted {
+private bool decodeStringLiteral(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref fp.string.String literal, ref PegLoadResult result) @trusted {
 	if (raw.length < 2) {
 		failLower(lower, result, baseOffset, "unterminated string literal");
-		return parse.grammar.invalidExpr;
+		return false;
 	}
 	const inner = raw[1 .. $ - 1];
-	fp.string.String literal;
-	scope(exit) fp.string.free(literal);
 	size_t cursor = 0;
 	while (cursor < inner.length) {
 		uint codepoint = 0;
@@ -1352,7 +1656,7 @@ private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, const(ch
 			codepoint = readEscapedUnit(inner, cursor, ok);
 			if (!ok) {
 				failLower(lower, result, baseOffset + 1 + cursor, "invalid escape in PEG string literal");
-				return parse.grammar.invalidExpr;
+				return false;
 			}
 		} else {
 			immutable decoded = fp.string.utf.decode(inner, cursor);
@@ -1360,9 +1664,17 @@ private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, const(ch
 		}
 		if (fp.string.utf.append(literal, codepoint) != fp.string.utf.EncodeError.none) {
 			failLower(lower, result, baseOffset, "allocation refused");
-			return parse.grammar.invalidExpr;
+			return false;
 		}
 	}
+	return true;
+}
+
+private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result) @trusted {
+	fp.string.String literal;
+	scope(exit) fp.string.free(literal);
+	if (!decodeStringLiteral(lower, raw, baseOffset, literal, result))
+		return parse.grammar.invalidExpr;
 	immutable created = parse.grammar.exprLiteral(*lower.target, fp.string.slice(literal));
 	if (created == parse.grammar.invalidExpr) failLower(lower, result, baseOffset, "allocation refused");
 	return created;
@@ -1494,6 +1806,8 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[
 
 // --- tests -------------------------------------------------------------------
 
+version(unittest) static import fp.testing;
+
 @system unittest {
 	// Standard PEG syntax, cut/recovery extensions, annotations, and extension merging all parse cleanly via self-hosted ECRS CST.
 	parse.grammar.Grammar grammar;
@@ -1586,7 +1900,10 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[
 	auto stage1Loaded = parsePegInto(stage1Grammar, pegGrammarText);
 	scope(exit) free(stage1Loaded);
 	assert(stage1Loaded.ok, "Stage 0 parses peg.peg cleanly");
-	assert(stage1Loaded.rulesLoaded == 46, "peg.peg defines all 46 meta-grammar rules");
+	assert(stage1Loaded.rulesLoaded == 54, "peg.peg defines all 54 meta-grammar rules");
+	assert(stage1Loaded.fixitsLoaded == 1, "peg.peg defines its self-hosted PEG001 fix-it");
+	assert(fp.dynarray.size(stage1Grammar.fixits.examples) == 1, "Stage 1 stores PEG001 in Grammar.fixits");
+	assert(fp.string.equal(stage1Grammar.fixits.examples[0].code, "PEG001"), "Stage 1 preserves PEG001 code");
 	immutable stage1Ident = parse.grammar.findRule(stage1Grammar, "Ident");
 	assert(stage1Grammar.rules[stage1Ident].semanticKind == parse.grammar.SemanticKind.identifier, "Stage 1 preserves @semantic(identifier) from peg.peg");
 	auto stage1Compiled = parse.grammar.compileGrammar(stage1Grammar);
@@ -1608,6 +1925,8 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[
 	scope(exit) free(stage2Loaded);
 	assert(stage2Loaded.ok, "Stage 2 lowers cleanly from Stage 1's ECRS CST");
 	assert(stage2Loaded.rulesLoaded == stage1Loaded.rulesLoaded, "Stage 2 matches Stage 1 rule count");
+	assert(stage2Loaded.fixitsLoaded == stage1Loaded.fixitsLoaded, "Stage 2 matches Stage 1 fix-it count");
+	assert(fp.dynarray.size(stage2Grammar.fixits.examples) == 1, "Stage 2 preserves PEG001 through self-hosting");
 	immutable stage2String = parse.grammar.findRule(stage2Grammar, "StringLit");
 	assert(stage2Grammar.rules[stage2String].semanticKind == parse.grammar.SemanticKind.string_, "Stage 2 preserves @semantic(string) through self-hosting");
 	auto stage2Compiled = parse.grammar.compileGrammar(stage2Grammar);
@@ -1641,7 +1960,7 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[
 
 @system unittest {
 	// Malformed PEG grammars and invalid annotations report clean errors without crashing.
-	static immutable string[14] badInputs = [
+	static immutable string[26] badInputs = [
 		"rule <- 'unterminated",
 		"rule <- [z-a]",
 		"rule <- ( 'a'",
@@ -1656,6 +1975,18 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[
 		"@pratt\n@extend(expr, left, top)\nexpr <- 'a'\n",
 		"@extend(expr, sideways, top)\nadd <- '+'\n",
 		"@extend(expr, left, near: mul)\nadd <- '+'\n",
+		"@fixit\nrule <- 'a'\n",
+		"@fixit(E1) { good: \"b\", message: \"m\" }\n",
+		"@fixit(E1) { bad: \"a\", message: \"m\" }\n",
+		"@fixit(E1) { bad: \"a\", good: \"b\" }\n",
+		"@fixit(E1) { bad: \"\", good: \"b\", message: \"m\" }\n",
+		"@fixit(E1) { bad: ident, good: \"b\", message: \"m\" }\n",
+		"@fixit(E1) { bad: \"a\", bad: \"x\", good: \"b\", message: \"m\" }\n",
+		"@fixit(E1) { code: \"E2\", bad: \"a\", good: \"b\", message: \"m\" }\n",
+		"@fixit(E1) { bad: \"a\", good: \"b\", message: \"m\", tier: bogus }\n",
+		"@fixit(E1) { bad: \"a\", good: \"b\", message: \"m\", tier: \"fingerprint\" }\n",
+		"@fixit(E1) { bad: \"a\", good: \"b\", message: \"m\", sample: \"bad\" }\n",
+		"@fixit(E1) { bad: \"a\", good: \"b\", message: \"m\", extra: \"nope\" }\n",
 	];
 	foreach (bad; badInputs) {
 		parse.grammar.Grammar grammar;
@@ -1853,4 +2184,91 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[
 	auto badUnterm = parsePegInto(badProp, "start <- [\\p{XID_Start]\n");
 	scope(exit) free(badUnterm);
 	assert(!badUnterm.ok, "unterminated in-class Unicode property fails cleanly");
+}
+
+@system unittest {
+	// Declarative `@fixit` blocks load inline alongside rules and Pratt tables, or from standalone fix-it extension files, and survive allocation refusals cleanly.
+	static immutable string grammarWithFixits =
+		"prog <- ws stmt* !.\n" ~
+		"@pratt\n" ~
+		"expr <- num\n" ~
+		"  | left add <- '+'\n" ~
+		"@fixit(E001) {\n" ~
+		"	bad:     \"let $name:ident := $value:num\"\n" ~
+		"	good:    \"let $name = $value\"\n" ~
+		"	message: \"use `=` instead of `:=`\"\n" ~
+		"	title:   \"Replace `:=` with `=`\"\n" ~
+		"	sample:  name = \"count\", value = \"42\"\n" ~
+		"}\n" ~
+		"stmt <- 'let' ws ident ws '=' ws expr ws ';' ws\n" ~
+		"@token\nident <- [a-zA-Z_][a-zA-Z0-9_]*\n" ~
+		"@token\nnum <- [0-9]+\n" ~
+		"@trivia\nws <- [ \\t\\r\\n]*\n";
+
+	static immutable string extraFixitsOnly =
+		"@fixit(\"E-002\") {\n" ~
+		"	tier:    fingerprint,\n" ~
+		"	bad:     'let x = 1',\n" ~
+		"	good:    'let x = 1;',\n" ~
+		"	message: 'missing semicolon';\n" ~
+		"}\n" ~
+		"@fixit {\n" ~
+		"	code:    E003\n" ~
+		"	tier:    errorProduction\n" ~
+		"	bad:     \"var $name:ident = $value:num\"\n" ~
+		"	good:    \"let $name = $value\"\n" ~
+		"	message: \"use `let` instead of `var`\"\n" ~
+		"	sample:  name = \"item\"\n" ~
+		"	sample:  value = \"7\"\n" ~
+		"}\n";
+
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto baseLoaded = parsePegInto(grammar, grammarWithFixits);
+	scope(exit) free(baseLoaded);
+	assert(baseLoaded.ok, "grammar mixing rules, @pratt, and @fixit loads cleanly");
+	assert(baseLoaded.rulesLoaded == 6, "base grammar loaded six rules including inline Pratt arm");
+	assert(baseLoaded.fixitsLoaded == 1, "base grammar loaded one @fixit");
+
+	auto extLoaded = parsePegInto(grammar, extraFixitsOnly);
+	scope(exit) free(extLoaded);
+	assert(extLoaded.ok, "standalone fix-its-only .peg file loads cleanly");
+	assert(extLoaded.rulesLoaded == 0, "standalone fix-its file defines zero rules");
+	assert(extLoaded.fixitsLoaded == 2, "standalone fix-its file loaded two @fixit blocks");
+	assert(fp.dynarray.size(grammar.fixits.examples) == 3, "Grammar.fixits holds all three examples in order");
+
+	assert(fp.string.equal(grammar.fixits.examples[0].code, "E001"), "first code matches");
+	assert(fp.string.equal(grammar.fixits.examples[0].fixTitle, "Replace `:=` with `=`"), "first title matches");
+	assert(grammar.fixits.examples[0].tier == parse.grammar.FixitTier.automatic, "first tier defaults to automatic");
+	assert(fp.dynarray.size(grammar.fixits.examples[0].samples) == 2, "comma-separated samples parsed");
+	assert(fp.string.equal(grammar.fixits.examples[0].samples[0].name, "name"), "first sample name matches");
+	assert(fp.string.equal(grammar.fixits.examples[0].samples[1].sampleText, "42"), "second sample text matches");
+
+	assert(fp.string.equal(grammar.fixits.examples[1].code, "E-002"), "quoted header code matches");
+	assert(grammar.fixits.examples[1].tier == parse.grammar.FixitTier.fingerprint, "explicit fingerprint tier matches");
+	assert(fp.string.equal(grammar.fixits.examples[1].fixTitle, "missing semicolon"), "omitted title defaults to message");
+
+	assert(fp.string.equal(grammar.fixits.examples[2].code, "E003"), "body code field matches");
+	assert(grammar.fixits.examples[2].tier == parse.grammar.FixitTier.errorProduction, "explicit errorProduction tier matches");
+	assert(fp.dynarray.size(grammar.fixits.examples[2].samples) == 2, "repeated sample lines parsed");
+
+	// Allocation refusal during `@fixit` lowering cleans up without leaking.
+	auto meta = buildPegMetaGrammar();
+	scope(exit) parse.grammar.free(meta);
+	auto compiledMeta = parse.grammar.compileGrammar(meta);
+	scope(exit) parse.grammar.free(compiledMeta);
+	auto parsedFixit = parse.vm.parseDocument(compiledMeta, extraFixitsOnly);
+	scope(exit) parse.vm.free(parsedFixit);
+	assert(parsedFixit.ok, "extra fix-its CST parses cleanly");
+
+	for (size_t budget = 0; budget < 40; ++budget) {
+		parse.grammar.Grammar trial;
+		immutable previous = fp.testing.limitAllocations(budget);
+		auto lowered = lowerPegCst(trial, compiledMeta, parsedFixit.tree.store, parsedFixit.tree.root);
+		fp.testing.restoreAllocator(previous);
+		immutable ok = lowered.ok;
+		free(lowered);
+		parse.grammar.free(trial);
+		if (ok) break;
+	}
 }

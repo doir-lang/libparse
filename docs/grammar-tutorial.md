@@ -87,6 +87,7 @@ You can place `@` annotations immediately above any rule definition in `.peg` te
 | `@action(name)` | Attaches a named semantic action hook resolved at runtime through `parse.action.ActionRegistry` (supports dotted names like `@action(calc.sum)`), or tags the dialect/runtime of a trailing inline `{ ... }` action block. |
 | `@pratt`, `@pratt(ws)`, `@pratt(none)` | Turns a rule into a built-in Pratt precedence-climbing expression with tightest-first `--` tiers and `\| fixity name <- pattern` arms (`@pratt` defaults to the grammar's `@trivia` rule). |
 | `@extend(expr, fixity, anchor)` | Injects a rule as an operator into an existing `@pratt` rule from anywhere (including another `.peg` file), anchored by `top`, `bottom`, `same: target`, `above: target`, or `below: target`. |
+| `@fixit(code) { ... }` | Top-level declarative `bad` -> `good` diagnostic and quick-fix block stored directly in `Grammar.fixits` (see Section 9). |
 
 You can also override semantic kinds dynamically from D (for example, when loading an unmodified third-party `.peg` file without `@semantic` annotations):
 
@@ -237,7 +238,7 @@ Even on arbitrarily broken input, the ECRS CST covers 100% of the source bytes v
 
 ## 6. Extending an Existing Grammar
 
-Calling `parse.peg.parsePegInto` multiple times on the same `Grammar` merges new rules and lets later files reuse or override rules from earlier ones.
+Calling `parse.peg.parsePegInto` multiple times on the same `Grammar` merges new rules, `@extend(...)` Pratt operators, and `@fixit` blocks, and lets later files reuse or override rules from earlier ones (an overlay `.peg` file may even contain only `@fixit` blocks and zero rules).
 This is how `doir_plus.peg` extends `doir.peg`:
 
 ```d
@@ -356,51 +357,57 @@ assert(parse.grammar.bindRuleToHook(grammar, "RawString", hookId));
 
 ---
 
-## 9. Example-Based `bad` -> `good` Diagnostics and Self-Verified Fix-Its
+## 9. Example-Based `bad` -> `good` Diagnostics and Self-Verified Fix-Its (`@fixit`)
 
-Instead of hand-coding fragile error-message heuristics, declare concrete `bad` -> `good` pairs in a `parse.fixit.FixitSet`:
+Instead of hand-coding fragile error-message heuristics in host code, declare concrete `bad` -> `good` examples directly inside your `.peg` file with `@fixit` blocks (placed right beside the rules they diagnose, grouped at the bottom of the file, or loaded from a separate fix-its-only `.peg` overlay):
 
 - **Tier 1 (Failure Fingerprints):** Plain `bad` / `good` strings with no metavariables.
   At build time, `compileFixits` runs the base grammar on `bad`, indexes `(ruleStackSuffix, expected, unexpected)`, and computes the minimal `TextEdit` diff to `good`.
 - **Tier 2 (Failure-Only Error Productions):** Patterns with typed metavariables `$name:RuleName`.
-  At build time, `compileFixits` compiles `badTemplate` into the unreachable failure-only tail of `CompiledGrammar.code` (zero cost on valid code).
-  On failure, each `$name:RuleName` is parsed by the real grammar rule, preserving its CST subtree and splicing the exact original bytes (including inner comments and formatting!) into `goodTemplate`.
+  At build time, `compileFixits` compiles `bad` into the unreachable failure-only tail of `CompiledGrammar.code` (zero cost on valid code).
+  On failure, each `$name:RuleName` is parsed by the real grammar rule, preserving its CST subtree and splicing the exact original bytes (including inner comments and formatting!) into `good`.
+
+```peg
+# Tier 2: structural rewrite with typed metavariables (auto-selected because `bad` uses `$var:Rule`).
+@fixit(D003) {
+	bad:     "fn $name:Identifier($params:ParameterList) -> $ret:Type $body:Block"
+	good:    "$name : ($params) -> $ret = $body"
+	message: "functions are declarations: `name : (params) -> Return = { ... }`"
+	title:   "Rewrite as declaration"
+	sample:  name = "add", params = "a: i32", ret = "i32", body = "{ x : i32 = 1; }"
+}
+
+# Tier 1: failure fingerprint for an unclosed call (auto-selected when `bad` has no `$var`, or explicit via `tier: fingerprint`).
+@fixit(D004) {
+	tier:    fingerprint
+	bad:     "foo("
+	good:    "foo()"
+	message: "unclosed function call; expected `)`"
+	title:   "Insert `)`"
+}
+```
+
+`@fixit` block reference:
+
+- **Header code (optional):** `@fixit(D003) { ... }` or `@fixit("DOIR-003") { ... }` (or set `code: "D003"` inside the block; omit both if no diagnostic code is needed).
+- **Required fields:** `bad: "..."` (non-empty pattern), `good: "..."` (replacement template; may be `""` for deletion fixes), and `message: "..."` (non-empty diagnostic headline). Both `'...'` and `"..."` strings with standard escapes (`\n`, `\t`, `\'`, `\"`, `\\`, `\xHH`, `\uHHHH`) are supported.
+- **Optional fields:**
+  - `title: "..."` — quick-fix menu label (defaults to `message` when omitted).
+  - `sample: name = "add", ret = "i32"` — concrete bindings for `$var:RuleName` metavariables used by build-time self-verification (can be comma-separated on one line or split across repeated `sample:` lines; not needed for Tier-1 examples).
+  - `tier: auto | automatic | fingerprint | errorProduction` — overrides automatic tier selection (defaults to `automatic`: Tier 2 when `bad` contains `$var`, Tier 1 otherwise).
+- **Formatting:** Commas or semicolons between fields are optional, and `#` comments work anywhere inside the block. See `tests/fixtures/peg.peg` for `libparse` dogfooding `@fixit(PEG001)` on its own `.peg` grammar (`$name:Ident = $body:Choice` -> `$name <- $body`).
+
+Every `@fixit` parsed by `parse.peg.parsePegInto` lands directly in `grammar.fixits`, so compiling, self-verifying, and parsing from D takes just a few lines:
 
 ```d
-parse.fixit.FixitSet fixits;
-scope(exit) parse.fixit.free(fixits);
-
-// Tier 2: structural rewrite with typed metavariables.
-immutable fnFix = parse.fixit.addExample(
-	fixits,
-	"D003",
-	"functions are declarations: `name : (params) -> Return = { ... }`",
-	"Rewrite as declaration",
-	"fn $name:Identifier($params:ParameterList) -> $ret:Type $body:Block",
-	"$name : ($params) -> $ret = $body",
-);
-assert(parse.fixit.addSampleBinding(fixits, fnFix, "name", "add"));
-assert(parse.fixit.addSampleBinding(fixits, fnFix, "params", "a: i32"));
-assert(parse.fixit.addSampleBinding(fixits, fnFix, "ret", "i32"));
-assert(parse.fixit.addSampleBinding(fixits, fnFix, "body", "{ x : i32 = 1; }"));
-
-// Tier 1: failure fingerprint for an unclosed call.
-assert(parse.fixit.addExample(
-	fixits,
-	"D004",
-	"unclosed function call; expected `)`",
-	"Insert `)`",
-	"foo(",
-	"foo()",
-	parse.fixit.FixitTier.fingerprint,
-) != fp.pointer.notFound);
-
-auto table = parse.fixit.compileFixits(compiled, fixits);
+// Compile all `@fixit` blocks loaded from `.peg` into `grammar.fixits`.
+auto table = parse.fixit.compileFixits(compiled, grammar.fixits);
 scope(exit) parse.fixit.free(table);
+assert(table.ok);
 
 // Build-time self-verification: proves every `bad` fails the base grammar,
 // triggers its fix-it, rewrites to `good`, `good` parses cleanly, and no two collide.
-auto report = parse.fixit.verifyFixits(compiled, fixits, table);
+auto report = parse.fixit.verifyFixits(compiled, grammar.fixits, table);
 scope(exit) parse.fixit.free(report);
 assert(report.ok);
 
@@ -410,6 +417,9 @@ scope(exit) parse.vm.free(broken);
 auto rendered = parse.editor.renderDiagnostics("demo.doir", broken.tree.store, broken.tree.root);
 scope(exit) fp.string.free(rendered.get);
 ```
+
+In the C API (`include/libparse.h`), `parse_grammar_load_peg` populates the same `Grammar.fixits` automatically, so `parse_grammar_compile` and `parse_compiled_verify_fixits` pick up `.peg` `@fixit` blocks with zero extra calls.
+If you ever need to synthesize additional fix-its dynamically from host code (or augment an unmodified third-party `.peg` file), you can still append to `grammar.fixits` (or a standalone `parse.fixit.FixitSet`) via `parse.fixit.addExample` and `parse.fixit.addSampleBinding` (or `parse_grammar_add_fixit` in C).
 
 ---
 
@@ -596,4 +606,5 @@ Because `parse.query.ParseEngine` embeds `ecrs.query.QueryEngine` at offset 0:
 | `@token`, `@trivia`, `@inline`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)` | Rule metadata, inlining, semantic token, and named action annotations |
 | `@pratt`, `@pratt(ws)`, `@pratt(none)` | Built-in Pratt expression rule with tightest-first `--` / `-- name:` tiers and `\| fixity name <- pattern` arms |
 | `@extend(expr, fixity, anchor)` | Cross-file Pratt extension (`top`, `bottom`, `same: target`, `above: target`, `below: target`) |
+| `@fixit(code) { bad: "..." good: "..." message: "..." ... }` | Top-level declarative `bad` -> `good` fix-it block (`bad`, `good`, `message`, optional `title`, `code`, `tier`, repeatable `sample: k = "..."`) |
 | `Rule <- expr { ... }` | Verbatim trailing inline action block (for external runtimes / JIT compilers) |

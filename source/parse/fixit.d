@@ -22,11 +22,7 @@ static import std.typecons;
 enum size_t maxTemplateSegments = 64;
 
 /// Compilation strategy for a `FixitExample`.
-enum FixitTier : ubyte {
-	automatic, /// Use Tier 2 when `badTemplate` contains metavariables, otherwise Tier 1 failure fingerprints.
-	fingerprint, /// Index `(ruleStackSuffix, expected, unexpected)` for zero-overhead Tier 1 diagnostic matching.
-	errorProduction, /// Compile into a failure-only Tier 2 bytecode production capturing metavariable subtrees.
-}
+public alias FixitTier = parse.grammar.FixitTier;
 
 /// Reason a fix-it example failed build-time self-verification.
 enum VerifyFailureKind : ubyte {
@@ -41,27 +37,13 @@ enum VerifyFailureKind : ubyte {
 }
 
 /// Concrete sample value bound to a template metavariable for build-time self-verification.
-struct MetaSample {
-	fp.string.String name; /// Metavariable name without the leading `$`.
-	fp.string.String sampleText; /// Concrete source text substituted during verification.
-}
+public alias MetaSample = parse.grammar.MetaSample;
 
 /// Declarative `bad` -> `good` diagnostic and quick-fix example.
-struct FixitExample {
-	fp.string.String code; /// Short diagnostic code (such as `"D001"`).
-	fp.string.String message; /// Human-readable diagnostic message.
-	fp.string.String fixTitle; /// Menu title for the synthesized quick-fix.
-	fp.string.String badTemplate; /// Erroneous syntax pattern, optionally containing `$var:RuleName` metavariables.
-	fp.string.String goodTemplate; /// Replacement template, optionally referencing `$var` captures.
-	fp.dynarray.DynamicArray!MetaSample samples; /// Sample bindings instantiating concrete `bad` and `good` verification strings.
-	FixitTier tier = FixitTier.automatic; /// Selected compilation tier.
-}
+public alias FixitExample = parse.grammar.FixitExample;
 
 /// Collection of declarative `FixitExample` entries before compilation.
-/// Release with `scope(exit) free(set)`.
-struct FixitSet {
-	fp.dynarray.DynamicArray!FixitExample examples; /// Registered examples in priority order.
-}
+public alias FixitSet = parse.grammar.FixitSet;
 
 /// One failure discovered by `verifyFixits`.
 struct VerifyFailure {
@@ -185,68 +167,10 @@ void free(ref VerifyReport report) {
 // --- building examples and applying edits ------------------------------------
 
 /// Appends a declarative `bad` -> `good` example to `set`, returning its index or `fp.pointer.notFound` on refusal.
-///
-/// Params:
-///   set = Target fix-it set.
-///   code = Diagnostic code (such as `"D001"`).
-///   message = Diagnostic message shown when matched.
-///   fixTitle = Quick-fix menu title.
-///   badTemplate = Erroneous pattern, optionally using `$var:RuleName` metavariables.
-///   goodTemplate = Replacement template, optionally referencing `$var`.
-///   tier = Compilation tier (`FixitTier.automatic` by default).
-///
-/// Returns: Index of the new example, or `fp.pointer.notFound` on allocation refusal.
-///
-/// Examples:
-/// ---
-/// FixitSet set;
-/// scope(exit) free(set);
-/// immutable index = addExample(set, "D001", "missing type", "Add `: _`", "$name:Ident = $value:Num", "$name : _ = $value");
-/// assert(index == 0);
-/// ---
-size_t addExample(ref FixitSet set, const(char)[] code, const(char)[] message, const(char)[] fixTitle, const(char)[] badTemplate, const(char)[] goodTemplate, FixitTier tier = FixitTier.automatic) @trusted {
-	assert(badTemplate.length > 0, "badTemplate must not be empty");
-	assert(message.length > 0, "diagnostic message must not be empty");
-
-	FixitExample entry;
-	entry.tier = tier;
-	if (!cloneIntoField(entry.code, code) || !cloneIntoField(entry.message, message) || !cloneIntoField(entry.fixTitle, fixTitle) || !cloneIntoField(entry.badTemplate, badTemplate) || !cloneIntoField(entry.goodTemplate, goodTemplate)) {
-		fp.lifecycle.endLifetime(entry);
-		return fp.pointer.notFound;
-	}
-	if (!fp.dynarray.pushBack(set.examples, entry)) return fp.pointer.notFound;
-	return fp.dynarray.size(set.examples) - 1;
-}
+public alias addExample = parse.grammar.addFixitExample;
 
 /// Attaches a concrete sample value for metavariable `name` on example `exampleIndex` for build-time self-verification.
-///
-/// Params:
-///   set = Target fix-it set.
-///   exampleIndex = Index returned by `addExample`.
-///   name = Metavariable name without leading `$`.
-///   sampleText = Concrete source slice substituted during verification.
-///
-/// Returns: True on success, or false on allocation refusal.
-///
-/// Examples:
-/// ---
-/// FixitSet set;
-/// scope(exit) free(set);
-/// immutable index = addExample(set, "D001", "missing type", "Add `: _`", "$name:Ident = $value:Num", "$name : _ = $value");
-/// assert(addSampleBinding(set, index, "name", "x"));
-/// assert(addSampleBinding(set, index, "value", "1"));
-/// ---
-bool addSampleBinding(ref FixitSet set, size_t exampleIndex, const(char)[] name, const(char)[] sampleText) @trusted {
-	assert(exampleIndex < fp.dynarray.size(set.examples), "exampleIndex exists in FixitSet");
-	assert(name.length > 0, "metavariable name must not be empty");
-
-	MetaSample binding;
-	if (!cloneIntoField(binding.name, name) || !cloneIntoField(binding.sampleText, sampleText)) {
-		fp.lifecycle.endLifetime(binding);
-		return false;
-	}
-	return fp.dynarray.pushBack(set.examples[exampleIndex].samples, binding);
-}
+public alias addSampleBinding = parse.grammar.addFixitSample;
 
 /// Applies non-overlapping `edits` to `source` in descending byte order and returns the rewritten UTF-8 string, or null on refusal.
 ///
@@ -1080,4 +1004,78 @@ version(unittest) static import parse.peg;
 	}
 	assert(sawCollision, "collision detector catches duplicate failure fingerprints");
 	assert(sawGoodRejected, "verifier catches good example that fails to parse cleanly");
+}
+
+@system unittest {
+	// Declarative `@fixit` blocks written directly in `.peg` files (including `peg.peg` itself!) compile, self-verify, and synthesize quick-fixes with zero D fix-it boilerplate.
+	static immutable string pegGrammarText = import("peg.peg");
+	parse.grammar.Grammar pegGrammar;
+	scope(exit) parse.grammar.free(pegGrammar);
+	auto pegLoaded = parse.peg.parsePegInto(pegGrammar, pegGrammarText);
+	scope(exit) parse.peg.free(pegLoaded);
+	assert(pegLoaded.ok, "peg.peg loads cleanly");
+	assert(pegLoaded.fixitsLoaded == 1, "peg.peg provides PEG001 declaratively");
+	auto pegCompiled = parse.grammar.compileGrammar(pegGrammar);
+	scope(exit) parse.grammar.free(pegCompiled);
+	assert(pegCompiled.ok, "peg.peg compiles cleanly");
+
+	auto pegTable = compileFixits(pegCompiled, pegGrammar.fixits);
+	scope(exit) free(pegTable);
+	assert(pegTable.ok, "peg.peg declarative @fixit compiles cleanly");
+	auto pegReport = verifyFixits(pegCompiled, pegGrammar.fixits, pegTable);
+	scope(exit) free(pegReport);
+	assert(pegReport.ok, "peg.peg self-hosted PEG001 fix-it passes build-time self-verification");
+	assert(pegReport.examplesVerified == 1, "one self-hosted peg.peg fix-it verified");
+
+	static immutable string brokenPegRule = "greeting = 'hello' / 'hi'";
+	auto fixedPeg = parseWithFixits(pegCompiled, pegTable, brokenPegRule);
+	scope(exit) parse.vm.free(fixedPeg);
+	assert(!fixedPeg.ok, "equals rule syntax reports error");
+	const pegDiags = parse.cst.diagnosticsOf(fixedPeg.tree.store, fixedPeg.tree.root);
+	assert(pegDiags.length == 1, "PEG001 emits one diagnostic");
+	const pegInfo = ecrs.context.getComponent!(parse.cst.DiagnosticInfo)(fixedPeg.tree.store, pegDiags[0]);
+	assert(fp.string.equal(pegInfo.code, "PEG001"), "PEG001 code matches");
+	auto appliedPeg = applyTextEdits(brokenPegRule, fp.dynarray.slice(pegInfo.fixes[0].edits));
+	assert(!appliedPeg.isNull, "PEG001 quick-fix applies");
+	scope(exit) fp.string.free(appliedPeg.get);
+	assert(fp.string.equal(appliedPeg.get, "greeting <- 'hello' / 'hi'"), "PEG001 rewrites `=` to `<-` preserving choice body");
+
+	// Grammar combining Tier-1 and Tier-2 `@fixit` blocks directly inside `.peg`.
+	static immutable string miniPeg =
+		"prog <- ws stmt* !.\n" ~
+		"stmt <- 'let' ws ident ws '=' ws num ws ';' ws\n" ~
+		"@token\nident <- [a-z]+\n" ~
+		"@token\nnum <- [0-9]+\n" ~
+		"@trivia\nws <- [ \\t\\r\\n]*\n" ~
+		"@fixit(M001) {\n" ~
+		"	bad:     \"let $name:ident := $value:num;\"\n" ~
+		"	good:    \"let $name = $value;\"\n" ~
+		"	message: \"use `=` instead of `:=`\"\n" ~
+		"	title:   \"Replace `:=` with `=`\"\n" ~
+		"	sample:  name = \"count\", value = \"1\"\n" ~
+		"}\n" ~
+		"@fixit(M002) {\n" ~
+		"	tier:    fingerprint\n" ~
+		"	bad:     \"let x = 1\"\n" ~
+		"	good:    \"let x = 1;\"\n" ~
+		"	message: \"missing trailing `;`\"\n" ~
+		"	title:   \"Insert `;`\"\n" ~
+		"}\n";
+
+	parse.grammar.Grammar miniGrammar;
+	scope(exit) parse.grammar.free(miniGrammar);
+	auto miniLoaded = parse.peg.parsePegInto(miniGrammar, miniPeg);
+	scope(exit) parse.peg.free(miniLoaded);
+	assert(miniLoaded.ok, "mini .peg with inline Tier-1 and Tier-2 @fixit blocks loads");
+	auto miniCompiled = parse.grammar.compileGrammar(miniGrammar);
+	scope(exit) parse.grammar.free(miniCompiled);
+	assert(miniCompiled.ok, "mini .peg compiles");
+
+	auto miniTable = compileFixits(miniCompiled, miniGrammar.fixits);
+	scope(exit) free(miniTable);
+	assert(miniTable.ok, "inline .peg fix-its compile cleanly");
+	auto miniReport = verifyFixits(miniCompiled, miniGrammar.fixits, miniTable);
+	scope(exit) free(miniReport);
+	assert(miniReport.ok, "inline Tier-1 and Tier-2 .peg fix-its self-verify cleanly");
+	assert(miniReport.examplesVerified == 2, "both inline .peg fix-its verified");
 }

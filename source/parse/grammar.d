@@ -195,6 +195,36 @@ enum WarningKind : ubyte {
 	invalidPratt, /// A Pratt extension references an unknown target rule or anchor, or exceeds the tier limit.
 }
 
+/// Compilation strategy for a `FixitExample`.
+enum FixitTier : ubyte {
+	automatic, /// Use Tier 2 when `badTemplate` contains metavariables, otherwise Tier 1 failure fingerprints.
+	fingerprint, /// Index `(ruleStackSuffix, expected, unexpected)` for zero-overhead Tier 1 diagnostic matching.
+	errorProduction, /// Compile into a failure-only Tier 2 bytecode production capturing metavariable subtrees.
+}
+
+/// Concrete sample value bound to a template metavariable for build-time self-verification.
+struct MetaSample {
+	fp.string.String name; /// Metavariable name without the leading `$`.
+	fp.string.String sampleText; /// Concrete source text substituted during verification.
+}
+
+/// Declarative `bad` -> `good` diagnostic and quick-fix example.
+struct FixitExample {
+	fp.string.String code; /// Short diagnostic code (such as `"D001"`).
+	fp.string.String message; /// Human-readable diagnostic message.
+	fp.string.String fixTitle; /// Menu title for the synthesized quick-fix.
+	fp.string.String badTemplate; /// Erroneous syntax pattern, optionally containing `$var:RuleName` metavariables.
+	fp.string.String goodTemplate; /// Replacement template, optionally referencing `$var` captures.
+	fp.dynarray.DynamicArray!MetaSample samples; /// Sample bindings instantiating concrete `bad` and `good` verification strings.
+	FixitTier tier = FixitTier.automatic; /// Selected compilation tier.
+}
+
+/// Collection of declarative `FixitExample` entries before compilation.
+/// Release with `scope(exit) free(set)`.
+struct FixitSet {
+	fp.dynarray.DynamicArray!FixitExample examples; /// Registered examples in priority order.
+}
+
 /// Bytecode opcode executed by `parse.vm`.
 enum OpCode : ubyte {
 	halt, /// Stops execution cleanly.
@@ -360,6 +390,7 @@ struct Grammar {
 	fp.dynarray.DynamicArray!PrattRuleOp prattRuleOps; /// Declarative tiered and `@extend` Pratt operators resolved at compile time.
 	fp.dynarray.DynamicArray!(fp.string.String) labels; /// Interned failure and recovery label names.
 	fp.dynarray.DynamicArray!LexicalHookEntry hooks; /// Registered lexical hook callbacks.
+	FixitSet fixits; /// Declarative `bad` -> `good` fix-it examples loaded from `.peg` or added programmatically.
 	RuleId startRule = invalidRule; /// Entry rule id.
 	RuleId triviaRule = invalidRule; /// Optional grammar-wide trivia rule id.
 }
@@ -455,9 +486,29 @@ void free(ref Grammar grammar) @trusted {
 	fp.dynarray.free(grammar.prattRuleOps);
 	fp.dynarray.free(grammar.labels);
 	fp.dynarray.free(grammar.hooks);
+	free(grammar.fixits);
 	grammar = Grammar.init;
 
 	assert(fp.dynarray.size(grammar.rules) == 0, "grammar rules released");
+}
+
+/// Releases all examples owned by `set`, leaving it empty.
+///
+/// Params:
+///   set = Fix-it set to release.
+///
+/// Examples:
+/// ---
+/// FixitSet set;
+/// assert(addFixitExample(set, "E1", "bad syntax", "Fix", "a", "b") == 0);
+/// free(set);
+/// assert(fp.dynarray.size(set.examples) == 0);
+/// ---
+void free(ref FixitSet set) {
+	fp.dynarray.free(set.examples);
+	set = FixitSet.init;
+
+	assert(fp.dynarray.size(set.examples) == 0, "fixit set emptied after free");
 }
 
 /// Releases every array and owned string held by `compiled`, leaving it empty.
@@ -1812,6 +1863,70 @@ ExprId exprToken(ref Grammar grammar, ExprId inner, TokenKind tokenKind) {
 	return appendExpr(grammar, ExprNode(inner, tokenKind, 0, ExprKind.token));
 }
 
+/// Appends a declarative `bad` -> `good` fix-it example to `set`, returning its index or `fp.pointer.notFound` on refusal.
+///
+/// Params:
+///   set = Target fix-it set (such as `grammar.fixits`).
+///   code = Diagnostic code (such as `"D001"`).
+///   message = Diagnostic message shown when matched.
+///   fixTitle = Quick-fix menu title.
+///   badTemplate = Erroneous pattern, optionally using `$var:RuleName` metavariables.
+///   goodTemplate = Replacement template, optionally referencing `$var`.
+///   tier = Compilation tier (`FixitTier.automatic` by default).
+///
+/// Returns: Index of the new example, or `fp.pointer.notFound` on allocation refusal.
+///
+/// Examples:
+/// ---
+/// FixitSet set;
+/// scope(exit) free(set);
+/// immutable index = addFixitExample(set, "D001", "missing type", "Add `: _`", "$name:Ident = $value:Num", "$name : _ = $value");
+/// assert(index == 0);
+/// ---
+size_t addFixitExample(ref FixitSet set, const(char)[] code, const(char)[] message, const(char)[] fixTitle, const(char)[] badTemplate, const(char)[] goodTemplate, FixitTier tier = FixitTier.automatic) @trusted {
+	assert(badTemplate.length > 0, "badTemplate must not be empty");
+	assert(message.length > 0, "diagnostic message must not be empty");
+
+	FixitExample entry;
+	entry.tier = tier;
+	if (!cloneStringField(entry.code, code) || !cloneStringField(entry.message, message) || !cloneStringField(entry.fixTitle, fixTitle) || !cloneStringField(entry.badTemplate, badTemplate) || !cloneStringField(entry.goodTemplate, goodTemplate)) {
+		fp.lifecycle.endLifetime(entry);
+		return fp.pointer.notFound;
+	}
+	if (!fp.dynarray.pushBack(set.examples, entry)) return fp.pointer.notFound;
+	return fp.dynarray.size(set.examples) - 1;
+}
+
+/// Attaches a concrete sample value for metavariable `name` on example `exampleIndex` for build-time self-verification.
+///
+/// Params:
+///   set = Target fix-it set (such as `grammar.fixits`).
+///   exampleIndex = Index returned by `addFixitExample`.
+///   name = Metavariable name without leading `$`.
+///   sampleText = Concrete source slice substituted during verification.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// FixitSet set;
+/// scope(exit) free(set);
+/// immutable index = addFixitExample(set, "D001", "missing type", "Add `: _`", "$name:Ident = $value:Num", "$name : _ = $value");
+/// assert(addFixitSample(set, index, "name", "x"));
+/// assert(addFixitSample(set, index, "value", "1"));
+/// ---
+bool addFixitSample(ref FixitSet set, size_t exampleIndex, const(char)[] name, const(char)[] sampleText) @trusted {
+	assert(exampleIndex < fp.dynarray.size(set.examples), "exampleIndex exists in FixitSet");
+	assert(name.length > 0, "metavariable name must not be empty");
+
+	MetaSample binding;
+	if (!cloneStringField(binding.name, name) || !cloneStringField(binding.sampleText, sampleText)) {
+		fp.lifecycle.endLifetime(binding);
+		return false;
+	}
+	return fp.dynarray.pushBack(set.examples[exampleIndex].samples, binding);
+}
+
 
 // --- compilation and static checks -------------------------------------------
 
@@ -1949,6 +2064,14 @@ bool validateInvariants(ref const CompiledGrammar compiled) @trusted {
 
 
 // --- helpers -----------------------------------------------------------------
+
+private bool cloneStringField(ref fp.string.String target, const(char)[] text) {
+	std.typecons.Nullable!(fp.string.String) copied;
+	copied = fp.string.clone(text);
+	if (copied.isNull) return false;
+	target = copied.get;
+	return true;
+}
 
 private bool compareCodepointRange(in uint[2] left, in uint[2] right) {
 	if (left[0] != right[0]) return left[0] < right[0];

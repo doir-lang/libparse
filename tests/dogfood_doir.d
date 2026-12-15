@@ -90,6 +90,42 @@ version(unittest) {
 	const survivingTag = ecrs.context.findComponent!UserTag(parsed.tree.store, bannerEntity);
 	assert(survivingTag !is null, "untouched entity keeps its EntityId and custom ECRS components across incremental reparse");
 	assert(survivingTag.marker == 0xCAFE, "custom ECRS component payload preserved verbatim");
+
+	// Declarative `@fixit` blocks loaded as a separate `.peg` overlay self-verify directly against `doir.peg`.
+	parse.grammar.Grammar doirFixGrammar;
+	scope(exit) parse.grammar.free(doirFixGrammar);
+	auto doirBaseLoaded = parse.peg.parsePegInto(doirFixGrammar, doirPeg);
+	scope(exit) parse.peg.free(doirBaseLoaded);
+	assert(doirBaseLoaded.ok, "doir.peg loads for declarative fix-it overlay");
+	static immutable string doirFixitsOverlay =
+		"ParameterList <- (parameter (',' _ parameter)*)?\n" ~
+		"@fixit(D001) {\n" ~
+		"	bad:     \"$name:Identifier = $value:Constant\"\n" ~
+		"	good:    \"$name : _ = $value\"\n" ~
+		"	message: \"DOIR declarations require `: Type` (use `: _` to infer)\"\n" ~
+		"	title:   \"Insert `: _` type annotation\"\n" ~
+		"	sample:  name = \"x\", value = \"1\"\n" ~
+		"}\n" ~
+		"@fixit(D003) {\n" ~
+		"	bad:     \"fn $name:Identifier($params:ParameterList) -> $ret:Type $body:Block\"\n" ~
+		"	good:    \"$name : ($params) -> $ret = $body\"\n" ~
+		"	message: \"functions in DOIR are declarations: `name : (params) -> Return = { ... }`\"\n" ~
+		"	title:   \"Rewrite as DOIR function declaration\"\n" ~
+		"	sample:  name = \"f\", params = \"x: i32\", ret = \"i32\", body = \"{ y : i32 = 1; }\"\n" ~
+		"}\n";
+	auto overlayLoaded = parse.peg.parsePegInto(doirFixGrammar, doirFixitsOverlay);
+	scope(exit) parse.peg.free(overlayLoaded);
+	assert(overlayLoaded.ok, "DOIR @fixit overlay loads cleanly");
+	assert(overlayLoaded.fixitsLoaded == 2, "overlay loaded two DOIR @fixit blocks");
+	auto doirFixCompiled = parse.grammar.compileGrammar(doirFixGrammar);
+	scope(exit) parse.grammar.free(doirFixCompiled);
+	assert(doirFixCompiled.ok, "doir.peg + @fixit overlay compiles");
+	auto doirFixTable = parse.fixit.compileFixits(doirFixCompiled, doirFixGrammar.fixits);
+	scope(exit) parse.fixit.free(doirFixTable);
+	assert(doirFixTable.ok, "DOIR declarative @fixit blocks compile cleanly");
+	auto doirFixReport = parse.fixit.verifyFixits(doirFixCompiled, doirFixGrammar.fixits, doirFixTable);
+	scope(exit) parse.fixit.free(doirFixReport);
+	assert(doirFixReport.ok, "DOIR declarative @fixit blocks pass build-time self-verification");
 }
 
 @system unittest {

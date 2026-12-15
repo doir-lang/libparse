@@ -35,8 +35,7 @@ enum ParseStatus : int {
 
 /// Opaque mutable grammar builder handle (`parse_grammar_t`).
 extern(C) struct ParseGrammar {
-	parse.grammar.Grammar grammar; /// Mutable grammar IR.
-	parse.fixit.FixitSet fixits; /// Registered `bad` -> `good` fix-it examples.
+	parse.grammar.Grammar grammar; /// Mutable grammar IR (including declarative `.peg` and programmatically added fix-its).
 }
 
 /// Opaque compiled grammar and fix-it table handle (`parse_compiled_t`).
@@ -168,7 +167,6 @@ export extern(C) ParseGrammar* parse_grammar_create() @trusted {
 export extern(C) void parse_grammar_destroy(ParseGrammar* grammar) @trusted {
 	if (grammar is null) return;
 	parse.grammar.free(grammar.grammar);
-	parse.fixit.free(grammar.fixits);
 	fp.pointer.free(grammar);
 }
 
@@ -305,7 +303,7 @@ export extern(C) int parse_grammar_set_rule_action(ParseGrammar* grammar, const(
 export extern(C) int parse_grammar_add_fixit(ParseGrammar* grammar, const(char)* code, const(char)* message, const(char)* fix_title, const(char)* bad_template, const(char)* good_template, size_t* out_index) @trusted {
 	if (grammar is null || code is null || message is null || fix_title is null || bad_template is null || good_template is null)
 		return ParseStatus.PARSE_ERR_INVALID_ARG;
-	immutable index = parse.fixit.addExample(grammar.fixits, fp.string.sliceTerminated(code), fp.string.sliceTerminated(message), fp.string.sliceTerminated(fix_title), fp.string.sliceTerminated(bad_template), fp.string.sliceTerminated(good_template));
+	immutable index = parse.fixit.addExample(grammar.grammar.fixits, fp.string.sliceTerminated(code), fp.string.sliceTerminated(message), fp.string.sliceTerminated(fix_title), fp.string.sliceTerminated(bad_template), fp.string.sliceTerminated(good_template));
 	if (index == fp.pointer.notFound) return ParseStatus.PARSE_ERR_OOM;
 	if (out_index !is null) *out_index = index;
 	return ParseStatus.PARSE_OK;
@@ -331,8 +329,8 @@ export extern(C) int parse_grammar_add_fixit(ParseGrammar* grammar, const(char)*
 /// ---
 export extern(C) int parse_grammar_add_fixit_sample(ParseGrammar* grammar, size_t example_index, const(char)* var_name, const(char)* sample_text) @trusted {
 	if (grammar is null || var_name is null || sample_text is null) return ParseStatus.PARSE_ERR_INVALID_ARG;
-	if (example_index >= fp.dynarray.size(grammar.fixits.examples)) return ParseStatus.PARSE_ERR_NOT_FOUND;
-	immutable added = parse.fixit.addSampleBinding(grammar.fixits, example_index, fp.string.sliceTerminated(var_name), fp.string.sliceTerminated(sample_text));
+	if (example_index >= fp.dynarray.size(grammar.grammar.fixits.examples)) return ParseStatus.PARSE_ERR_NOT_FOUND;
+	immutable added = parse.fixit.addSampleBinding(grammar.grammar.fixits, example_index, fp.string.sliceTerminated(var_name), fp.string.sliceTerminated(sample_text));
 	return added ? ParseStatus.PARSE_OK : ParseStatus.PARSE_ERR_OOM;
 }
 
@@ -370,7 +368,7 @@ export extern(C) int parse_grammar_compile(const(ParseGrammar)* grammar, ParseCo
 		parse_compiled_destroy(handle);
 		return ParseStatus.PARSE_ERR_GRAMMAR;
 	}
-	if (!copyFixitSet(grammar.fixits, handle.examples)) {
+	if (!copyFixitSet(grammar.grammar.fixits, handle.examples)) {
 		parse_compiled_destroy(handle);
 		return ParseStatus.PARSE_ERR_OOM;
 	}
@@ -1109,4 +1107,34 @@ private bool copyFixitSet(ref const parse.fixit.FixitSet source, ref parse.fixit
 	assert(parse_tree_run_actions(actCompiled, actions, actTree, 0, 0, &invoked) == ParseStatus.PARSE_OK, "C actions run over ECRS CST");
 	assert(invoked == 1, "one word action invoked");
 	assert(totalBytes == 3, "C action saw exact 3-byte token slice");
+
+	// Declarative `@fixit` inside `.peg` loads, compiles, self-verifies, and triggers through C ABI without calling `parse_grammar_add_fixit`.
+	auto pegFixGrammar = parse_grammar_create();
+	assert(pegFixGrammar !is null, "declarative fix-it C grammar creates");
+	scope(exit) parse_grammar_destroy(pegFixGrammar);
+	static immutable string pegWithFixit =
+		"prog <- 'let' ' ' ident ' ' '=' ' ' num !.\n" ~
+		"@token\nident <- [a-z]+\n" ~
+		"@token\nnum <- [0-9]+\n" ~
+		"@fixit(C001) {\n" ~
+		"	bad:     \"let $name:ident := $value:num\"\n" ~
+		"	good:    \"let $name = $value\"\n" ~
+		"	message: \"use `=` instead of `:=`\"\n" ~
+		"	title:   \"Replace `:=` with `=`\"\n" ~
+		"	sample:  name = \"x\", value = \"1\"\n" ~
+		"}\n";
+	assert(parse_grammar_load_peg(pegFixGrammar, pegWithFixit.ptr, pegWithFixit.length) == ParseStatus.PARSE_OK, ".peg with @fixit loads via C ABI");
+	ParseCompiled* pegFixCompiled = null;
+	assert(parse_grammar_compile(pegFixGrammar, &pegFixCompiled) == ParseStatus.PARSE_OK, ".peg with @fixit compiles via C ABI");
+	scope(exit) parse_compiled_destroy(pegFixCompiled);
+	assert(parse_compiled_verify_fixits(pegFixCompiled) == ParseStatus.PARSE_OK, "declarative .peg @fixit self-verifies via C ABI");
+	ParseTree* pegFixTree = null;
+	assert(parse_run(pegFixCompiled, "let item := 7".ptr, 13, &pegFixTree) == ParseStatus.PARSE_OK, "broken input runs against declarative .peg @fixit");
+	scope(exit) parse_tree_destroy(pegFixTree);
+	assert(parse_tree_is_ok(pegFixTree) == 0, "broken input reports diagnostic");
+	ParseDiagnosticInfo pegFixDiag;
+	assert(parse_tree_diagnostic_at(pegFixTree, 0, &pegFixDiag) == ParseStatus.PARSE_OK, "declarative @fixit diagnostic reads");
+	assert(pegFixDiag.has_fix == 1, "declarative @fixit carries quick-fix");
+	assert(pegFixDiag.code[0 .. pegFixDiag.code_len] == "C001", "declarative @fixit code matches");
+	assert(pegFixDiag.fix_replacement[0 .. pegFixDiag.fix_replacement_len] == "let item = 7", "declarative @fixit splices metavariables verbatim");
 }

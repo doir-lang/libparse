@@ -1,11 +1,22 @@
 # Self-hosted PEG meta-grammar for libparse.
-# Parses standard PEG syntax (including doir.peg and doir_plus.peg), libparse cut/recovery extensions, and itself.
+# Parses standard PEG syntax (including doir.peg and doir_plus.peg), libparse cut/recovery/Pratt/action/@fixit extensions, and itself.
 
-Grammar <- Spacing RuleDef+ !.
+Grammar <- Spacing (FixitDef / RuleDef)+ !.
 
 @top
 @symbol
 RuleDef <- Attribute* Ident Spacing '<-' Spacing Choice ActionBlock? PrattItem*
+
+@top
+@braces
+FixitDef <- '@fixit' ![A-Za-z0-9_] Spacing FixitHeader? '{' Spacing FixitField* '}' Spacing
+@parens
+FixitHeader <- '(' Spacing FixitValue Spacing ')' Spacing
+FixitField <- (FixitSampleField / FixitKeyValue) (',' / ';')? Spacing
+FixitSampleField <- 'sample' ![A-Za-z0-9_] Spacing ':' Spacing FixitSample (',' Spacing FixitSample)*
+FixitSample <- Ident Spacing '=' Spacing StringLit Spacing
+FixitKeyValue <- FixitKey Spacing ':' Spacing FixitValue Spacing
+FixitValue <- StringLit / AttrValue
 
 Attribute <- '@' AttrName AttrArgs? Spacing
 @parens
@@ -16,6 +27,9 @@ AttrKeyValue <- AttrKey Spacing ':' Spacing AttrValue Spacing
 PrattItem <- PrattTier / PrattArm
 PrattTier <- '--' '-'* Spacing (TierName Spacing ':' Spacing)?
 PrattArm <- Attribute* '|' Spacing Fixity Spacing Ident Spacing '<-' Spacing Choice ActionBlock?
+
+@trivia
+Spacing <- ([ \t\r\n] / '#' (![\r\n] .)*)*
 
 @braces
 ActionBlock <- '{' ActionBody '}' Spacing
@@ -63,6 +77,9 @@ Ident <- [A-Za-z_][A-Za-z0-9_]*
 @semantic(keyword)
 AttrName <- [A-Za-z_][A-Za-z0-9_]*
 @token
+@semantic(keyword)
+FixitKey <- [A-Za-z_][A-Za-z0-9_]*
+@token
 @semantic(identifier)
 AttrKey <- [A-Za-z_][A-Za-z0-9_]*
 @token
@@ -85,5 +102,11 @@ CharClass <- '[' '^'? ('\\' . / !']' .)* ']'
 @token
 @semantic(string)
 UnicodeClass <- '\\' [pP] '{' [A-Za-z0-9_ -]+ '}'
-@trivia
-Spacing <- ([ \t\r\n] / '#' (![\r\n] .)*)*
+
+@fixit(PEG001) {
+	bad:     "$name:Ident = $body:Choice"
+	good:    "$name <- $body"
+	message: "PEG rules use `<-` rather than `=`"
+	title:   "Replace `=` with `<-`"
+	sample:  name = "start", body = "'ok'"
+}
