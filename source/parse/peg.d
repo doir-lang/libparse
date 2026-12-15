@@ -1,5 +1,5 @@
 /// Self-hosted PEG grammar loader built directly on `libparse`: parses `.peg` text into an ECRS CST using `parse.vm` and lowers the ECRS CST into a `parse.grammar.Grammar`.
-/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@trivia`, `@token`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`, `@pratt`, `@extend(...)`), inline Pratt precedence tiers and arms, and trailing verbatim inline `{ ... }` action blocks.
+/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@trivia`, `@token`, `@inline`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`, `@pratt`, `@extend(...)`), inline Pratt precedence tiers and arms, and trailing verbatim inline `{ ... }` action blocks.
 module parse.peg;
 
 static import ecrs.context;
@@ -685,6 +685,9 @@ private bool applyZeroArgAttribute(const(char)[] tag, ref RuleAttributes attribu
 		attributes.hasRole = true;
 	} else if (tag == "token") {
 		attributes.role = parse.grammar.RuleRole.token;
+		attributes.hasRole = true;
+	} else if (tag == "inline") {
+		attributes.role = parse.grammar.RuleRole.inlined;
 		attributes.hasRole = true;
 	} else if (tag == "symbol") {
 		attributes.role = parse.grammar.RuleRole.symbol;

@@ -83,6 +83,7 @@ struct ByteOffset {
 /// Owned verbatim UTF-8 source text stored on a document root entity in the ECRS `Context`.
 struct DocumentSource {
 	fp.string.String text; /// Owned UTF-8 source buffer.
+	size_t cachedNodeCount = 0; /// Cached CST entity count under this root (`0` when uncached).
 }
 
 /// Ordered diagnostic entities attached to a document root entity (`ecrs.relation.Relates`).
@@ -212,6 +213,13 @@ void free(ref SyntaxTree tree) {
 
 // --- materialization and ECRS mutations --------------------------------------
 
+/// Result returned by `materializeEventsCounted` pairing the created root entity with the exact count of materialized CST nodes.
+package(parse) struct MaterializedRoot {
+	ecrs.registry.EntityId root = ecrs.registry.invalidEntity;
+	size_t nodeCount = 0;
+}
+
+// wrapper: public API returning only the root entity from materializeEventsCounted
 /// Materializes a balanced `ParseEvent` stream into ECRS entities inside `store` starting at `baseOffset`, returning the root `EntityId` or `invalidEntity` on refusal.
 ///
 /// Params:
@@ -236,75 +244,72 @@ void free(ref SyntaxTree tree) {
 /// assert(syntaxNodeOf(store, root).byteLength == 2);
 /// ---
 ecrs.registry.EntityId materializeEvents(ref ecrs.context.Context store, const(ParseEvent)[] events, size_t baseOffset = 0) @trusted {
-	if (events.length == 0) return ecrs.registry.invalidEntity;
+	return materializeEventsCounted(store, events, baseOffset).root;
+}
 
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) stack;
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) created;
-	scope(exit) fp.dynarray.free(stack);
-	scope(exit) fp.dynarray.free(created);
+/// Materializes a balanced `ParseEvent` stream into ECRS entities inside `store` starting at `baseOffset`, returning both the root `EntityId` and exact materialized node count.
+package(parse) MaterializedRoot materializeEventsCounted(ref ecrs.context.Context store, const(ParseEvent)[] events, size_t baseOffset = 0) @trusted {
+	MaterializedRoot empty;
+	if (events.length == 0) return empty;
 
+	size_t totalNodes = 0;
+	fp.dynarray.DynamicArray!uint childCounts;
+	scope(exit) fp.dynarray.free(childCounts);
+	if (events.length >= 64) cast(void) fp.dynarray.reserve(childCounts, events.length / 4 + 16);
+	if (!prescanEvents(events, totalNodes, childCounts)) return empty;
+
+	MaterializeIds ids;
+	if (!prepareMaterializeStorages(store, ids)) return empty;
+
+	immutable firstEntity = ecrs.context.addEntities(store, totalNodes);
+	if (firstEntity == ecrs.registry.invalidEntity) return empty;
+
+	OpenMaterializeFrame[maxCstDepth] openFrames;
+	size_t stackDepth = 0;
+	size_t nextEntityOffset = 0;
+	size_t nextOpenIndex = 0;
 	ecrs.registry.EntityId rootEntity = ecrs.registry.invalidEntity;
+
 	foreach (event; events) {
 		if (event.kind == EventKind.openNode) {
-			if (fp.dynarray.size(stack) >= maxCstDepth) {
-				cleanupCreated(store, created);
-				return ecrs.registry.invalidEntity;
+			immutable entity = cast(ecrs.registry.EntityId)(firstEntity + nextEntityOffset++);
+			immutable expectedChildren = childCounts[nextOpenIndex++];
+			immutable parentEnt = stackDepth > 0 ? openFrames[stackDepth - 1].entity : ecrs.registry.invalidEntity;
+			SyntaxNode nodeVal = SyntaxNode(cast(uint)(event.endByte - event.startByte), event.ruleId, event.tokenKind, NodeKind.rule, event.flags);
+			SyntaxNode* nodePtr = null;
+			ecrs.registry.EntityId* childCursor = null;
+			if (!attachMaterializedNode(store, ids, entity, nodeVal, baseOffset + event.startByte, parentEnt, expectedChildren, nodePtr, childCursor)) {
+				rollbackEntities(store, firstEntity, totalNodes);
+				return empty;
 			}
-			immutable entity = createNodeEntity(store, event, baseOffset, NodeKind.rule);
-			if (entity == ecrs.registry.invalidEntity || !fp.dynarray.pushBack(created, entity)) {
-				if (entity != ecrs.registry.invalidEntity) cast(void) ecrs.context.removeEntity(store, entity);
-				cleanupCreated(store, created);
-				return ecrs.registry.invalidEntity;
-			}
-			if (fp.dynarray.size(stack) > 0) {
-				if (!linkChild(store, *fp.dynarray.back(stack), entity)) {
-					cleanupCreated(store, created);
-					return ecrs.registry.invalidEntity;
-				}
-			} else {
-				rootEntity = entity;
-			}
-			if (!fp.dynarray.pushBack(stack, entity)) {
-				cleanupCreated(store, created);
-				return ecrs.registry.invalidEntity;
-			}
+			if (stackDepth > 0) *openFrames[stackDepth - 1].nextChildSlot++ = entity;
+			else rootEntity = entity;
+			openFrames[stackDepth++] = OpenMaterializeFrame(entity, nodePtr, childCursor);
 		} else if (event.kind == EventKind.closeNode) {
-			if (fp.dynarray.size(stack) == 0) {
-				cleanupCreated(store, created);
-				return ecrs.registry.invalidEntity;
-			}
-			immutable entity = *fp.dynarray.back(stack);
-			cast(void) fp.dynarray.removeLast(stack);
-			auto node = ecrs.context.findForWriting!SyntaxNode(store, entity);
-			if (node !is null) {
-				node.byteLength = cast(uint)(event.endByte - event.startByte);
-				node.flags |= event.flags;
-				propagateFlagsToParent(store, stack, node.flags);
-			}
+			auto frame = openFrames[--stackDepth];
+			frame.node.byteLength = cast(uint)(event.endByte - event.startByte);
+			frame.node.flags |= event.flags;
+			if (stackDepth > 0)
+				openFrames[stackDepth - 1].node.flags |= cast(ubyte)(frame.node.flags & (NodeFlag.hasError | NodeFlag.hasTrivia));
 		} else {
-			immutable entity = createLeafEntity(store, event, baseOffset);
-			if (entity == ecrs.registry.invalidEntity || !fp.dynarray.pushBack(created, entity)) {
-				if (entity != ecrs.registry.invalidEntity) cast(void) ecrs.context.removeEntity(store, entity);
-				cleanupCreated(store, created);
-				return ecrs.registry.invalidEntity;
+			immutable entity = cast(ecrs.registry.EntityId)(firstEntity + nextEntityOffset++);
+			immutable parentEnt = stackDepth > 0 ? openFrames[stackDepth - 1].entity : ecrs.registry.invalidEntity;
+			immutable leafVal = makeLeafSyntaxNode(event);
+			SyntaxNode* nodePtr = null;
+			ecrs.registry.EntityId* childCursor = null;
+			if (!attachMaterializedNode(store, ids, entity, leafVal, baseOffset + event.startByte, parentEnt, 0, nodePtr, childCursor)) {
+				rollbackEntities(store, firstEntity, totalNodes);
+				return empty;
 			}
-			if (fp.dynarray.size(stack) > 0) {
-				if (!linkChild(store, *fp.dynarray.back(stack), entity)) {
-					cleanupCreated(store, created);
-					return ecrs.registry.invalidEntity;
-				}
-				const leafNode = ecrs.context.getComponent!SyntaxNode(store, entity);
-				propagateFlagsToParent(store, stack, leafNode.flags);
+			if (stackDepth > 0) {
+				*openFrames[stackDepth - 1].nextChildSlot++ = entity;
+				openFrames[stackDepth - 1].node.flags |= cast(ubyte)(leafVal.flags & (NodeFlag.hasError | NodeFlag.hasTrivia));
 			} else {
 				rootEntity = entity;
 			}
 		}
 	}
-	if (fp.dynarray.size(stack) != 0 || rootEntity == ecrs.registry.invalidEntity) {
-		cleanupCreated(store, created);
-		return ecrs.registry.invalidEntity;
-	}
-	return rootEntity;
+	return MaterializedRoot(rootEntity, totalNodes);
 }
 
 /// Stores an owned copy of `source` in `DocumentSource` on `root`.
@@ -313,6 +318,7 @@ ecrs.registry.EntityId materializeEvents(ref ecrs.context.Context store, const(P
 ///   store = Target ECRS `Context`.
 ///   root = Document root entity.
 ///   source = UTF-8 document text to copy.
+///   cachedNodeCount = Optional cached CST node count under `root` (`0` when uncached).
 ///
 /// Returns: True on success, or false on allocation refusal.
 ///
@@ -325,7 +331,7 @@ ecrs.registry.EntityId materializeEvents(ref ecrs.context.Context store, const(P
 /// assert(setDocumentSource(store, root, "abc"));
 /// assert(sourceOf(store, root) == "abc");
 /// ---
-bool setDocumentSource(ref ecrs.context.Context store, ecrs.registry.EntityId root, const(char)[] source) @trusted {
+bool setDocumentSource(ref ecrs.context.Context store, ecrs.registry.EntityId root, const(char)[] source, size_t cachedNodeCount = 0) @trusted {
 	assert(root != ecrs.registry.invalidEntity, "root entity must be valid");
 
 	std.typecons.Nullable!(fp.string.String) copied;
@@ -333,6 +339,7 @@ bool setDocumentSource(ref ecrs.context.Context store, ecrs.registry.EntityId ro
 	if (copied.isNull) return false;
 	DocumentSource component;
 	component.text = copied.get;
+	component.cachedNodeCount = cachedNodeCount;
 	return ecrs.context.setComponent!DocumentSource(store, root, component);
 }
 
@@ -654,11 +661,15 @@ bool replaceSubtreeInStore(ref ecrs.context.Context store, ecrs.registry.EntityI
 	if (parentKids is null || anchor.childIndex >= fp.dynarray.size(parentKids.related)) return false;
 	if (!ecrs.context.setComponent!Parent(store, newSubtree, Parent([anchor.parentEntity]))) return false;
 	parentKids.related[anchor.childIndex] = newSubtree;
-	cast(void) removeSubtree(store, anchor.anchorEntity);
+	immutable removedCount = removeSubtree(store, anchor.anchorEntity);
 
 	updateAncestorsFrom(store, anchor.parentEntity);
-	if (!setDocumentSource(store, root, updatedSource)) return false;
-	return recomputeByteOffsets(store, root, 0);
+	size_t updatedNodeCount = 0;
+	const prevDoc = ecrs.context.findComponent!DocumentSource(store, root);
+	if (prevDoc !is null && prevDoc.cachedNodeCount >= removedCount)
+		updatedNodeCount = prevDoc.cachedNodeCount - removedCount + nodeCount(store, newSubtree);
+	if (!setDocumentSource(store, root, updatedSource, updatedNodeCount)) return false;
+	return shiftByteOffsetsAfter(store, root, anchor);
 }
 
 
@@ -997,27 +1008,33 @@ bool validateInvariants(ref const ecrs.context.Context store, ecrs.registry.Enti
 	const doc = ecrs.context.findComponent!DocumentSource(store, root);
 	if (doc !is null && rootNode.byteLength != fp.string.size(doc.text)) return false;
 
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
-	scope(exit) fp.dynarray.free(worklist);
-	if (!fp.dynarray.pushBack(worklist, root)) return false;
-	while (fp.dynarray.size(worklist) > 0) {
-		immutable entity = *fp.dynarray.back(worklist);
-		cast(void) fp.dynarray.removeLast(worklist);
-		const node = ecrs.context.findComponent!SyntaxNode(store, entity);
-		const offset = ecrs.context.findComponent!ByteOffset(store, entity);
-		if (node is null || offset is null) return false;
-		const kids = childrenOf(store, entity);
-		if (kids.length == 0) continue;
-		size_t cursor = offset.startByte;
-		foreach (child; kids) {
-			const childNode = ecrs.context.findComponent!SyntaxNode(store, child);
-			const childOffset = ecrs.context.findComponent!ByteOffset(store, child);
-			if (childNode is null || childOffset is null) return false;
-			if (childOffset.startByte != cursor) return false;
-			cursor += childNode.byteLength;
-			if (!fp.dynarray.pushBack(worklist, child)) return false;
+	struct CheckFrame {
+		ecrs.registry.EntityId entity;
+		size_t nextChild;
+		size_t cursor;
+		size_t expectedEnd;
+	}
+	CheckFrame[maxCstDepth] stack;
+	size_t depth = 1;
+	stack[0] = CheckFrame(root, 0, rootOffset.startByte, rootOffset.startByte + rootNode.byteLength);
+	while (depth > 0) {
+		auto frame = &stack[depth - 1];
+		const kids = childrenOf(store, frame.entity);
+		if (frame.nextChild >= kids.length) {
+			if (kids.length > 0 && frame.cursor != frame.expectedEnd) return false;
+			--depth;
+			continue;
 		}
-		if (cursor != offset.startByte + node.byteLength) return false;
+		immutable child = kids[frame.nextChild++];
+		const childNode = ecrs.context.findComponent!SyntaxNode(store, child);
+		const childOffset = ecrs.context.findComponent!ByteOffset(store, child);
+		if (childNode is null || childOffset is null) return false;
+		if (childOffset.startByte != frame.cursor) return false;
+		frame.cursor += childNode.byteLength;
+		if (childrenOf(store, child).length > 0) {
+			if (depth >= maxCstDepth) return false;
+			stack[depth++] = CheckFrame(child, 0, childOffset.startByte, childOffset.startByte + childNode.byteLength);
+		}
 	}
 	return true;
 }
@@ -1025,27 +1042,56 @@ bool validateInvariants(ref const ecrs.context.Context store, ecrs.registry.Enti
 
 // --- helpers -----------------------------------------------------------------
 
-private ecrs.registry.EntityId createNodeEntity(ref ecrs.context.Context store, ParseEvent event, size_t baseOffset, NodeKind kind) @trusted {
-	immutable entity = ecrs.context.addEntity(store);
-	if (entity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
-	SyntaxNode node;
-	node.byteLength = cast(uint)(event.endByte - event.startByte);
-	node.ruleId = event.ruleId;
-	node.tokenKind = event.tokenKind;
-	node.kind = kind;
-	node.flags = event.flags;
-	if (!ecrs.context.setComponent!SyntaxNode(store, entity, node)) {
-		cast(void) ecrs.context.removeEntity(store, entity);
-		return ecrs.registry.invalidEntity;
-	}
-	if (!ecrs.context.setComponent!ByteOffset(store, entity, ByteOffset(baseOffset + event.startByte))) {
-		cast(void) ecrs.context.removeEntity(store, entity);
-		return ecrs.registry.invalidEntity;
-	}
-	return entity;
+private struct MaterializeIds {
+	ecrs.registry.ComponentId syntaxId = fp.pointer.notFound;
+	ecrs.registry.ComponentId offsetId = fp.pointer.notFound;
+	ecrs.registry.ComponentId parentId = fp.pointer.notFound;
+	ecrs.registry.ComponentId childrenId = fp.pointer.notFound;
 }
 
-private ecrs.registry.EntityId createLeafEntity(ref ecrs.context.Context store, ParseEvent event, size_t baseOffset) @trusted {
+private struct OpenMaterializeFrame {
+	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity;
+	SyntaxNode* node = null;
+	ecrs.registry.EntityId* nextChildSlot = null;
+}
+
+private bool prescanEvents(const(ParseEvent)[] events, ref size_t totalNodes, ref fp.dynarray.DynamicArray!uint childCounts) @trusted {
+	size_t[maxCstDepth] openStack;
+	size_t depth = 0;
+	foreach (event; events) {
+		if (event.kind == EventKind.openNode) {
+			if (depth >= maxCstDepth) return false;
+			if (depth > 0) childCounts[openStack[depth - 1]]++;
+			immutable openSlot = fp.dynarray.size(childCounts);
+			if (!fp.dynarray.pushBack(childCounts, 0)) return false;
+			openStack[depth++] = openSlot;
+			totalNodes++;
+		} else if (event.kind == EventKind.closeNode) {
+			if (depth == 0) return false;
+			--depth;
+		} else {
+			if (depth > 0) childCounts[openStack[depth - 1]]++;
+			totalNodes++;
+		}
+		if (totalNodes > maxCstNodes) return false;
+	}
+	return depth == 0 && totalNodes > 0;
+}
+
+private bool prepareMaterializeStorages(ref ecrs.context.Context store, ref MaterializeIds ids) @trusted {
+	ids.syntaxId = ecrs.registry.componentId!SyntaxNode();
+	ids.offsetId = ecrs.registry.componentId!ByteOffset();
+	ids.parentId = ecrs.registry.componentId!Parent();
+	ids.childrenId = ecrs.registry.componentId!Children();
+	if (ids.syntaxId == fp.pointer.notFound || ids.offsetId == fp.pointer.notFound || ids.parentId == fp.pointer.notFound || ids.childrenId == fp.pointer.notFound)
+		return false;
+	if (ecrs.context.getStorage(store, ids.syntaxId, SyntaxNode.sizeof) is null) return false;
+	if (ecrs.context.getStorage(store, ids.offsetId, ByteOffset.sizeof) is null) return false;
+	if (ecrs.context.getStorage(store, ids.parentId, Parent.sizeof) is null) return false;
+	return ecrs.context.getStorage(store, ids.childrenId, Children.sizeof) !is null;
+}
+
+private SyntaxNode makeLeafSyntaxNode(ParseEvent event) {
 	NodeKind kind = NodeKind.token;
 	ubyte extraFlags = event.flags;
 	if (event.kind == EventKind.leafTrivia) {
@@ -1058,27 +1104,123 @@ private ecrs.registry.EntityId createLeafEntity(ref ecrs.context.Context store, 
 		kind = NodeKind.missing;
 		extraFlags |= NodeFlag.hasError;
 	}
-	event.flags = extraFlags;
-	return createNodeEntity(store, event, baseOffset, kind);
+	return SyntaxNode(cast(uint)(event.endByte - event.startByte), event.ruleId, event.tokenKind, kind, extraFlags);
 }
 
-private bool linkChild(ref ecrs.context.Context store, ecrs.registry.EntityId parent, ecrs.registry.EntityId child) @trusted {
-	auto kids = ecrs.context.ensureComponent!Children(store, parent);
-	if (kids is null || !fp.dynarray.pushBack(kids.related, child)) return false;
-	return ecrs.context.setComponent!Parent(store, child, Parent([parent]));
+private bool attachMaterializedNode(ref ecrs.context.Context store, ref const MaterializeIds ids, ecrs.registry.EntityId entity, SyntaxNode nodeVal, size_t startByte, ecrs.registry.EntityId parentEnt, uint expectedChildren, ref SyntaxNode* outNode, ref ecrs.registry.EntityId* outChildCursor) @trusted {
+	immutable hasParent = parentEnt != ecrs.registry.invalidEntity;
+	immutable hasChildren = expectedChildren > 0;
+	// Add the component with the largest ComponentId first so the entity's index list allocates once.
+	ubyte firstPick = 0;
+	ecrs.registry.ComponentId highestId = ids.syntaxId;
+	if (ids.offsetId > highestId) {
+		highestId = ids.offsetId;
+		firstPick = 1;
+	}
+	if (hasParent && ids.parentId > highestId) {
+		highestId = ids.parentId;
+		firstPick = 2;
+	}
+	if (hasChildren && ids.childrenId > highestId) firstPick = 3;
+
+	if (firstPick == 3) {
+		auto kidsPtr = cast(Children*) ecrs.context.addComponent(store, entity, ids.childrenId, Children.sizeof);
+		if (kidsPtr is null || fp.dynarray.growToSize(kidsPtr.related, expectedChildren) is null) return false;
+		outChildCursor = kidsPtr.related.ptr;
+	} else if (firstPick == 2) {
+		auto parentPtr = cast(Parent*) ecrs.context.addComponent(store, entity, ids.parentId, Parent.sizeof);
+		if (parentPtr is null) return false;
+		*parentPtr = Parent([parentEnt]);
+	} else if (firstPick == 1) {
+		auto offsetPtr = cast(ByteOffset*) ecrs.context.addComponent(store, entity, ids.offsetId, ByteOffset.sizeof);
+		if (offsetPtr is null) return false;
+		*offsetPtr = ByteOffset(startByte);
+	} else {
+		outNode = cast(SyntaxNode*) ecrs.context.addComponent(store, entity, ids.syntaxId, SyntaxNode.sizeof);
+		if (outNode is null) return false;
+		*outNode = nodeVal;
+	}
+
+	if (firstPick != 0) {
+		outNode = cast(SyntaxNode*) ecrs.context.addComponent(store, entity, ids.syntaxId, SyntaxNode.sizeof);
+		if (outNode is null) return false;
+		*outNode = nodeVal;
+	}
+	if (firstPick != 1) {
+		auto offsetPtr = cast(ByteOffset*) ecrs.context.addComponent(store, entity, ids.offsetId, ByteOffset.sizeof);
+		if (offsetPtr is null) return false;
+		*offsetPtr = ByteOffset(startByte);
+	}
+	if (hasParent && firstPick != 2) {
+		auto parentPtr = cast(Parent*) ecrs.context.addComponent(store, entity, ids.parentId, Parent.sizeof);
+		if (parentPtr is null) return false;
+		*parentPtr = Parent([parentEnt]);
+	}
+	if (hasChildren && firstPick != 3) {
+		auto kidsPtr = cast(Children*) ecrs.context.addComponent(store, entity, ids.childrenId, Children.sizeof);
+		if (kidsPtr is null || fp.dynarray.growToSize(kidsPtr.related, expectedChildren) is null) return false;
+		outChildCursor = kidsPtr.related.ptr;
+	}
+	return true;
 }
 
-private void propagateFlagsToParent(ref ecrs.context.Context store, ref const fp.dynarray.DynamicArray!(ecrs.registry.EntityId) stack, ubyte childFlags) @trusted {
-	if (fp.dynarray.size(stack) == 0) return;
-	immutable propagated = cast(ubyte)(childFlags & (NodeFlag.hasError | NodeFlag.hasTrivia));
-	if (propagated == 0) return;
-	auto parentNode = ecrs.context.findForWriting!SyntaxNode(store, *fp.dynarray.back(stack));
-	if (parentNode !is null) parentNode.flags |= propagated;
+private void rollbackEntities(ref ecrs.context.Context store, ecrs.registry.EntityId firstEntity, size_t count) @trusted {
+	foreach_reverse (offset; 0 .. count)
+		cast(void) ecrs.context.removeEntity(store, cast(ecrs.registry.EntityId)(firstEntity + offset));
 }
 
-private void cleanupCreated(ref ecrs.context.Context store, ref const fp.dynarray.DynamicArray!(ecrs.registry.EntityId) created) @trusted {
-	foreach_reverse (i; 0 .. fp.dynarray.size(created))
-		cast(void) ecrs.context.removeEntity(store, created[i]);
+private bool shiftByteOffsetsAfter(ref ecrs.context.Context store, ecrs.registry.EntityId root, ReparseAnchor anchor) @trusted {
+	immutable delta = cast(ptrdiff_t) anchor.newEndByte - cast(ptrdiff_t) anchor.oldEndByte;
+	if (delta == 0) return true;
+
+	immutable offsetId = ecrs.registry.componentId!ByteOffset();
+	immutable childrenId = ecrs.registry.componentId!Children();
+	if (offsetId == fp.pointer.notFound || childrenId == fp.pointer.notFound) return false;
+
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
+	scope(exit) fp.dynarray.free(worklist);
+
+	ecrs.registry.EntityId currentParent = anchor.parentEntity;
+	size_t currentChildIndex = anchor.childIndex;
+	foreach (level; 0 .. maxCstDepth) {
+		if (currentParent == ecrs.registry.invalidEntity) break;
+		const kidsComp = cast(const(Children)*) ecrs.context.findComponent(store, currentParent, childrenId, Children.sizeof);
+		if (kidsComp !is null) {
+			const kids = fp.dynarray.slice(kidsComp.related);
+			foreach (i; currentChildIndex + 1 .. kids.length) {
+				if (!fp.dynarray.pushBack(worklist, kids[i])) return false;
+			}
+		}
+		if (currentParent == root) break;
+		immutable grandParent = parentOf(store, currentParent);
+		if (grandParent == ecrs.registry.invalidEntity) break;
+		const grandKidsComp = cast(const(Children)*) ecrs.context.findComponent(store, grandParent, childrenId, Children.sizeof);
+		if (grandKidsComp is null) break;
+		const grandKids = fp.dynarray.slice(grandKidsComp.related);
+		size_t foundIndex = grandKids.length;
+		foreach (i, entry; grandKids) {
+			if (entry == currentParent) {
+				foundIndex = i;
+				break;
+			}
+		}
+		currentParent = grandParent;
+		currentChildIndex = foundIndex;
+	}
+
+	while (fp.dynarray.size(worklist) > 0) {
+		immutable entity = *fp.dynarray.back(worklist);
+		cast(void) fp.dynarray.removeLast(worklist);
+		auto offsetPtr = cast(ByteOffset*) ecrs.context.findForWriting(store, entity, offsetId, ByteOffset.sizeof);
+		if (offsetPtr !is null)
+			offsetPtr.startByte = cast(size_t)(cast(ptrdiff_t) offsetPtr.startByte + delta);
+		const kidsComp = cast(const(Children)*) ecrs.context.findComponent(store, entity, childrenId, Children.sizeof);
+		if (kidsComp !is null) {
+			foreach (child; fp.dynarray.slice(kidsComp.related))
+				if (!fp.dynarray.pushBack(worklist, child)) return false;
+		}
+	}
+	return true;
 }
 
 private void reverseFrames(F)(F[] items) {

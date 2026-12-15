@@ -78,6 +78,7 @@ You can place `@` annotations immediately above any rule definition in `.peg` te
 | --- | --- |
 | `@token` | Collapses all matched bytes of the rule into a single `NodeKind.token` ECRS leaf entity (keeps CSTs compact on identifiers, numbers, strings, and large character classes). |
 | `@trivia` | Marks whitespace/comment rules as `NodeKind.trivia`. If a `@trivia` rule contains nested sub-rules (such as `lineComment` or `blockComment` inside `ws`), those comment nodes stay distinct so semantic tokens and folding ranges see them while raw whitespace runs collapse into single trivia leaves. |
+| `@inline` | Marks a transparent factoring or lexical helper rule that emits no CST wrapper node (its children attach directly to the caller's node, and pure leaf helpers are bytecode-inlined at compile time). |
 | `@top` | Marks a direct top-level item under the start rule as an incremental reparsing anchor and outline item. |
 | `@symbol` | Surfaces the rule in `parse.editor.collectDocumentSymbols` (its display name and selection span come from its first `SemanticKind.identifier` descendant). |
 | `@fold` | Surfaces multi-line instances of the rule in `parse.editor.collectFoldingRanges`. |
@@ -532,7 +533,7 @@ The generated `-betterC` module provides:
 | `( expr )` | Grouping |
 | `^`, `^label` | Cut / commit (anonymous or labeled) |
 | `e~label(rec)`, `e~label` | Labeled recovery handler (`rec` defaults to epsilon) |
-| `@token`, `@trivia`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)` | Rule metadata, semantic token, and named action annotations |
+| `@token`, `@trivia`, `@inline`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)` | Rule metadata, inlining, semantic token, and named action annotations |
 | `@pratt`, `@pratt(ws)`, `@pratt(none)` | Built-in Pratt expression rule with tightest-first `--` / `-- name:` tiers and `\| fixity name <- pattern` arms |
 | `@extend(expr, fixity, anchor)` | Cross-file Pratt extension (`top`, `bottom`, `same: target`, `above: target`, `below: target`) |
 | `Rule <- expr { ... }` | Verbatim trailing inline action block (for external runtimes / JIT compilers) |

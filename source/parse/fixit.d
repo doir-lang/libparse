@@ -590,7 +590,7 @@ private bool emitWhitespaceSkip(ref parse.grammar.CompiledGrammar grammar, parse
 	foreach (range; spaces)
 		if (!fp.dynarray.pushBack(grammar.charRanges, range)) return false;
 	immutable classIndex = cast(uint) fp.dynarray.size(grammar.charClasses);
-	if (!fp.dynarray.pushBack(grammar.charClasses, parse.grammar.CharClassSpan(rangeStart, 2, parse.grammar.NegationMode.positive)))
+	if (!fp.dynarray.pushBack(grammar.charClasses, parse.grammar.makeCharClassSpan(spaces[], rangeStart, parse.grammar.NegationMode.positive)))
 		return false;
 	if (required && !emitCompiled(grammar, parse.grammar.OpCode.matchCharClass, classIndex)) return false;
 	if (triviaRule != parse.grammar.invalidRule)

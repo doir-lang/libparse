@@ -326,6 +326,49 @@ private void benchThroughput() @trusted {
 		}
 	}
 
+	// DOIR annotated (`@token` + `@trivia` + `@inline` factoring helpers) throughput at 32 KB and 128 KB
+	{
+		parse.grammar.Grammar grammar;
+		scope(exit) parse.grammar.free(grammar);
+		auto loaded = parse.peg.parsePegInto(grammar, doirPeg);
+		scope(exit) parse.peg.free(loaded);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Identifier"), parse.grammar.RuleRole.token);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Constant"), parse.grammar.RuleRole.token);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "LongComment"), parse.grammar.RuleRole.trivia);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "LineComment"), parse.grammar.RuleRole.trivia);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "_"), parse.grammar.RuleRole.trivia);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "wsc"), parse.grammar.RuleRole.trivia);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "assignment_value"), parse.grammar.RuleRole.inlined);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Type"), parse.grammar.RuleRole.inlined);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Terminator"), parse.grammar.RuleRole.inlined);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "deducible_type"), parse.grammar.RuleRole.inlined);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "block_start"), parse.grammar.RuleRole.inlined);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "UnicodeIdentifierStart"), parse.grammar.RuleRole.inlined);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "UnicodeIdentifierContinue"), parse.grammar.RuleRole.inlined);
+		parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "HexDigit"), parse.grammar.RuleRole.inlined);
+		auto compiled = parse.grammar.compileGrammar(grammar);
+		scope(exit) parse.grammar.free(compiled);
+
+		static immutable size_t[2] blockCounts = [240, 960];
+		static immutable size_t[2] iterCounts = [20, 6];
+		static immutable string[2] labels = ["DOIR annotated + @inline (~32 KB)", "DOIR annotated + @inline (~128 KB)"];
+		foreach (k; 0 .. 2) {
+			auto source = buildDoirSource(blockCounts[k]);
+			scope(exit) fp.string.free(source);
+			const slice = fp.string.slice(source);
+			auto warm = parse.vm.parseDocument(compiled, slice);
+			immutable nodes = parse.cst.nodeCount(warm.tree.store, warm.tree.root);
+			parse.vm.free(warm);
+
+			immutable start = bc.thread.monotonicNanoseconds();
+			foreach (i; 0 .. iterCounts[k]) {
+				auto parsed = parse.vm.parseDocument(compiled, slice);
+				parse.vm.free(parsed);
+			}
+			reportThroughput(labels[k], slice.length, iterCounts[k], bc.thread.monotonicNanoseconds() - start, nodes);
+		}
+	}
+
 	// DOIR+ throughput at ~4 KB, ~32 KB, ~128 KB
 	{
 		parse.grammar.Grammar grammar;
