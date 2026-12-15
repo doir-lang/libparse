@@ -70,7 +70,7 @@ assert(fp.string.equal(printed.get, "let count = 42;\n"));
 
 ---
 
-## 2. Rule Annotations, Trivia, and Editor Metadata
+## 2. Rule Annotations and Editor Metadata
 
 You can place `@` annotations immediately above any rule definition in `.peg` text (or configure the same metadata in D via `parse.grammar.setRuleRole`, `setRuleSemantic`, `setRuleDelimiter`, and `setRuleTopLevel`, or in C via `parse_grammar_set_rule_metadata`):
 
@@ -95,12 +95,71 @@ parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "Identifi
 
 ---
 
-## 3. Static Grammar Checks and Predictive Dispatch
+## 3. Trivia (Whitespace and Comments)
+
+Unlike a traditional lexer that discards spaces and comments before parsing, `libparse` builds a **lossless** ECRS CST where every source byte — whitespace, newlines, line comments, and block comments — is preserved verbatim so `parse.cst.printLossless` round-trips identically and fix-its or incremental edits never destroy user formatting.
+
+`@trivia` tells `libparse` which rules represent whitespace and comments rather than meaningful syntax.
+
+### Explicit vs. Automatic Trivia
+
+- **In regular PEG rules, trivia is explicit:** `@trivia` does **not** magically insert whitespace skipping between terms of a normal rule (`'let' ws ident` still needs `ws`).
+  Explicit placement gives you exact control where whitespace is forbidden (inside tokens, string interpolations, or significant-newline rules).
+- **In `@pratt` rules, trivia is automatic:** `@pratt` (with no argument) automatically skips the grammar's default trivia rule around every prefix, infix, and postfix operator.
+  The **first** `@trivia` rule declared in `.peg` becomes that grammar-wide default (`Grammar.triviaRule`), so always declare your top-level `ws` rule **before** helper comment rules (or override per rule with `@pratt(myWs)` / `@pratt(none)`, or in D via `parse.grammar.setTriviaRule`).
+
+### Recommended Pattern: Composite `ws` + Comment Sub-Rules
+
+```peg
+# Declare the top-level trivia rule FIRST so `@pratt` inherits `ws` automatically.
+@trivia
+ws <- ([ \t\r\n] / lineComment / blockComment)*
+
+@trivia
+@semantic(comment)
+lineComment <- '//' (![\r\n] .)*
+
+@trivia
+@semantic(comment)
+blockComment <- '/*' (!'*/' .)* '*/'
+```
+
+Here is what `parse.vm` emits in the ECRS CST for `@trivia` rules:
+
+1. **Zero-byte match (`ws` matches nothing):** Emits **no CST entity at all**, so placing `ws` generously in your grammar never bloats the ECRS store with empty nodes.
+2. **Flat trivia match (raw characters only, no nested rules — e.g. `"   \n  "`):** Collapses the entire run into a single `NodeKind.trivia` leaf with `NodeFlag.hasTrivia`, instead of emitting one leaf per byte.
+3. **Composite trivia match (nested comment sub-rules — e.g. `"  // note\n  "`):** Keeps `ws` as an internal container holding a collapsed `NodeKind.trivia` leaf for `"  "`, a distinct `lineComment` `NodeKind.trivia` leaf for `"// note"`, and a collapsed `NodeKind.trivia` leaf for `"\n  "`.
+
+Because comment sub-rules stay distinct inside `ws`:
+- `parse.editor.collectSemanticTokens` highlights `lineComment` and `blockComment` as `SemanticKind.comment` without highlighting plain spaces.
+- `parse.editor.collectFoldingRanges` automatically turns multi-line `blockComment` spans into `FoldingKind.comment` folding ranges.
+- `parse.cst.printLossless` still reprints every byte in order.
+
+### Common Idioms & Pitfalls
+
+- **Trailing-trivia convention:** Consume leading `ws` once at the start of your entry rule (`program <- ws item* !.`), then have every token/punctuation rule consume trailing `ws` (see `Spacing` in `tests/fixtures/peg.peg`). That avoids accidental `ws ws` gaps and keeps syntax rules clean.
+- **Significant newlines:** If newlines terminate statements (like `Terminator` in `tests/fixtures/doir.peg`), define two `@trivia` rules: a full multi-line `ws` (declared first) and a horizontal-only `hws <- ([ \t] / blockComment)*` for intra-line gaps — and pass `@pratt(hws)` if expressions should not cross line breaks.
+- **Use `@trivia` + `@semantic(comment)`, not `@token`:** Both `@token` and `@trivia` set `RuleRole`, so combining them lets the last one win. Marking comments `@trivia` keeps them distinguishable from syntax tokens when walking the CST.
+- **Skipping trivia in CST walkers and `parse.action`:** Flat trivia leaves have `NodeKind.trivia`, while composite trivia containers (such as a `ws` node holding a `lineComment`) keep `NodeKind.rule` with `RuleRole.trivia` on their rule. Check both when skipping all trivia:
+
+```d
+foreach (child; parse.cst.childrenOf(store, entity)) {
+	immutable childNode = parse.cst.syntaxNodeOf(store, child);
+	if (childNode.kind == parse.cst.NodeKind.trivia) continue;
+	if (childNode.ruleId < fp.dynarray.size(compiled.rules) && compiled.rules[childNode.ruleId].role == parse.grammar.RuleRole.trivia)
+		continue;
+	// Process meaningful syntax or token child here.
+}
+```
+
+---
+
+## 4. Static Grammar Checks and Predictive Dispatch
 
 `parse.grammar.compileGrammar` analyzes your grammar before emitting bytecode and records diagnostics in `compiled.warnings`:
 
 - **`WarningKind.leftRecursion` (fatal):** PEG cannot execute direct or indirect left-recursive rules (`expr <- expr '+' term`).
-  Use repetition (`term ('+' term)*`) or built-in Pratt expressions (Section 6).
+  Use repetition (`term ('+' term)*`) or built-in Pratt expressions (Section 7).
 - **`WarningKind.undefinedRule` (fatal):** A rule was referenced without a definition.
 - **`WarningKind.prefixShadowing` (warning):** A shorter literal alternative appears before a longer one sharing the same prefix (`'=' / '=='`).
 - **`WarningKind.unreachableAlternative` (warning):** A nullable alternative (`a? / b`) shadows every choice after it.
@@ -109,7 +168,7 @@ parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "Identifi
 
 ---
 
-## 4. Committed PEG: Cut (`^`), Labeled Failures, and Recovery
+## 5. Committed PEG: Cut (`^`), Labeled Failures, and Recovery
 
 In plain PEG, a syntax error halfway through a statement causes the entire statement alternative to fail and backtrack, losing the partial tree and often reporting the error far from the real mistake.
 
@@ -149,7 +208,7 @@ Even on arbitrarily broken input, the ECRS CST covers 100% of the source bytes v
 
 ---
 
-## 5. Extending an Existing Grammar
+## 6. Extending an Existing Grammar
 
 Calling `parse.peg.parsePegInto` multiple times on the same `Grammar` merges new rules and lets later files reuse or override rules from earlier ones.
 This is how `doir_plus.peg` extends `doir.peg`:
@@ -171,7 +230,7 @@ parse.grammar.setStartRule(grammar, parse.grammar.findRule(grammar, "plus_progra
 
 ---
 
-## 6. Built-In Pratt Precedence Climbing (`@pratt` and `@extend`)
+## 7. Built-In Pratt Precedence Climbing (`@pratt` and `@extend`)
 
 Instead of hand-writing ten cascading precedence rules (`addExpr`, `mulExpr`, `unaryExpr`, ...), declare a Pratt expression table directly in `.peg` with `@pratt`.
 Tiers run **tightest-first** (highest precedence at the top, right under the primary atom) separated by `--` or named `-- tierName:`:
@@ -249,7 +308,7 @@ seqAssign <- ':='
 
 ---
 
-## 7. Context-Sensitive Tokens via Lexical Hooks
+## 8. Context-Sensitive Tokens via Lexical Hooks
 
 Some tokens cannot be expressed in pure context-free PEG — for example, DOIR's multi-quote raw strings (`"""..."""`, `""""...""""`, closed by the exact run of quotes that opened them) or Python-style indentation.
 
@@ -270,7 +329,7 @@ assert(parse.grammar.bindRuleToHook(grammar, "RawString", hookId));
 
 ---
 
-## 8. Example-Based `bad` -> `good` Diagnostics and Self-Verified Fix-Its
+## 9. Example-Based `bad` -> `good` Diagnostics and Self-Verified Fix-Its
 
 Instead of hand-coding fragile error-message heuristics, declare concrete `bad` -> `good` pairs in a `parse.fixit.FixitSet`:
 
@@ -327,7 +386,7 @@ scope(exit) fp.string.free(rendered.get);
 
 ---
 
-## 9. ECRS Storage and Incremental Reparsing
+## 10. ECRS Storage and Incremental Reparsing
 
 Every parsed document lives inside an `ecrs.context.Context` (`parsed.tree.store`, or your own `Context` via `parse.vm.parseInto`):
 
@@ -355,7 +414,7 @@ Every untouched CST entity keeps its exact `EntityId` and any custom compiler or
 
 ---
 
-## 10. Semantic Actions (`@action(name)` and Inline `{ ... }` Blocks)
+## 11. Semantic Actions (`@action(name)` and Inline `{ ... }` Blocks)
 
 Because PEG parsers backtrack, `libparse` never runs side-effecting callbacks mid-parse.
 Instead, `parse.action` walks the committed ECRS CST (bottom-up post-order by default, like yacc, or top-down pre-order) and dispatches rule actions in O(1) time via a `RuleId`-indexed `BoundActions` table.
@@ -448,7 +507,7 @@ An upper runtime (such as a JIT compiler or embedded script engine) hooks in wit
 
 ---
 
-## 11. `.peg` Syntax Cheat Sheet
+## 12. `.peg` Syntax Cheat Sheet
 
 | Syntax | Meaning |
 | --- | --- |
