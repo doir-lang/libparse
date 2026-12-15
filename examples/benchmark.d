@@ -69,6 +69,11 @@ private void reportThroughput(const(char)[] label, size_t bytes, size_t iteratio
 	appendFixed2(line, mbPerSec);
 	cast(void) fp.string.append(line, "|nodes=");
 	appendUnsigned(line, nodeCount);
+	if (nodeCount > 0 && iterations > 0) {
+		immutable double nsPerEntity = (cast(double) elapsedNs / cast(double) iterations) / cast(double) nodeCount;
+		cast(void) fp.string.append(line, "|ns_entity=");
+		appendFixed2(line, nsPerEntity);
+	}
 	writeLine(fp.string.slice(line));
 }
 
@@ -388,8 +393,9 @@ private void benchThroughput() @trusted {
 		scope(exit) parse.grammar.free(compiled);
 
 		static immutable size_t[2] blockCounts = [240, 960];
-		static immutable size_t[2] iterCounts = [20, 6];
+		static immutable size_t[2] iterCounts = [40, 20];
 		static immutable string[2] labels = ["DOIR annotated + @inline (~32 KB)", "DOIR annotated + @inline (~128 KB)"];
+		static immutable string[2] parseOnlyLabels = ["DOIR parse-only (no free, ~32 KB)", "DOIR parse-only (no free, ~128 KB)"];
 		foreach (k; 0 .. 2) {
 			auto source = buildDoirSource(blockCounts[k]);
 			scope(exit) fp.string.free(source);
@@ -404,6 +410,15 @@ private void benchThroughput() @trusted {
 				parse.vm.free(parsed);
 			}
 			reportThroughput(labels[k], slice.length, iterCounts[k], bc.thread.monotonicNanoseconds() - start, nodes);
+
+			ulong parseOnlyNs = 0;
+			foreach (i; 0 .. iterCounts[k]) {
+				immutable iterStart = bc.thread.monotonicNanoseconds();
+				auto parsed = parse.vm.parseDocument(compiled, slice);
+				parseOnlyNs += bc.thread.monotonicNanoseconds() - iterStart;
+				parse.vm.free(parsed);
+			}
+			reportThroughput(parseOnlyLabels[k], slice.length, iterCounts[k], parseOnlyNs, nodes);
 		}
 	}
 
@@ -691,9 +706,10 @@ private void benchIncrementalAndPipeline() @trusted {
 			size_t hits = 0;
 			parse.action.ActionRegistry registry;
 			scope(exit) parse.action.free(registry);
-			cast(void) parse.action.registerRuleAction(registry, "Identifier", &countActionNode, &hits);
-			cast(void) parse.action.registerRuleAction(registry, "Constant", &countActionNode, &hits);
 			cast(void) parse.action.registerRuleAction(registry, "assignment", &countActionNode, &hits);
+			cast(void) parse.action.registerRuleAction(registry, "Block", &countActionNode, &hits);
+			cast(void) parse.action.registerRuleAction(registry, "FunctionType", &countActionNode, &hits);
+			cast(void) parse.action.registerRuleAction(registry, "parameter", &countActionNode, &hits);
 			auto bound = parse.action.bindActions(registry, compiled);
 			scope(exit) parse.action.free(bound);
 			enum size_t iters = 30;
@@ -741,10 +757,74 @@ private void benchIncrementalAndPipeline() @trusted {
 	}
 }
 
+private void profileDoirLoop() @trusted {
+	static immutable string doirPeg = import("doir.peg");
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, doirPeg);
+	scope(exit) parse.peg.free(loaded);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Identifier"), parse.grammar.RuleRole.token);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Constant"), parse.grammar.RuleRole.token);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "LongComment"), parse.grammar.RuleRole.trivia);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "LineComment"), parse.grammar.RuleRole.trivia);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "_"), parse.grammar.RuleRole.trivia);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "wsc"), parse.grammar.RuleRole.trivia);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "assignment_value"), parse.grammar.RuleRole.inlined);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Type"), parse.grammar.RuleRole.inlined);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Terminator"), parse.grammar.RuleRole.inlined);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "deducible_type"), parse.grammar.RuleRole.inlined);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "block_start"), parse.grammar.RuleRole.inlined);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "UnicodeIdentifierStart"), parse.grammar.RuleRole.inlined);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "UnicodeIdentifierContinue"), parse.grammar.RuleRole.inlined);
+	parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "HexDigit"), parse.grammar.RuleRole.inlined);
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+
+	auto source = buildDoirSource(960);
+	scope(exit) fp.string.free(source);
+	const slice = fp.string.slice(source);
+	size_t nodes = 0;
+	size_t tokens = 0;
+	size_t steps = 0;
+	ulong parseOnlyNs = 0;
+	enum size_t iters = 200;
+	foreach (i; 0 .. iters) {
+		immutable start = bc.thread.monotonicNanoseconds();
+		auto parsed = parse.vm.parseDocument(compiled, slice);
+		parseOnlyNs += bc.thread.monotonicNanoseconds() - start;
+		if (i == 0) {
+			nodes = parse.cst.nodeCount(parsed.tree.store, parsed.tree.root);
+			tokens = parse.cst.documentTokensOf(parsed.tree.store, parsed.tree.root).length;
+			steps = parsed.stepsExecuted;
+		}
+		parse.vm.free(parsed);
+	}
+	reportThroughput("PROFILE DOIR parse-only (~128 KB)", slice.length, iters, parseOnlyNs, nodes);
+	fp.string.String meta;
+	scope(exit) fp.string.free(meta);
+	cast(void) fp.string.append(meta, "PROFILE_META|steps=");
+	appendUnsigned(meta, steps);
+	cast(void) fp.string.append(meta, "|tokens=");
+	appendUnsigned(meta, tokens);
+	cast(void) fp.string.append(meta, "|nodes=");
+	appendUnsigned(meta, nodes);
+	cast(void) fp.string.append(meta, "|ns_step=");
+	appendFixed2(meta, (cast(double) parseOnlyNs / cast(double) iters) / cast(double) steps);
+	writeLine(fp.string.slice(meta));
+}
+
 /// Runs all `libparse` performance benchmarks and prints structured results.
 ///
+/// Params:
+///   argumentCount = Number of command-line arguments.
+///   argumentValues = NUL-terminated argument strings.
+///
 /// Returns: Zero on success.
-extern(C) int main() @trusted {
+extern(C) int main(int argumentCount, const(char)** argumentValues) @trusted {
+	if (argumentCount > 1 && fp.string.sliceTerminated(argumentValues[1]) == "--profile-doir") {
+		profileDoirLoop();
+		return 0;
+	}
 	benchCompileAndCodegen();
 	benchThroughput();
 	benchIncrementalAndPipeline();

@@ -417,7 +417,8 @@ scope(exit) fp.string.free(rendered.get);
 
 Every parsed document lives inside an `ecrs.context.Context` (`parsed.tree.store`, or your own `Context` via `parse.vm.parseInto`):
 
-- CST nodes are `ecrs.registry.EntityId` entities carrying `SyntaxNode`, `ByteOffset`, `Children`, and `Parent` components (`parse.cst.CstView` works directly with every `fp.tree` algorithm and `ecrs.datalog`).
+- Structural CST nodes are `ecrs.registry.EntityId` entities carrying `SyntaxNode` (with `startByte`, `byteLength`, `firstToken`, and `tokenCount` folded inline), `Children`, and `Parent` components (`parse.cst.CstView` works directly with every `fp.tree` algorithm and `ecrs.datalog`).
+- In the default `CstStorageMode.compact` mode, leaf tokens and trivia live in a contiguous `DocumentTokens` (`TokenEntry[]`) ECRS component on the document root, while `@token` rules carrying `@action(...)` are still materialized as ECRS entities so actions attach directly to them. Query leaves via `parse.cst.documentTokensOf`, `parse.cst.tokensOf`, `parse.cst.tokenTextOf`, `parse.cst.tokenAtOffset`, and `parse.cst.findDirectTokenByRule`, or opt into `CstStorageMode.expanded` via `ParseOptions.storageMode` when every leaf must be an ECRS entity.
 - The verbatim source lives in `DocumentSource` on the root entity.
 - Diagnostics and quick-fixes live as entities linked from `DocumentDiagnostics` with `DiagnosticInfo` and `DiagnosticTarget`.
 
@@ -480,7 +481,7 @@ static parse.action.ActionStatus evalNumber(ref ecrs.context.Context store, ref 
 		: parse.action.ActionStatus.abort;
 }
 
-static parse.action.ActionStatus evalSum(ref ecrs.context.Context store, ref const parse.action.ActionContext context, ) @nogc nothrow {
+static parse.action.ActionStatus evalSum(ref ecrs.context.Context store, ref const parse.action.ActionContext context) @nogc nothrow {
 	long total = 0;
 	foreach (child; parse.cst.childrenOf(store, context.entity)) {
 		const childValue = ecrs.context.findComponent!CalcValue(store, child);

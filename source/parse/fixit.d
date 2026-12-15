@@ -887,7 +887,7 @@ private parse.vm.ErrorProductionMatch tryTableErrorProduction(void* userData, re
 
 		// Preserve leading whitespace before matchStart losslessly as trivia.
 		if (matchStart > context.ruleStartOffset)
-			cast(void) fp.dynarray.pushBack(events, parse.cst.ParseEvent(context.ruleStartOffset, matchStart, parse.grammar.invalidRule, parse.grammar.invalidToken, parse.cst.EventKind.leafTrivia, parse.cst.NodeFlag.hasTrivia));
+			cast(void) fp.dynarray.pushBack(events, parse.cst.ParseEvent(cast(uint) context.ruleStartOffset, cast(uint) matchStart, parse.grammar.invalidRule, parse.grammar.invalidToken, parse.cst.EventKind.leafTrivia, parse.cst.NodeFlag.hasTrivia));
 		foreach (j; 0 .. fp.dynarray.size(trialEvents))
 			cast(void) fp.dynarray.pushBack(events, trialEvents[j]);
 

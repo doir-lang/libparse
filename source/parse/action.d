@@ -804,7 +804,7 @@ version(unittest) {
 
 	parse.grammar.Grammar grammar;
 	scope(exit) parse.grammar.free(grammar);
-	auto loaded = parse.peg.parsePegInto(grammar, "prog <- block !.\n@braces\nblock <- '{' leaf '}'\n@token\nleaf <- 'x'\n");
+	auto loaded = parse.peg.parsePegInto(grammar, "prog <- block !.\n@braces\nblock <- '{' leaf '}'\nleaf <- 'x'\n");
 	scope(exit) parse.peg.free(loaded);
 	assert(loaded.ok, "grammar loads");
 	auto compiled = parse.grammar.compileGrammar(grammar);

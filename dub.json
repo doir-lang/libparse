@@ -20,7 +20,7 @@
 		},
 		"libecrs": {
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
-			"version": "2deda3938833cece514919d7218191ecfaa7dcc2"
+			"version": "7bc318279f9d113f5c3c3dcb5586901c40665700"
 		}
 	},
 	"subConfigurations": {

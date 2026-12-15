@@ -196,34 +196,17 @@ fp.dynarray.DynamicArray!SemanticToken collectSemanticTokens(ref const parse.gra
 	scope(exit) fp.dynarray.free(lineStarts);
 	if (!buildLineStarts(source, lineStarts)) return tokens;
 
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
-	scope(exit) fp.dynarray.free(worklist);
-	if (!fp.dynarray.pushBack(worklist, root)) return tokens;
-
-	while (fp.dynarray.size(worklist) > 0) {
-		immutable entity = *fp.dynarray.back(worklist);
-		cast(void) fp.dynarray.removeLast(worklist);
-		immutable node = parse.cst.syntaxNodeOf(store, entity);
-		parse.grammar.SemanticKind kind = parse.grammar.SemanticKind.none;
-		if (node.ruleId < fp.dynarray.size(grammar.rules))
-			kind = grammar.rules[node.ruleId].semanticKind;
-		if (kind != parse.grammar.SemanticKind.none && node.byteLength > 0) {
-			immutable span = parse.cst.spanOf(store, entity);
-			immutable position = lookupLineColumn(lineStarts, span.startByte <= source.length ? span.startByte : source.length);
-			if (!fp.dynarray.pushBack(tokens, SemanticToken(span.startByte, node.byteLength, position.line, position.column, kind, 0))) {
-				fp.dynarray.free(tokens);
-				return tokens;
-			}
-			// Leaf semantic tokens suppress descending into internal sub-characters.
-			if (node.kind == parse.cst.NodeKind.token || node.kind == parse.cst.NodeKind.trivia || kind == parse.grammar.SemanticKind.comment || kind == parse.grammar.SemanticKind.string_ || kind == parse.grammar.SemanticKind.number || kind == parse.grammar.SemanticKind.identifier)
-				continue;
+	const docTokens = parse.cst.documentTokensOf(store, root);
+	if (docTokens.length > 0 && !hasStructuralSemanticRule(grammar)) {
+		if (!collectSemanticFromFlatTokens(grammar, source, lineStarts, docTokens, tokens)) {
+			fp.dynarray.free(tokens);
+			return tokens;
 		}
-		const kids = parse.cst.childrenOf(store, entity);
-		foreach_reverse (child; kids)
-			if (!fp.dynarray.pushBack(worklist, child)) {
-				fp.dynarray.free(tokens);
-				return tokens;
-			}
+		return tokens;
+	}
+	if (!collectSemanticFromTree(grammar, store, source, lineStarts, docTokens, root, tokens)) {
+		fp.dynarray.free(tokens);
+		return tokens;
 	}
 	return tokens;
 }
@@ -266,46 +249,10 @@ fp.dynarray.DynamicArray!FoldingRange collectFoldingRanges(ref const parse.gramm
 	scope(exit) fp.dynarray.free(lineStarts);
 	if (!buildLineStarts(source, lineStarts)) return ranges;
 
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
-	scope(exit) fp.dynarray.free(worklist);
-	if (!fp.dynarray.pushBack(worklist, root)) return ranges;
-
-	while (fp.dynarray.size(worklist) > 0) {
-		immutable entity = *fp.dynarray.back(worklist);
-		cast(void) fp.dynarray.removeLast(worklist);
-		immutable node = parse.cst.syntaxNodeOf(store, entity);
-		if (node.ruleId < fp.dynarray.size(grammar.rules) && node.byteLength > 0) {
-			const rule = &grammar.rules[node.ruleId];
-			bool isFoldable = false;
-			FoldingKind foldKind = FoldingKind.block;
-			if (rule.delimiterKind != parse.grammar.DelimiterKind.none) {
-				isFoldable = true;
-				foldKind = FoldingKind.block;
-			} else if (rule.role == parse.grammar.RuleRole.foldable) {
-				isFoldable = true;
-				foldKind = FoldingKind.region;
-			} else if (rule.semanticKind == parse.grammar.SemanticKind.comment) {
-				isFoldable = true;
-				foldKind = FoldingKind.comment;
-			}
-			if (isFoldable) {
-				immutable span = parse.cst.spanOf(store, entity);
-				immutable startPos = lookupLineColumn(lineStarts, span.startByte <= source.length ? span.startByte : source.length);
-				immutable endPos = lookupLineColumn(lineStarts, span.endByte <= source.length ? span.endByte : source.length);
-				if (endPos.line > startPos.line) {
-					if (!fp.dynarray.pushBack(ranges, FoldingRange(startPos.line, endPos.line, span.startByte, span.endByte, foldKind))) {
-						fp.dynarray.free(ranges);
-						return ranges;
-					}
-				}
-			}
-		}
-		const kids = parse.cst.childrenOf(store, entity);
-		foreach_reverse (child; kids)
-			if (!fp.dynarray.pushBack(worklist, child)) {
-				fp.dynarray.free(ranges);
-				return ranges;
-			}
+	const docTokens = parse.cst.documentTokensOf(store, root);
+	if (!collectFoldsRecursive(grammar, store, source, lineStarts, docTokens, root, ranges, 0)) {
+		fp.dynarray.free(ranges);
+		return ranges;
 	}
 	return ranges;
 }
@@ -361,12 +308,12 @@ fp.dynarray.DynamicArray!DocumentSymbol collectDocumentSymbols(ref const parse.g
 		if (node.ruleId < fp.dynarray.size(grammar.rules) && node.byteLength > 0) {
 			const rule = &grammar.rules[node.ruleId];
 			if (rule.role == parse.grammar.RuleRole.symbol || rule.topLevel == parse.grammar.TopLevelPolicy.topLevelItem) {
-				immutable nameEntity = findFirstIdentifierChild(grammar, store, frame.entity);
-				if (nameEntity != ecrs.registry.invalidEntity) {
-					const nameText = parse.cst.textOf(store, root, nameEntity);
-					if (nameText.length > 0) {
+				parse.cst.ByteSpan nameSpan;
+				if (findFirstIdentifierSpan(grammar, store, root, frame.entity, nameSpan, 0)) {
+					const source = parse.cst.sourceOf(store, root);
+					if (nameSpan.endByte <= source.length && nameSpan.startByte < nameSpan.endByte) {
+						const nameText = source[nameSpan.startByte .. nameSpan.endByte];
 						immutable fullSpan = parse.cst.spanOf(store, frame.entity);
-						immutable nameSpan = parse.cst.spanOf(store, nameEntity);
 						DocumentSymbol symbol;
 						std.typecons.Nullable!(fp.string.String) copied;
 						copied = fp.string.clone(nameText);
@@ -570,29 +517,174 @@ private bool pushConvertedDiagnostic(ref diagnose.diagnostics.Manager manager, c
 	return diagnose.diagnostics.push(manager, diagnostic) !is null;
 }
 
-private ecrs.registry.EntityId findFirstIdentifierChild(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root) @trusted {
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
-	scope(exit) fp.dynarray.free(worklist);
-	const rootKids = parse.cst.childrenOf(store, root);
-	foreach_reverse (child; rootKids)
-		if (!fp.dynarray.pushBack(worklist, child)) return ecrs.registry.invalidEntity;
-
-	while (fp.dynarray.size(worklist) > 0) {
-		immutable entity = *fp.dynarray.back(worklist);
-		cast(void) fp.dynarray.removeLast(worklist);
-		immutable node = parse.cst.syntaxNodeOf(store, entity);
-		if (node.ruleId < fp.dynarray.size(grammar.rules)) {
-			const rule = &grammar.rules[node.ruleId];
-			if (rule.semanticKind == parse.grammar.SemanticKind.identifier) return entity;
-			// Do not steal an identifier from a nested symbol declaration.
-			if (rule.role == parse.grammar.RuleRole.symbol || rule.topLevel == parse.grammar.TopLevelPolicy.topLevelItem)
-				continue;
-		}
-		const kids = parse.cst.childrenOf(store, entity);
-		foreach_reverse (child; kids)
-			if (!fp.dynarray.pushBack(worklist, child)) return ecrs.registry.invalidEntity;
+private bool hasStructuralSemanticRule(ref const parse.grammar.CompiledGrammar grammar) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
+		const rule = &grammar.rules[i];
+		if (rule.semanticKind == parse.grammar.SemanticKind.none) continue;
+		if (rule.role != parse.grammar.RuleRole.token && !rule.isLeafTrivia) return true;
 	}
-	return ecrs.registry.invalidEntity;
+	return false;
+}
+
+private bool emitSemanticSpan(const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, size_t startByte, size_t byteLength, parse.grammar.SemanticKind kind, ref fp.dynarray.DynamicArray!SemanticToken tokens) @trusted {
+	if (kind == parse.grammar.SemanticKind.none || byteLength == 0) return true;
+	immutable position = lookupLineColumn(lineStarts, startByte <= source.length ? startByte : source.length);
+	return fp.dynarray.pushBack(tokens, SemanticToken(startByte, byteLength, position.line, position.column, kind, 0));
+}
+
+private bool collectSemanticFromFlatTokens(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, const(parse.cst.TokenEntry)[] docTokens, ref fp.dynarray.DynamicArray!SemanticToken tokens) @trusted {
+	immutable ruleCount = fp.dynarray.size(grammar.rules);
+	const rulesPtr = grammar.rules.ptr;
+	foreach (entry; docTokens) {
+		if (entry.ruleId >= ruleCount || entry.byteLength == 0) continue;
+		immutable kind = rulesPtr[entry.ruleId].semanticKind;
+		if (kind == parse.grammar.SemanticKind.none) continue;
+		if (!emitSemanticSpan(source, lineStarts, entry.startByte, entry.byteLength, kind, tokens)) return false;
+	}
+	return true;
+}
+
+private bool emitSemanticTokenRange(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, const(parse.cst.TokenEntry)[] docTokens, size_t startIndex, size_t endIndex, ref fp.dynarray.DynamicArray!SemanticToken tokens) @trusted {
+	if (docTokens.length == 0 || startIndex >= endIndex || endIndex > docTokens.length) return true;
+	immutable ruleCount = fp.dynarray.size(grammar.rules);
+	const rulesPtr = grammar.rules.ptr;
+	foreach (index; startIndex .. endIndex) {
+		immutable entry = docTokens[index];
+		if (entry.ruleId >= ruleCount || entry.byteLength == 0) continue;
+		immutable kind = rulesPtr[entry.ruleId].semanticKind;
+		if (kind == parse.grammar.SemanticKind.none) continue;
+		if (!emitSemanticSpan(source, lineStarts, entry.startByte, entry.byteLength, kind, tokens)) return false;
+	}
+	return true;
+}
+
+// bounded: depth is capped at `parse.cst.maxCstDepth`
+private bool collectSemanticFromTree(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, const(parse.cst.TokenEntry)[] docTokens, ecrs.registry.EntityId entity, ref fp.dynarray.DynamicArray!SemanticToken tokens, size_t depth = 0) @trusted {
+	if (depth >= parse.cst.maxCstDepth) return true;
+	immutable node = parse.cst.syntaxNodeOf(store, entity);
+	parse.grammar.SemanticKind kind = parse.grammar.SemanticKind.none;
+	if (node.ruleId < fp.dynarray.size(grammar.rules))
+		kind = grammar.rules[node.ruleId].semanticKind;
+	if (kind != parse.grammar.SemanticKind.none && node.byteLength > 0) {
+		if (!emitSemanticSpan(source, lineStarts, node.startByte, node.byteLength, kind, tokens)) return false;
+		if (node.kind == parse.cst.NodeKind.token || node.kind == parse.cst.NodeKind.trivia || kind == parse.grammar.SemanticKind.comment || kind == parse.grammar.SemanticKind.string_ || kind == parse.grammar.SemanticKind.number || kind == parse.grammar.SemanticKind.identifier)
+			return true;
+	}
+	size_t tokenCursor = node.firstToken;
+	immutable tokenEnd = cast(size_t) node.firstToken + node.tokenCount;
+	foreach (child; parse.cst.childrenOf(store, entity)) {
+		immutable childNode = parse.cst.syntaxNodeOf(store, child);
+		if (!emitSemanticTokenRange(grammar, source, lineStarts, docTokens, tokenCursor, childNode.firstToken, tokens))
+			return false;
+		if (!collectSemanticFromTree(grammar, store, source, lineStarts, docTokens, child, tokens, depth + 1))
+			return false;
+		immutable childEnd = cast(size_t) childNode.firstToken + childNode.tokenCount;
+		if (childEnd > tokenCursor) tokenCursor = childEnd;
+	}
+	return emitSemanticTokenRange(grammar, source, lineStarts, docTokens, tokenCursor, tokenEnd, tokens);
+}
+
+private bool emitFoldIfMultiline(const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, size_t startByte, size_t endByte, FoldingKind kind, ref fp.dynarray.DynamicArray!FoldingRange ranges) @trusted {
+	immutable startPos = lookupLineColumn(lineStarts, startByte <= source.length ? startByte : source.length);
+	immutable endPos = lookupLineColumn(lineStarts, endByte <= source.length ? endByte : source.length);
+	if (endPos.line <= startPos.line) return true;
+	return fp.dynarray.pushBack(ranges, FoldingRange(startPos.line, endPos.line, startByte, endByte, kind));
+}
+
+private bool emitCommentFoldsInRange(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, const(parse.cst.TokenEntry)[] docTokens, size_t startIndex, size_t endIndex, ref fp.dynarray.DynamicArray!FoldingRange ranges) @trusted {
+	if (docTokens.length == 0 || startIndex >= endIndex || endIndex > docTokens.length) return true;
+	immutable ruleCount = fp.dynarray.size(grammar.rules);
+	const rulesPtr = grammar.rules.ptr;
+	foreach (index; startIndex .. endIndex) {
+		immutable entry = docTokens[index];
+		if (entry.ruleId >= ruleCount || entry.byteLength == 0) continue;
+		if (rulesPtr[entry.ruleId].semanticKind != parse.grammar.SemanticKind.comment) continue;
+		if (!emitFoldIfMultiline(source, lineStarts, entry.startByte, cast(size_t) entry.startByte + entry.byteLength, FoldingKind.comment, ranges))
+			return false;
+	}
+	return true;
+}
+
+// bounded: depth is capped at `parse.cst.maxCstDepth`
+private bool collectFoldsRecursive(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, const(parse.cst.TokenEntry)[] docTokens, ecrs.registry.EntityId entity, ref fp.dynarray.DynamicArray!FoldingRange ranges, size_t depth) @trusted {
+	if (depth >= parse.cst.maxCstDepth) return true;
+	immutable node = parse.cst.syntaxNodeOf(store, entity);
+	bool isCommentNode = false;
+	if (node.ruleId < fp.dynarray.size(grammar.rules) && node.byteLength > 0) {
+		const rule = &grammar.rules[node.ruleId];
+		bool isFoldable = false;
+		FoldingKind foldKind = FoldingKind.block;
+		if (rule.delimiterKind != parse.grammar.DelimiterKind.none) {
+			isFoldable = true;
+			foldKind = FoldingKind.block;
+		} else if (rule.role == parse.grammar.RuleRole.foldable) {
+			isFoldable = true;
+			foldKind = FoldingKind.region;
+		} else if (rule.semanticKind == parse.grammar.SemanticKind.comment) {
+			isFoldable = true;
+			isCommentNode = true;
+			foldKind = FoldingKind.comment;
+		}
+		if (isFoldable && !emitFoldIfMultiline(source, lineStarts, node.startByte, node.startByte + node.byteLength, foldKind, ranges))
+			return false;
+		if (isCommentNode) return true;
+	}
+	size_t tokenCursor = node.firstToken;
+	immutable tokenEnd = cast(size_t) node.firstToken + node.tokenCount;
+	foreach (child; parse.cst.childrenOf(store, entity)) {
+		immutable childNode = parse.cst.syntaxNodeOf(store, child);
+		if (!emitCommentFoldsInRange(grammar, source, lineStarts, docTokens, tokenCursor, childNode.firstToken, ranges))
+			return false;
+		if (!collectFoldsRecursive(grammar, store, source, lineStarts, docTokens, child, ranges, depth + 1))
+			return false;
+		immutable childEnd = cast(size_t) childNode.firstToken + childNode.tokenCount;
+		if (childEnd > tokenCursor) tokenCursor = childEnd;
+	}
+	return emitCommentFoldsInRange(grammar, source, lineStarts, docTokens, tokenCursor, tokenEnd, ranges);
+}
+
+private bool findIdentifierInTokenRange(ref const parse.grammar.CompiledGrammar grammar, const(parse.cst.TokenEntry)[] docTokens, size_t startIndex, size_t endIndex, ref parse.cst.ByteSpan outSpan) @trusted {
+	if (docTokens.length == 0 || startIndex >= endIndex || endIndex > docTokens.length) return false;
+	immutable ruleCount = fp.dynarray.size(grammar.rules);
+	const rulesPtr = grammar.rules.ptr;
+	foreach (index; startIndex .. endIndex) {
+		immutable entry = docTokens[index];
+		if (entry.ruleId >= ruleCount || entry.byteLength == 0) continue;
+		if (rulesPtr[entry.ruleId].semanticKind == parse.grammar.SemanticKind.identifier) {
+			outSpan = parse.cst.ByteSpan(entry.startByte, cast(size_t) entry.startByte + entry.byteLength);
+			return true;
+		}
+	}
+	return false;
+}
+
+// bounded: depth is capped at `parse.cst.maxCstDepth`
+private bool findFirstIdentifierSpan(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root, ecrs.registry.EntityId entity, ref parse.cst.ByteSpan outSpan, size_t depth) @trusted {
+	if (depth >= parse.cst.maxCstDepth) return false;
+	immutable node = parse.cst.syntaxNodeOf(store, entity);
+	if (depth > 0 && node.ruleId < fp.dynarray.size(grammar.rules)) {
+		const rule = &grammar.rules[node.ruleId];
+		if (rule.semanticKind == parse.grammar.SemanticKind.identifier) {
+			outSpan = parse.cst.ByteSpan(node.startByte, node.startByte + node.byteLength);
+			return true;
+		}
+		// Do not steal an identifier from a nested symbol declaration.
+		if (rule.role == parse.grammar.RuleRole.symbol || rule.topLevel == parse.grammar.TopLevelPolicy.topLevelItem)
+			return false;
+	}
+	const docTokens = parse.cst.documentTokensOf(store, root);
+	size_t tokenCursor = node.firstToken;
+	immutable tokenEnd = cast(size_t) node.firstToken + node.tokenCount;
+	foreach (child; parse.cst.childrenOf(store, entity)) {
+		immutable childNode = parse.cst.syntaxNodeOf(store, child);
+		if (findIdentifierInTokenRange(grammar, docTokens, tokenCursor, childNode.firstToken, outSpan))
+			return true;
+		if (findFirstIdentifierSpan(grammar, store, root, child, outSpan, depth + 1))
+			return true;
+		immutable childEnd = cast(size_t) childNode.firstToken + childNode.tokenCount;
+		if (childEnd > tokenCursor) tokenCursor = childEnd;
+	}
+	return findIdentifierInTokenRange(grammar, docTokens, tokenCursor, tokenEnd, outSpan);
 }
 
 

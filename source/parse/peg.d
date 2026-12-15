@@ -5,6 +5,7 @@ module parse.peg;
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
+static import fp.pointer;
 static import fp.string;
 static import fp.string.ascii;
 static import fp.string.unicode;
@@ -757,15 +758,13 @@ private bool collectAttrArgs(ref LowerContext lower, ecrs.registry.EntityId args
 		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.attrItem) continue;
 		if (count >= items.length) return false;
 		AttrArgument item;
+		size_t ignoredOffset = 0;
 		immutable pairNode = findChildByRule(*lower.store, child, lower.ids.attrKeyValue);
 		if (pairNode != ecrs.registry.invalidEntity) {
-			immutable keyNode = findChildByRule(*lower.store, pairNode, lower.ids.attrKey);
-			immutable valNode = findChildByRule(*lower.store, pairNode, lower.ids.attrValue);
-			if (keyNode != ecrs.registry.invalidEntity) item.key = parse.cst.textOf(*lower.store, lower.root, keyNode);
-			if (valNode != ecrs.registry.invalidEntity) item.value = parse.cst.textOf(*lower.store, lower.root, valNode);
+			item.key = directTokenText(lower, pairNode, lower.ids.attrKey, ignoredOffset);
+			item.value = directTokenText(lower, pairNode, lower.ids.attrValue, ignoredOffset);
 		} else {
-			immutable valNode = findChildByRule(*lower.store, child, lower.ids.attrValue);
-			if (valNode != ecrs.registry.invalidEntity) item.value = parse.cst.textOf(*lower.store, lower.root, valNode);
+			item.value = directTokenText(lower, child, lower.ids.attrValue, ignoredOffset);
 		}
 		items[count++] = item;
 	}
@@ -822,15 +821,14 @@ private bool applyExtendAttribute(ref LowerContext lower, size_t offset, const(A
 }
 
 private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrEntity, ref RuleAttributes attributes, ref PegLoadResult result) @trusted {
-	const(char)[] tag = null;
+	size_t ignoredOffset = 0;
+	const(char)[] tag = directTokenText(lower, attrEntity, lower.ids.attrName, ignoredOffset);
 	AttrArgument[4] arguments;
 	size_t argCount = 0;
 	immutable offset = parse.cst.spanOf(*lower.store, attrEntity).startByte;
 	foreach (child; parse.cst.childrenOf(*lower.store, attrEntity)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
-		if (childRule == lower.ids.attrName) {
-			tag = parse.cst.textOf(*lower.store, lower.root, child);
-		} else if (childRule == lower.ids.attrArgs) {
+		if (childRule == lower.ids.attrArgs) {
 			if (!collectAttrArgs(lower, child, arguments, argCount)) {
 				failLower(lower, result, offset, "too many arguments in rule annotation");
 				return false;
@@ -926,8 +924,9 @@ private parse.grammar.RuleId resolvePrattAtomRule(ref LowerContext lower, const(
 
 private bool lowerPrattArm(ref LowerContext lower, parse.grammar.RuleId ownerRule, parse.grammar.PrattId prattId, ecrs.registry.EntityId armEntity, ref uint currentTier, ref PegLoadResult result) @trusted {
 	RuleAttributes armAttrs;
-	const(char)[] armName = null;
-	const(char)[] fixityText = null;
+	size_t ignoredOffset = 0;
+	const(char)[] fixityText = directTokenText(lower, armEntity, lower.ids.fixity, ignoredOffset);
+	const(char)[] armName = directTokenText(lower, armEntity, lower.ids.ident, ignoredOffset);
 	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
 	immutable offset = parse.cst.spanOf(*lower.store, armEntity).startByte;
@@ -935,10 +934,6 @@ private bool lowerPrattArm(ref LowerContext lower, parse.grammar.RuleId ownerRul
 		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
 		if (childRule == lower.ids.attribute) {
 			if (!applyAttribute(lower, child, armAttrs, result)) return false;
-		} else if (childRule == lower.ids.fixity) {
-			fixityText = parse.cst.textOf(*lower.store, lower.root, child);
-		} else if (childRule == lower.ids.ident) {
-			armName = parse.cst.textOf(*lower.store, lower.root, child);
 		} else if (childRule == lower.ids.choice) {
 			choiceEntity = child;
 		} else if (childRule == lower.ids.actionBlock) {
@@ -1002,8 +997,8 @@ private bool lowerPrattRule(ref LowerContext lower, parse.grammar.RuleId ruleId,
 		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.prattItem) continue;
 		immutable tierEntity = findChildByRule(*lower.store, child, lower.ids.prattTier);
 		if (tierEntity != ecrs.registry.invalidEntity) {
-			immutable nameEntity = findChildByRule(*lower.store, tierEntity, lower.ids.tierName);
-			const tierNameText = nameEntity != ecrs.registry.invalidEntity ? parse.cst.textOf(*lower.store, lower.root, nameEntity) : null;
+			size_t ignoredOffset = 0;
+			const tierNameText = directTokenText(lower, tierEntity, lower.ids.tierName, ignoredOffset);
 			currentTier = parse.grammar.addPrattTier(*lower.target, prattId, tierNameText);
 			if (currentTier == uint.max) {
 				failLower(lower, result, parse.cst.spanOf(*lower.store, tierEntity).startByte, "allocation refused while adding Pratt tier");
@@ -1021,7 +1016,8 @@ private bool lowerPrattRule(ref LowerContext lower, parse.grammar.RuleId ruleId,
 
 private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
 	RuleAttributes attributes;
-	const(char)[] ruleName = null;
+	size_t ignoredOffset = 0;
+	const(char)[] ruleName = directTokenText(lower, entity, lower.ids.ident, ignoredOffset);
 	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
 	bool hasPrattItems = false;
@@ -1030,8 +1026,6 @@ private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity,
 		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
 		if (childRule == lower.ids.attribute) {
 			if (!applyAttribute(lower, child, attributes, result)) return false;
-		} else if (childRule == lower.ids.ident) {
-			ruleName = parse.cst.textOf(*lower.store, lower.root, child);
 		} else if (childRule == lower.ids.choice) {
 			choiceEntity = child;
 		} else if (childRule == lower.ids.actionBlock) {
@@ -1148,15 +1142,13 @@ private parse.grammar.ExprId lowerPrefix(ref LowerContext lower, ecrs.registry.E
 
 private parse.grammar.ExprId lowerCut(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
 	parse.grammar.LabelId label = parse.grammar.invalidLabel;
-	immutable labelEntity = findChildByRule(*lower.store, entity, lower.ids.labelName);
-	if (labelEntity != ecrs.registry.invalidEntity) {
-		const labelText = parse.cst.textOf(*lower.store, lower.root, labelEntity);
-		if (labelText.length > 0) {
-			label = parse.grammar.internLabel(*lower.target, labelText);
-			if (label == parse.grammar.invalidLabel) {
-				failLower(lower, result, 0, "allocation refused");
-				return parse.grammar.invalidExpr;
-			}
+	size_t ignoredOffset = 0;
+	const labelText = directTokenText(lower, entity, lower.ids.labelName, ignoredOffset);
+	if (labelText.length > 0) {
+		label = parse.grammar.internLabel(*lower.target, labelText);
+		if (label == parse.grammar.invalidLabel) {
+			failLower(lower, result, 0, "allocation refused");
+			return parse.grammar.invalidExpr;
 		}
 	}
 	immutable created = parse.grammar.exprCut(*lower.target, label);
@@ -1191,15 +1183,13 @@ private parse.grammar.ExprId lowerPostfix(ref LowerContext lower, ecrs.registry.
 // bounded: depth is capped at `maxPegDepth`
 private parse.grammar.ExprId lowerRecover(ref LowerContext lower, ecrs.registry.EntityId entity, parse.grammar.ExprId bodyExpr, ref PegLoadResult result, size_t depth) @trusted {
 	parse.grammar.LabelId label = parse.grammar.invalidLabel;
-	immutable labelEntity = findChildByRule(*lower.store, entity, lower.ids.labelName);
-	if (labelEntity != ecrs.registry.invalidEntity) {
-		const labelText = parse.cst.textOf(*lower.store, lower.root, labelEntity);
-		if (labelText.length > 0) {
-			label = parse.grammar.internLabel(*lower.target, labelText);
-			if (label == parse.grammar.invalidLabel) {
-				failLower(lower, result, 0, "allocation refused");
-				return parse.grammar.invalidExpr;
-			}
+	size_t ignoredOffset = 0;
+	const labelText = directTokenText(lower, entity, lower.ids.labelName, ignoredOffset);
+	if (labelText.length > 0) {
+		label = parse.grammar.internLabel(*lower.target, labelText);
+		if (label == parse.grammar.invalidLabel) {
+			failLower(lower, result, 0, "allocation refused");
+			return parse.grammar.invalidExpr;
 		}
 	}
 	parse.grammar.ExprId recovery = parse.grammar.invalidExpr;
@@ -1228,20 +1218,23 @@ private parse.grammar.ExprId lowerPrimary(ref LowerContext lower, ecrs.registry.
 			return anyId;
 		}
 		if (ruleId == lower.ids.stringTerm) {
-			immutable litEntity = findChildByRule(*lower.store, child, lower.ids.stringLit);
-			return lowerStringLiteral(lower, litEntity, result);
+			size_t litOffset = 0;
+			const raw = directTokenText(lower, child, lower.ids.stringLit, litOffset);
+			return lowerStringLiteral(lower, raw, litOffset, result);
 		}
 		if (ruleId == lower.ids.classTerm) {
-			immutable classEntity = findChildByRule(*lower.store, child, lower.ids.charClass);
-			return lowerCharClass(lower, classEntity, result);
+			size_t classOffset = 0;
+			const raw = directTokenText(lower, child, lower.ids.charClass, classOffset);
+			return lowerCharClass(lower, raw, classOffset, result);
 		}
 		if (ruleId == lower.ids.unicodeTerm) {
-			immutable unicodeEntity = findChildByRule(*lower.store, child, lower.ids.unicodeClass);
-			return lowerUnicodeClass(lower, unicodeEntity, result);
+			size_t uniOffset = 0;
+			const raw = directTokenText(lower, child, lower.ids.unicodeClass, uniOffset);
+			return lowerUnicodeClass(lower, raw, uniOffset, result);
 		}
 		if (ruleId == lower.ids.ruleRef) {
-			immutable nameEntity = findChildByRule(*lower.store, child, lower.ids.ident);
-			const ruleName = parse.cst.textOf(*lower.store, lower.root, nameEntity);
+			size_t ignoredOffset = 0;
+			const ruleName = directTokenText(lower, child, lower.ids.ident, ignoredOffset);
 			immutable refRuleId = parse.grammar.addRule(*lower.target, ruleName);
 			if (refRuleId == parse.grammar.invalidRule) {
 				failLower(lower, result, 0, "allocation refused");
@@ -1254,6 +1247,21 @@ private parse.grammar.ExprId lowerPrimary(ref LowerContext lower, ecrs.registry.
 	}
 	failLower(lower, result, parse.cst.spanOf(*lower.store, entity).startByte, "unexpected primary node");
 	return parse.grammar.invalidExpr;
+}
+
+private const(char)[] directTokenText(ref const LowerContext lower, ecrs.registry.EntityId parent, parse.grammar.RuleId ruleId, ref size_t outStartByte) @trusted {
+	immutable tokenIndex = parse.cst.findDirectTokenByRule(*lower.store, lower.root, parent, ruleId);
+	if (tokenIndex != fp.pointer.notFound) {
+		immutable entry = parse.cst.documentTokensOf(*lower.store, lower.root)[tokenIndex];
+		outStartByte = entry.startByte;
+		return parse.cst.tokenTextOf(*lower.store, lower.root, entry);
+	}
+	immutable child = findChildByRule(*lower.store, parent, ruleId);
+	if (child != ecrs.registry.invalidEntity) {
+		outStartByte = parse.cst.spanOf(*lower.store, child).startByte;
+		return parse.cst.textOf(*lower.store, lower.root, child);
+	}
+	return null;
 }
 
 private ecrs.registry.EntityId findChildByRule(ref const ecrs.context.Context store, ecrs.registry.EntityId parent, parse.grammar.RuleId ruleId) {
@@ -1326,9 +1334,7 @@ private uint readEscapedUnit(const(char)[] slice, ref size_t cursor, ref bool ok
 	}
 }
 
-private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
-	const raw = parse.cst.textOf(*lower.store, lower.root, entity);
-	immutable baseOffset = parse.cst.spanOf(*lower.store, entity).startByte;
+private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result) @trusted {
 	if (raw.length < 2) {
 		failLower(lower, result, baseOffset, "unterminated string literal");
 		return parse.grammar.invalidExpr;
@@ -1411,9 +1417,7 @@ private ParsedUnicodeEscape parseUnicodeEscape(const(char)[] slice, ref size_t c
 	return result;
 }
 
-private parse.grammar.ExprId lowerUnicodeClass(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
-	const raw = parse.cst.textOf(*lower.store, lower.root, entity);
-	immutable baseOffset = parse.cst.spanOf(*lower.store, entity).startByte;
+private parse.grammar.ExprId lowerUnicodeClass(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result) @trusted {
 	size_t cursor = 0;
 	immutable parsed = parseUnicodeEscape(raw, cursor);
 	if (!parsed.ok || cursor != raw.length) {
@@ -1426,9 +1430,7 @@ private parse.grammar.ExprId lowerUnicodeClass(ref LowerContext lower, ecrs.regi
 	return created;
 }
 
-private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
-	const raw = parse.cst.textOf(*lower.store, lower.root, entity);
-	immutable baseOffset = parse.cst.spanOf(*lower.store, entity).startByte;
+private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result) @trusted {
 	if (raw.length < 2) {
 		failLower(lower, result, baseOffset, "unterminated character class");
 		return parse.grammar.invalidExpr;
