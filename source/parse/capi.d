@@ -8,6 +8,7 @@ static import fp.dynarray;
 static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
+static import parse.action;
 static import parse.cst;
 static import parse.editor;
 static import parse.fixit;
@@ -29,6 +30,7 @@ enum ParseStatus : int {
 	PARSE_ERR_VERIFY = 3, /// One or more fix-it examples failed build-time self-verification.
 	PARSE_ERR_NOT_FOUND = 4, /// Requested rule, node, or diagnostic index does not exist.
 	PARSE_ERR_OOM = 5, /// Allocation was refused.
+	PARSE_ERR_ACTION = 6, /// Action binding failed or an action callback aborted traversal.
 }
 
 /// Opaque mutable grammar builder handle (`parse_grammar_t`).
@@ -91,6 +93,48 @@ extern(C) struct ParseIncrementalStats {
 
 /// C-ABI lexical hook callback signature matching `parse_lexical_hook_fn`.
 alias ParseLexicalHookFn = extern(C) int function(const(char)* source, size_t source_len, size_t offset, void* user_data, size_t* out_end_offset, ushort* out_token_kind) @nogc nothrow;
+
+/// C-ABI rule action metadata matching `parse_rule_action_info_t`.
+extern(C) struct ParseRuleActionInfo {
+	uint rule_id; /// Grammar `RuleId`.
+	ubyte action_kind; /// `parse.grammar.ActionKind`.
+	const(char)* action_name; /// Borrowed `@action(name)` or inline dialect tag, or null.
+	size_t action_name_len; /// Byte length of `action_name`.
+	const(char)* action_source; /// Borrowed verbatim inline `{ ... }` source payload, or null.
+	size_t action_source_len; /// Byte length of `action_source`.
+}
+
+/// C-ABI action invocation payload matching `parse_action_context_t`.
+extern(C) struct ParseActionContext {
+	void* ecrs_context; /// Mutable `ecrs.context.Context*` holding the CST and semantic components.
+	uint root_id; /// Document root `EntityId`.
+	uint entity_id; /// Current CST node `EntityId`.
+	uint rule_id; /// Grammar `RuleId`.
+	const(char)* text; /// Exact UTF-8 slice pointer for `entity_id`.
+	size_t text_len; /// Byte length of `text`.
+	const(char)* action_name; /// Rule `@action(name)` or dialect tag, or null.
+	size_t action_name_len; /// Byte length of `action_name`.
+	const(char)* action_source; /// Verbatim inline `{ ... }` action source, or null.
+	size_t action_source_len; /// Byte length of `action_source`.
+	void* user_data; /// Opaque pointer registered with the callback.
+}
+
+/// C-ABI semantic action callback signature matching `parse_action_fn`.
+alias ParseActionFn = extern(C) int function(const(ParseActionContext)* context) @nogc nothrow;
+
+/// Internal C action binding entry stored inside `ParseActions`.
+struct CActionBinding {
+	fp.string.String name; /// Owned action name.
+	ParseActionFn callback = null; /// Registered C callback.
+	void* userData = null; /// Caller-supplied opaque pointer.
+}
+
+/// Opaque C-ABI semantic action registry handle (`parse_actions_t`).
+extern(C) struct ParseActions {
+	fp.dynarray.DynamicArray!CActionBinding entries; /// Registered named action callbacks.
+	CActionBinding inlineEntry; /// Optional dynamic callback for inline `{ ... }` action blocks.
+	bool hasInline = false; /// True when `inlineEntry.callback` is installed.
+}
 
 
 // --- grammar lifecycle and configuration -------------------------------------
@@ -208,6 +252,33 @@ export extern(C) int parse_grammar_set_rule_metadata(ParseGrammar* grammar, cons
 	parse.grammar.setRuleDelimiter(grammar.grammar, ruleId, cast(parse.grammar.DelimiterKind) delimiter_kind);
 	parse.grammar.setRuleTopLevel(grammar.grammar, ruleId, cast(parse.grammar.TopLevelPolicy) top_level);
 	return ParseStatus.PARSE_OK;
+}
+
+/// Attaches a named semantic action hook (`@action(name)`) to an existing rule in `grammar`.
+///
+/// Params:
+///   grammar = Target grammar handle.
+///   rule_name = Existing rule name pointer.
+///   rule_name_len = Byte length of `rule_name` (`0` measures via NUL terminator).
+///   action_name = Action name pointer (null or empty clears the rule's action).
+///   action_name_len = Byte length of `action_name` (`0` measures via NUL terminator when non-null).
+///
+/// Returns: `ParseStatus` result code.
+///
+/// Examples:
+/// ---
+/// auto handle = parse_grammar_create();
+/// scope(exit) parse_grammar_destroy(handle);
+/// assert(parse_grammar_load_peg(handle, "num <- [0-9]+\n".ptr, 0) == ParseStatus.PARSE_OK);
+/// assert(parse_grammar_set_rule_action(handle, "num".ptr, 3, "evalNum".ptr, 7) == ParseStatus.PARSE_OK);
+/// ---
+export extern(C) int parse_grammar_set_rule_action(ParseGrammar* grammar, const(char)* rule_name, size_t rule_name_len, const(char)* action_name, size_t action_name_len) @trusted {
+	if (grammar is null || rule_name is null) return ParseStatus.PARSE_ERR_INVALID_ARG;
+	const ruleSlice = sliceInput(rule_name, rule_name_len);
+	immutable ruleId = parse.grammar.findRule(grammar.grammar, ruleSlice);
+	if (ruleId == parse.grammar.invalidRule) return ParseStatus.PARSE_ERR_NOT_FOUND;
+	const actionSlice = action_name is null ? null : sliceInput(action_name, action_name_len);
+	return parse.grammar.setRuleAction(grammar.grammar, ruleId, actionSlice) ? ParseStatus.PARSE_OK : ParseStatus.PARSE_ERR_OOM;
 }
 
 /// Appends a declarative `bad` -> `good` fix-it example to `grammar`.
@@ -361,6 +432,165 @@ export extern(C) int parse_compiled_verify_fixits(const(ParseCompiled)* compiled
 	auto report = parse.fixit.verifyFixits(compiled.compiled, compiled.examples, compiled.table);
 	scope(exit) parse.fixit.free(report);
 	return report.ok ? ParseStatus.PARSE_OK : ParseStatus.PARSE_ERR_VERIFY;
+}
+
+/// Inspects the semantic action metadata (`@action(name)` or verbatim inline `{ ... }` source) of `rule_id` in `compiled`.
+///
+/// Params:
+///   compiled = Compiled grammar handle.
+///   rule_id = Grammar rule id.
+///   out_info = Output `ParseRuleActionInfo` populated on `PARSE_OK`.
+///
+/// Returns: `ParseStatus` result code.
+///
+/// Examples:
+/// ---
+/// ParseRuleActionInfo info;
+/// assert(parse_compiled_rule_action(null, 0, &info) == ParseStatus.PARSE_ERR_INVALID_ARG);
+/// ---
+export extern(C) int parse_compiled_rule_action(const(ParseCompiled)* compiled, uint rule_id, ParseRuleActionInfo* out_info) @trusted {
+	if (compiled is null || out_info is null) return ParseStatus.PARSE_ERR_INVALID_ARG;
+	if (rule_id >= fp.dynarray.size(compiled.compiled.rules)) return ParseStatus.PARSE_ERR_NOT_FOUND;
+	const rule = &compiled.compiled.rules[rule_id];
+	*out_info = ParseRuleActionInfo.init;
+	out_info.rule_id = rule_id;
+	out_info.action_kind = cast(ubyte) rule.actionKind;
+	out_info.action_name = fp.string.size(rule.actionName) > 0 ? fp.string.slice(rule.actionName).ptr : null;
+	out_info.action_name_len = fp.string.size(rule.actionName);
+	out_info.action_source = fp.string.size(rule.actionSource) > 0 ? fp.string.slice(rule.actionSource).ptr : null;
+	out_info.action_source_len = fp.string.size(rule.actionSource);
+	return ParseStatus.PARSE_OK;
+}
+
+/// Allocates a new C-ABI `ParseActions` registry handle; release with `parse_actions_destroy`.
+///
+/// Returns: Newly allocated `ParseActions*`, or null on allocation refusal.
+///
+/// Examples:
+/// ---
+/// auto actions = parse_actions_create();
+/// assert(actions !is null);
+/// parse_actions_destroy(actions);
+/// ---
+export extern(C) ParseActions* parse_actions_create() @trusted {
+	auto handle = fp.pointer.allocate!ParseActions(1);
+	if (handle is null) return null;
+	*handle = ParseActions.init;
+	return handle;
+}
+
+/// Releases all entries owned by `actions` and frees the handle.
+///
+/// Params:
+///   actions = Action registry handle to destroy (null is a no-op).
+///
+/// Examples:
+/// ---
+/// parse_actions_destroy(null);
+/// ---
+export extern(C) void parse_actions_destroy(ParseActions* actions) @trusted {
+	if (actions is null) return;
+	fp.dynarray.free(actions.entries);
+	fp.string.free(actions.inlineEntry.name);
+	fp.pointer.free(actions);
+}
+
+/// Registers or replaces a C-ABI callback for `@action(action_name)`.
+///
+/// Params:
+///   actions = Target action registry handle.
+///   action_name = Action name pointer.
+///   action_name_len = Byte length of `action_name` (`0` measures via NUL terminator).
+///   callback = Non-null C action callback.
+///   user_data = Optional caller pointer passed in `ParseActionContext.user_data`.
+///
+/// Returns: `ParseStatus` result code.
+///
+/// Examples:
+/// ---
+/// static extern(C) int noopAction(const(ParseActionContext)* context) @nogc nothrow { return 0; }
+/// auto actions = parse_actions_create();
+/// scope(exit) parse_actions_destroy(actions);
+/// assert(parse_actions_register(actions, "hit".ptr, 3, &noopAction, null) == ParseStatus.PARSE_OK);
+/// ---
+export extern(C) int parse_actions_register(ParseActions* actions, const(char)* action_name, size_t action_name_len, ParseActionFn callback, void* user_data) @trusted {
+	if (actions is null || action_name is null || callback is null) return ParseStatus.PARSE_ERR_INVALID_ARG;
+	const nameSlice = sliceInput(action_name, action_name_len);
+	if (nameSlice.length == 0) return ParseStatus.PARSE_ERR_INVALID_ARG;
+	foreach (i; 0 .. fp.dynarray.size(actions.entries)) {
+		if (fp.string.equal(actions.entries[i].name, nameSlice)) {
+			actions.entries[i].callback = callback;
+			actions.entries[i].userData = user_data;
+			return ParseStatus.PARSE_OK;
+		}
+	}
+	std.typecons.Nullable!(fp.string.String) copied;
+	copied = fp.string.clone(nameSlice);
+	if (copied.isNull) return ParseStatus.PARSE_ERR_OOM;
+	CActionBinding entry;
+	entry.name = copied.get;
+	entry.callback = callback;
+	entry.userData = user_data;
+	return fp.dynarray.pushBack(actions.entries, entry) ? ParseStatus.PARSE_OK : ParseStatus.PARSE_ERR_OOM;
+}
+
+/// Installs or clears the C-ABI callback invoked for inline `{ ... }` action blocks.
+///
+/// Params:
+///   actions = Target action registry handle.
+///   callback = C callback receiving `ParseActionContext.action_source` (or null to clear).
+///   user_data = Optional caller pointer passed in `ParseActionContext.user_data`.
+///
+/// Returns: `ParseStatus` result code.
+///
+/// Examples:
+/// ---
+/// auto actions = parse_actions_create();
+/// scope(exit) parse_actions_destroy(actions);
+/// assert(parse_actions_set_inline_handler(actions, null, null) == ParseStatus.PARSE_OK);
+/// ---
+export extern(C) int parse_actions_set_inline_handler(ParseActions* actions, ParseActionFn callback, void* user_data) @trusted {
+	if (actions is null) return ParseStatus.PARSE_ERR_INVALID_ARG;
+	actions.inlineEntry.callback = callback;
+	actions.inlineEntry.userData = user_data;
+	actions.hasInline = callback !is null;
+	return ParseStatus.PARSE_OK;
+}
+
+/// Binds `actions` against `compiled` and runs matching callbacks across the ECRS CST in `tree`.
+///
+/// Params:
+///   compiled = Compiled grammar handle.
+///   actions = Action registry handle.
+///   tree = Parsed tree handle whose ECRS store is traversed.
+///   traversal_order = `parse.action.TraversalOrder` (`0` = bottom-up, `1` = top-down).
+///   error_policy = `parse.action.ErrorPolicy` (`0` = skip error leaves, `1` = skip error subtrees, `2` = visit all).
+///   out_invoked = Optional pointer receiving the number of invoked callbacks.
+///
+/// Returns: `ParseStatus` result code (`PARSE_ERR_ACTION` if binding fails or a callback returns `PARSE_ACTION_ABORT`).
+///
+/// Examples:
+/// ---
+/// assert(parse_tree_run_actions(null, null, null, 0, 0, null) == ParseStatus.PARSE_ERR_INVALID_ARG);
+/// ---
+export extern(C) int parse_tree_run_actions(const(ParseCompiled)* compiled, const(ParseActions)* actions, ParseTree* tree, ubyte traversal_order, ubyte error_policy, size_t* out_invoked) @trusted {
+	if (compiled is null || actions is null || tree is null) return ParseStatus.PARSE_ERR_INVALID_ARG;
+	if (traversal_order > parse.action.TraversalOrder.max || error_policy > parse.action.ErrorPolicy.max)
+		return ParseStatus.PARSE_ERR_INVALID_ARG;
+
+	parse.action.ActionRegistry registry;
+	scope(exit) parse.action.free(registry);
+	foreach (i; 0 .. fp.dynarray.size(actions.entries)) {
+		const binding = &actions.entries[i];
+		if (!parse.action.registerAction(registry, fp.string.slice(binding.name), &cActionTrampoline, cast(void*) binding))
+			return ParseStatus.PARSE_ERR_OOM;
+	}
+	if (actions.hasInline)
+		parse.action.setInlineHandler(registry, &cActionTrampoline, cast(void*) &actions.inlineEntry);
+
+	immutable run = parse.action.runActions(registry, compiled.compiled, tree.result.tree.store, tree.result.tree.root, cast(parse.action.TraversalOrder) traversal_order, cast(parse.action.ErrorPolicy) error_policy);
+	if (out_invoked !is null) *out_invoked = run.actionsInvoked;
+	return run.ok ? ParseStatus.PARSE_OK : ParseStatus.PARSE_ERR_ACTION;
 }
 
 /// Parses `source` using `compiled` and stores the resulting ECRS CST and diagnostics in `out_tree`.
@@ -746,6 +976,27 @@ private int exportHeapString(const(char)[] text, char** outText, size_t* outLeng
 	return ParseStatus.PARSE_OK;
 }
 
+private parse.action.ActionStatus cActionTrampoline(ref ecrs.context.Context store, ref const parse.action.ActionContext context) @trusted {
+	const binding = cast(const(CActionBinding)*) context.userData;
+	if (binding is null || binding.callback is null) return parse.action.ActionStatus.abort;
+	ParseActionContext payload;
+	payload.ecrs_context = cast(void*) &store;
+	payload.root_id = cast(uint) context.root;
+	payload.entity_id = cast(uint) context.entity;
+	payload.rule_id = context.ruleId;
+	payload.text = context.text.length > 0 ? context.text.ptr : null;
+	payload.text_len = context.text.length;
+	payload.action_name = context.actionName.length > 0 ? context.actionName.ptr : null;
+	payload.action_name_len = context.actionName.length;
+	payload.action_source = context.actionSource.length > 0 ? context.actionSource.ptr : null;
+	payload.action_source_len = context.actionSource.length;
+	payload.user_data = cast(void*) binding.userData;
+	immutable status = binding.callback(&payload);
+	if (status == cast(int) parse.action.ActionStatus.skipChildren) return parse.action.ActionStatus.skipChildren;
+	if (status == cast(int) parse.action.ActionStatus.ok) return parse.action.ActionStatus.ok;
+	return parse.action.ActionStatus.abort;
+}
+
 private bool copyFixitSet(ref const parse.fixit.FixitSet source, ref parse.fixit.FixitSet target) @trusted {
 	foreach (i; 0 .. fp.dynarray.size(source.examples)) {
 		const example = &source.examples[i];
@@ -823,4 +1074,39 @@ private bool copyFixitSet(ref const parse.fixit.FixitSet source, ref parse.fixit
 	assert(parse_tree_render_diagnostics(badTree, "bad.doir".ptr, 0, &rendered, &renderedLen) == ParseStatus.PARSE_OK, "libdiagnose renders via C ABI");
 	scope(exit) parse_string_free(rendered);
 	assert(renderedLen > 0, "rendered diagnostic is non-empty");
+
+	// C-ABI named `@action(name)` and inline `{ ... }` action dispatch + metadata inspection.
+	static extern(C) int countAction(const(ParseActionContext)* context) @nogc nothrow {
+		auto total = cast(size_t*) context.user_data;
+		(*total) += context.text_len;
+		return 0;
+	}
+
+	auto actGrammar = parse_grammar_create();
+	assert(actGrammar !is null, "action grammar creates");
+	scope(exit) parse_grammar_destroy(actGrammar);
+	static immutable string actPeg = "prog <- word+ !.\n@action(countWord)\n@token\nword <- [a-z]+\n";
+	assert(parse_grammar_load_peg(actGrammar, actPeg.ptr, actPeg.length) == ParseStatus.PARSE_OK, "action PEG loads via C ABI");
+	ParseCompiled* actCompiled = null;
+	assert(parse_grammar_compile(actGrammar, &actCompiled) == ParseStatus.PARSE_OK, "action grammar compiles");
+	scope(exit) parse_compiled_destroy(actCompiled);
+
+	ParseRuleActionInfo actionInfo;
+	assert(parse_compiled_rule_action(actCompiled, 1, &actionInfo) == ParseStatus.PARSE_OK, "rule action metadata queries via C ABI");
+	assert(actionInfo.action_kind == cast(ubyte) parse.grammar.ActionKind.named, "rule reports named action kind");
+	assert(actionInfo.action_name[0 .. actionInfo.action_name_len] == "countWord", "rule reports @action name");
+
+	ParseTree* actTree = null;
+	assert(parse_run(actCompiled, "abc".ptr, 3, &actTree) == ParseStatus.PARSE_OK, "action sample parses");
+	scope(exit) parse_tree_destroy(actTree);
+
+	auto actions = parse_actions_create();
+	assert(actions !is null, "C action registry creates");
+	scope(exit) parse_actions_destroy(actions);
+	size_t totalBytes = 0;
+	assert(parse_actions_register(actions, "countWord".ptr, 9, &countAction, &totalBytes) == ParseStatus.PARSE_OK, "C action registers");
+	size_t invoked = 0;
+	assert(parse_tree_run_actions(actCompiled, actions, actTree, 0, 0, &invoked) == ParseStatus.PARSE_OK, "C actions run over ECRS CST");
+	assert(invoked == 1, "one word action invoked");
+	assert(totalBytes == 3, "C action saw exact 3-byte token slice");
 }

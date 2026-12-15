@@ -17,6 +17,7 @@
 /// ---
 module parse;
 
+public import parse.action;
 public import parse.capi;
 public import parse.cst;
 public import parse.editor;

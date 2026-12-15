@@ -1,5 +1,5 @@
 /// Self-hosted PEG grammar loader built directly on `libparse`: parses `.peg` text into an ECRS CST using `parse.vm` and lowers the ECRS CST into a `parse.grammar.Grammar`.
-/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), and rule annotations (`@trivia`, `@token`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`).
+/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@trivia`, `@token`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`), and trailing verbatim inline `{ ... }` action blocks.
 module parse.peg;
 
 static import ecrs.context;
@@ -229,6 +229,11 @@ private struct MetaRuleIds {
 	parse.grammar.RuleId ruleDef = parse.grammar.invalidRule;
 	parse.grammar.RuleId attribute = parse.grammar.invalidRule;
 	parse.grammar.RuleId attrArg = parse.grammar.invalidRule;
+	parse.grammar.RuleId actionBlock = parse.grammar.invalidRule;
+	parse.grammar.RuleId actionBody = parse.grammar.invalidRule;
+	parse.grammar.RuleId actionNested = parse.grammar.invalidRule;
+	parse.grammar.RuleId actionComment = parse.grammar.invalidRule;
+	parse.grammar.RuleId actionString = parse.grammar.invalidRule;
 	parse.grammar.RuleId choice = parse.grammar.invalidRule;
 	parse.grammar.RuleId sequence = parse.grammar.invalidRule;
 	parse.grammar.RuleId ruleHeader = parse.grammar.invalidRule;
@@ -264,6 +269,11 @@ private MetaRuleIds allocateMetaRuleIds(ref parse.grammar.Grammar meta) {
 	ids.ruleDef = parse.grammar.addRule(meta, "RuleDef");
 	ids.attribute = parse.grammar.addRule(meta, "Attribute");
 	ids.attrArg = parse.grammar.addRule(meta, "AttrArg");
+	ids.actionBlock = parse.grammar.addRule(meta, "ActionBlock");
+	ids.actionBody = parse.grammar.addRule(meta, "ActionBody");
+	ids.actionNested = parse.grammar.addRule(meta, "ActionNested");
+	ids.actionComment = parse.grammar.addRule(meta, "ActionComment");
+	ids.actionString = parse.grammar.addRule(meta, "ActionString");
 	ids.choice = parse.grammar.addRule(meta, "Choice");
 	ids.sequence = parse.grammar.addRule(meta, "Sequence");
 	ids.ruleHeader = parse.grammar.addRule(meta, "RuleHeader");
@@ -300,6 +310,11 @@ private MetaRuleIds resolveMetaIds(ref const parse.grammar.CompiledGrammar meta)
 	ids.ruleDef = parse.grammar.findCompiledRule(meta, "RuleDef");
 	ids.attribute = parse.grammar.findCompiledRule(meta, "Attribute");
 	ids.attrArg = parse.grammar.findCompiledRule(meta, "AttrArg");
+	ids.actionBlock = parse.grammar.findCompiledRule(meta, "ActionBlock");
+	ids.actionBody = parse.grammar.findCompiledRule(meta, "ActionBody");
+	ids.actionNested = parse.grammar.findCompiledRule(meta, "ActionNested");
+	ids.actionComment = parse.grammar.findCompiledRule(meta, "ActionComment");
+	ids.actionString = parse.grammar.findCompiledRule(meta, "ActionString");
 	ids.choice = parse.grammar.findCompiledRule(meta, "Choice");
 	ids.sequence = parse.grammar.findCompiledRule(meta, "Sequence");
 	ids.ruleHeader = parse.grammar.findCompiledRule(meta, "RuleHeader");
@@ -359,10 +374,12 @@ private parse.grammar.ExprId buildQuotedBody(ref parse.grammar.Grammar meta, con
 private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds ids) {
 	static immutable uint[2][3] identStart = [['A', 'Z'], ['_', '_'], ['a', 'z']];
 	static immutable uint[2][4] identContinue = [['0', '9'], ['A', 'Z'], ['_', '_'], ['a', 'z']];
+	static immutable uint[2][5] attrValueContinue = [['.', '.'], ['0', '9'], ['A', 'Z'], ['_', '_'], ['a', 'z']];
 	static immutable uint[2][4] wsChars = [['\t', '\t'], ['\n', '\n'], ['\r', '\r'], [' ', ' ']];
 	static immutable uint[2][2] eolChars = [['\n', '\n'], ['\r', '\r']];
 
 	immutable identExpr = seqOf(meta, [parse.grammar.exprCharClass(meta, identStart[]), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprCharClass(meta, identContinue[]))]);
+	immutable attrValueExpr = seqOf(meta, [parse.grammar.exprCharClass(meta, identStart[]), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprCharClass(meta, attrValueContinue[]))]);
 	immutable singleQuoted = buildQuotedBody(meta, "'");
 	immutable doubleQuoted = buildQuotedBody(meta, "\"");
 	immutable stringExpr = choiceOf(meta, [singleQuoted, doubleQuoted]);
@@ -380,11 +397,11 @@ private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds 
 	immutable comment = seqOf(meta, [parse.grammar.exprLiteral(meta, "#"), parse.grammar.exprZeroOrMore(meta, commentChar)]);
 	immutable spacingExpr = parse.grammar.exprZeroOrMore(meta, choiceOf(meta, [parse.grammar.exprCharClass(meta, wsChars[]), comment]));
 
-	if (identExpr == parse.grammar.invalidExpr || stringExpr == parse.grammar.invalidExpr || classExpr == parse.grammar.invalidExpr || spacingExpr == parse.grammar.invalidExpr)
+	if (identExpr == parse.grammar.invalidExpr || attrValueExpr == parse.grammar.invalidExpr || stringExpr == parse.grammar.invalidExpr || classExpr == parse.grammar.invalidExpr || spacingExpr == parse.grammar.invalidExpr)
 		return false;
 	parse.grammar.setRuleBody(meta, ids.ident, identExpr);
 	parse.grammar.setRuleBody(meta, ids.attrName, identExpr);
-	parse.grammar.setRuleBody(meta, ids.attrValue, identExpr);
+	parse.grammar.setRuleBody(meta, ids.attrValue, attrValueExpr);
 	parse.grammar.setRuleBody(meta, ids.labelName, identExpr);
 	parse.grammar.setRuleBody(meta, ids.stringLit, stringExpr);
 	parse.grammar.setRuleBody(meta, ids.charClass, classExpr);
@@ -411,9 +428,10 @@ private bool defineMetaSyntaxRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 	immutable eof = parse.grammar.exprNot(meta, parse.grammar.exprAnyChar(meta));
 
 	if (!setRuleSeq(meta, ids.grammar, [ws, parse.grammar.exprOneOrMore(meta, parse.grammar.exprRuleRef(meta, ids.ruleDef)), eof])) return false;
-	if (!setRuleSeq(meta, ids.ruleDef, [parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.attribute)), parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "<-"), ws, parse.grammar.exprRuleRef(meta, ids.choice)])) return false;
+	if (!setRuleSeq(meta, ids.ruleDef, [parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.attribute)), parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "<-"), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.actionBlock))])) return false;
 	if (!setRuleSeq(meta, ids.attribute, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprRuleRef(meta, ids.attrName), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.attrArg)), ws])) return false;
 	if (!setRuleSeq(meta, ids.attrArg, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.attrValue), ws, parse.grammar.exprLiteral(meta, ")")])) return false;
+	if (!defineMetaActionRules(meta, ids, ws)) return false;
 
 	immutable choiceTail = seqOf(meta, [parse.grammar.exprLiteral(meta, "/"), ws, parse.grammar.exprRuleRef(meta, ids.sequence)]);
 	if (!setRuleSeq(meta, ids.choice, [parse.grammar.exprRuleRef(meta, ids.sequence), parse.grammar.exprZeroOrMore(meta, choiceTail)])) return false;
@@ -451,10 +469,50 @@ private bool defineMetaExpressionRules(ref parse.grammar.Grammar meta, MetaRuleI
 	return setRuleSeq(meta, ids.ruleRef, [parse.grammar.exprRuleRef(meta, ids.ident), ws]);
 }
 
+private bool defineMetaActionRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
+	static immutable uint[2][2] braceChars = [['{', '{'], ['}', '}']];
+	static immutable uint[2][2] eolChars = [['\n', '\n'], ['\r', '\r']];
+	static immutable uint[2][3] charExclude = [['\n', '\n'], ['\r', '\r'], ['\'', '\'']];
+
+	immutable anyChar = parse.grammar.exprAnyChar(meta);
+	immutable lineCommentChar = seqOf(meta, [parse.grammar.exprNot(meta, parse.grammar.exprCharClass(meta, eolChars[])), anyChar]);
+	immutable lineComment = seqOf(meta, [parse.grammar.exprLiteral(meta, "//"), parse.grammar.exprZeroOrMore(meta, lineCommentChar)]);
+	immutable blockCommentChar = seqOf(meta, [parse.grammar.exprNot(meta, parse.grammar.exprLiteral(meta, "*/")), anyChar]);
+	immutable blockComment = seqOf(meta, [parse.grammar.exprLiteral(meta, "/*"), parse.grammar.exprZeroOrMore(meta, blockCommentChar), parse.grammar.exprLiteral(meta, "*/")]);
+	if (!setRuleChoice(meta, ids.actionComment, [lineComment, blockComment])) return false;
+
+	immutable doubleQuoted = buildQuotedBody(meta, "\"");
+	immutable escapedChar = seqOf(meta, [parse.grammar.exprLiteral(meta, "\\"), anyChar]);
+	immutable plainChar = seqOf(meta, [parse.grammar.exprNot(meta, parse.grammar.exprCharClass(meta, charExclude[])), anyChar]);
+	immutable charLit = seqOf(meta, [parse.grammar.exprLiteral(meta, "'"), choiceOf(meta, [escapedChar, plainChar]), parse.grammar.exprLiteral(meta, "'")]);
+	if (!setRuleChoice(meta, ids.actionString, [doubleQuoted, charLit])) return false;
+
+	immutable plainByte = seqOf(meta, [parse.grammar.exprNot(meta, parse.grammar.exprCharClass(meta, braceChars[])), anyChar]);
+	immutable bodyItem = choiceOf(meta, [
+		parse.grammar.exprRuleRef(meta, ids.actionNested),
+		parse.grammar.exprRuleRef(meta, ids.actionComment),
+		parse.grammar.exprRuleRef(meta, ids.actionString),
+		plainByte,
+	]);
+	if (bodyItem == parse.grammar.invalidExpr) return false;
+	immutable bodyExpr = parse.grammar.exprZeroOrMore(meta, bodyItem);
+	if (bodyExpr == parse.grammar.invalidExpr) return false;
+	parse.grammar.setRuleBody(meta, ids.actionBody, bodyExpr);
+
+	if (!setRuleSeq(meta, ids.actionNested, [parse.grammar.exprLiteral(meta, "{"), parse.grammar.exprRuleRef(meta, ids.actionBody), parse.grammar.exprLiteral(meta, "}")])) return false;
+	return setRuleSeq(meta, ids.actionBlock, [parse.grammar.exprLiteral(meta, "{"), parse.grammar.exprRuleRef(meta, ids.actionBody), parse.grammar.exprLiteral(meta, "}"), ws]);
+}
+
 private void configureMetaAnnotations(ref parse.grammar.Grammar meta, MetaRuleIds ids) {
 	parse.grammar.setRuleTopLevel(meta, ids.ruleDef, parse.grammar.TopLevelPolicy.topLevelItem);
 	parse.grammar.setRuleRole(meta, ids.ruleDef, parse.grammar.RuleRole.symbol);
 	parse.grammar.setRuleDelimiter(meta, ids.attrArg, parse.grammar.DelimiterKind.parens);
+	parse.grammar.setRuleDelimiter(meta, ids.actionBlock, parse.grammar.DelimiterKind.braces);
+	parse.grammar.setRuleDelimiter(meta, ids.actionNested, parse.grammar.DelimiterKind.braces);
+	parse.grammar.setRuleRole(meta, ids.actionComment, parse.grammar.RuleRole.trivia);
+	parse.grammar.setRuleSemantic(meta, ids.actionComment, parse.grammar.SemanticKind.comment);
+	parse.grammar.setRuleRole(meta, ids.actionString, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.actionString, parse.grammar.SemanticKind.string_);
 	parse.grammar.setRuleDelimiter(meta, ids.group, parse.grammar.DelimiterKind.parens);
 	parse.grammar.setRuleDelimiter(meta, ids.recoverBody, parse.grammar.DelimiterKind.parens);
 	parse.grammar.setRuleRole(meta, ids.ident, parse.grammar.RuleRole.token);
@@ -485,6 +543,7 @@ private struct LowerContext {
 }
 
 private struct RuleAttributes {
+	const(char)[] actionName = null;
 	parse.grammar.RuleRole role = parse.grammar.RuleRole.syntax;
 	parse.grammar.SemanticKind semanticKind = parse.grammar.SemanticKind.none;
 	parse.grammar.DelimiterKind delimiter = parse.grammar.DelimiterKind.none;
@@ -493,6 +552,7 @@ private struct RuleAttributes {
 	bool hasSemantic = false;
 	bool hasDelimiter = false;
 	bool hasTopLevel = false;
+	bool hasAction = false;
 }
 
 private void setLoadError(ref PegLoadResult result, size_t offset, const(char)[] message) {
@@ -538,32 +598,7 @@ private bool parseSemanticKindName(const(char)[] value, ref parse.grammar.Semant
 	return true;
 }
 
-private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrEntity, ref RuleAttributes attributes, ref PegLoadResult result) @trusted {
-	const(char)[] tag = null;
-	const(char)[] argument = null;
-	foreach (child; parse.cst.childrenOf(*lower.store, attrEntity)) {
-		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
-		if (childRule == lower.ids.attrName) {
-			tag = parse.cst.textOf(*lower.store, lower.root, child);
-		} else if (childRule == lower.ids.attrArg) {
-			immutable valueEntity = findChildByRule(*lower.store, child, lower.ids.attrValue);
-			if (valueEntity != ecrs.registry.invalidEntity)
-				argument = parse.cst.textOf(*lower.store, lower.root, valueEntity);
-		}
-	}
-	immutable offset = parse.cst.spanOf(*lower.store, attrEntity).startByte;
-	if (tag == "semantic") {
-		if (argument.length == 0 || !parseSemanticKindName(argument, attributes.semanticKind)) {
-			failLower(lower, result, offset, "expected valid `@semantic(kind)` annotation argument");
-			return false;
-		}
-		attributes.hasSemantic = true;
-		return true;
-	}
-	if (argument.length > 0) {
-		failLower(lower, result, offset, "unexpected argument on zero-argument rule annotation");
-		return false;
-	}
+private bool applyZeroArgAttribute(const(char)[] tag, ref RuleAttributes attributes) {
 	if (tag == "trivia") {
 		attributes.role = parse.grammar.RuleRole.trivia;
 		attributes.hasRole = true;
@@ -589,6 +624,47 @@ private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrE
 		attributes.delimiter = parse.grammar.DelimiterKind.brackets;
 		attributes.hasDelimiter = true;
 	} else {
+		return false;
+	}
+	return true;
+}
+
+private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrEntity, ref RuleAttributes attributes, ref PegLoadResult result) @trusted {
+	const(char)[] tag = null;
+	const(char)[] argument = null;
+	foreach (child; parse.cst.childrenOf(*lower.store, attrEntity)) {
+		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
+		if (childRule == lower.ids.attrName) {
+			tag = parse.cst.textOf(*lower.store, lower.root, child);
+		} else if (childRule == lower.ids.attrArg) {
+			immutable valueEntity = findChildByRule(*lower.store, child, lower.ids.attrValue);
+			if (valueEntity != ecrs.registry.invalidEntity)
+				argument = parse.cst.textOf(*lower.store, lower.root, valueEntity);
+		}
+	}
+	immutable offset = parse.cst.spanOf(*lower.store, attrEntity).startByte;
+	if (tag == "semantic") {
+		if (argument.length == 0 || !parseSemanticKindName(argument, attributes.semanticKind)) {
+			failLower(lower, result, offset, "expected valid `@semantic(kind)` annotation argument");
+			return false;
+		}
+		attributes.hasSemantic = true;
+		return true;
+	}
+	if (tag == "action") {
+		if (argument.length == 0) {
+			failLower(lower, result, offset, "expected `@action(name)` annotation argument");
+			return false;
+		}
+		attributes.actionName = argument;
+		attributes.hasAction = true;
+		return true;
+	}
+	if (argument.length > 0) {
+		failLower(lower, result, offset, "unexpected argument on zero-argument rule annotation");
+		return false;
+	}
+	if (!applyZeroArgAttribute(tag, attributes)) {
 		failLower(lower, result, offset, "unknown rule annotation");
 		return false;
 	}
@@ -599,6 +675,7 @@ private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity,
 	RuleAttributes attributes;
 	const(char)[] ruleName = null;
 	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
 	foreach (child; parse.cst.childrenOf(*lower.store, entity)) {
 		immutable ruleId = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
 		if (ruleId == lower.ids.attribute) {
@@ -607,6 +684,8 @@ private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity,
 			ruleName = parse.cst.textOf(*lower.store, lower.root, child);
 		} else if (ruleId == lower.ids.choice) {
 			choiceEntity = child;
+		} else if (ruleId == lower.ids.actionBlock) {
+			actionBlockEntity = child;
 		}
 	}
 	if (ruleName.length == 0 || choiceEntity == ecrs.registry.invalidEntity) {
@@ -624,6 +703,19 @@ private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity,
 	if (attributes.hasSemantic) parse.grammar.setRuleSemantic(*lower.target, ruleId, attributes.semanticKind);
 	if (attributes.hasDelimiter) parse.grammar.setRuleDelimiter(*lower.target, ruleId, attributes.delimiter);
 	if (attributes.hasTopLevel) parse.grammar.setRuleTopLevel(*lower.target, ruleId, attributes.topLevel);
+	if (actionBlockEntity != ecrs.registry.invalidEntity) {
+		immutable bodyNode = findChildByRule(*lower.store, actionBlockEntity, lower.ids.actionBody);
+		const actionText = bodyNode != ecrs.registry.invalidEntity ? parse.cst.textOf(*lower.store, lower.root, bodyNode) : "";
+		if (!parse.grammar.setRuleInlineAction(*lower.target, ruleId, actionText, attributes.hasAction ? attributes.actionName : null)) {
+			failLower(lower, result, parse.cst.spanOf(*lower.store, actionBlockEntity).startByte, "allocation refused while storing inline action");
+			return false;
+		}
+	} else if (attributes.hasAction) {
+		if (!parse.grammar.setRuleAction(*lower.target, ruleId, attributes.actionName)) {
+			failLower(lower, result, parse.cst.spanOf(*lower.store, entity).startByte, "allocation refused while storing action name");
+			return false;
+		}
+	}
 
 	immutable bodyExpr = lowerChoice(lower, choiceEntity, result, 0);
 	if (lower.failed || bodyExpr == parse.grammar.invalidExpr) return false;
@@ -1030,6 +1122,28 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 	];
 	foreach (i, expectedKind; expectedKinds)
 		assert(semanticGrammar.rules[i].semanticKind == expectedKind, "@semantic(kind) maps to the expected SemanticKind");
+
+	// Named `@action(name)` annotations and verbatim inline `{ ... }` action blocks (including nested braces, comments, and strings).
+	parse.grammar.Grammar actionGrammar;
+	scope(exit) parse.grammar.free(actionGrammar);
+	static immutable string actionPeg =
+		"@action(calc.add)\nadd <- num '+' num\n" ~
+		"@action(doir)\nsub <- num '-' num { /* ignore } */ x := { \"{\" + '}' }; // don't break }\n }\n" ~
+		"@token\nnum <- [0-9]+ { parse_int(text) }\n";
+	auto actionLoaded = parsePegInto(actionGrammar, actionPeg);
+	scope(exit) free(actionLoaded);
+	assert(actionLoaded.ok, "@action(name) and inline { ... } blocks load cleanly");
+	immutable addRule = parse.grammar.findRule(actionGrammar, "add");
+	immutable subRule = parse.grammar.findRule(actionGrammar, "sub");
+	immutable numRule = parse.grammar.findRule(actionGrammar, "num");
+	assert(actionGrammar.rules[addRule].actionKind == parse.grammar.ActionKind.named, "@action(calc.add) sets ActionKind.named");
+	assert(fp.string.equal(actionGrammar.rules[addRule].actionName, "calc.add"), "@action supports dotted names");
+	assert(actionGrammar.rules[subRule].actionKind == parse.grammar.ActionKind.inlineSource, "inline block sets ActionKind.inlineSource");
+	assert(fp.string.equal(actionGrammar.rules[subRule].actionName, "doir"), "combined @action(doir) tags inline block dialect");
+	assert(fp.string.contains(actionGrammar.rules[subRule].actionSource, "x := { \"{\" + '}' }", 0), "inline block preserves nested braces and quotes verbatim");
+	assert(actionGrammar.rules[numRule].actionKind == parse.grammar.ActionKind.inlineSource, "bare inline block sets ActionKind.inlineSource");
+	assert(fp.string.size(actionGrammar.rules[numRule].actionName) == 0, "bare inline block has empty dialect tag");
+	assert(fp.string.equal(actionGrammar.rules[numRule].actionSource, " parse_int(text) "), "inline block stores exact inner text");
 }
 
 @system unittest {
@@ -1044,7 +1158,7 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 	auto stage1Loaded = parsePegInto(stage1Grammar, pegGrammarText);
 	scope(exit) free(stage1Loaded);
 	assert(stage1Loaded.ok, "Stage 0 parses peg.peg cleanly");
-	assert(stage1Loaded.rulesLoaded == 31, "peg.peg defines all 31 meta-grammar rules");
+	assert(stage1Loaded.rulesLoaded == 36, "peg.peg defines all 36 meta-grammar rules");
 	immutable stage1Ident = parse.grammar.findRule(stage1Grammar, "Ident");
 	assert(stage1Grammar.rules[stage1Ident].semanticKind == parse.grammar.SemanticKind.identifier, "Stage 1 preserves @semantic(identifier) from peg.peg");
 	auto stage1Compiled = parse.grammar.compileGrammar(stage1Grammar);
@@ -1099,13 +1213,15 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 
 @system unittest {
 	// Malformed PEG grammars and invalid annotations report clean errors without crashing.
-	static immutable string[7] badInputs = [
+	static immutable string[9] badInputs = [
 		"rule <- 'unterminated",
 		"rule <- [z-a]",
 		"rule <- ( 'a'",
 		"rule 'missing arrow'",
 		"@semantic\nrule <- 'a'\n",
 		"@semantic(unknown_kind)\nrule <- 'a'\n",
+		"@action\nrule <- 'a'\n",
+		"rule <- 'a' { unclosed\n",
 		"@token(extra)\nrule <- 'a'\n",
 	];
 	foreach (bad; badInputs) {

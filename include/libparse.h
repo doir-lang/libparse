@@ -33,6 +33,7 @@ extern "C" {
 typedef struct parse_grammar parse_grammar_t;
 typedef struct parse_compiled parse_compiled_t;
 typedef struct parse_tree parse_tree_t;
+typedef struct parse_actions parse_actions_t;
 
 typedef enum parse_status {
 	PARSE_OK = 0,
@@ -40,8 +41,46 @@ typedef enum parse_status {
 	PARSE_ERR_GRAMMAR = 2,
 	PARSE_ERR_VERIFY = 3,
 	PARSE_ERR_NOT_FOUND = 4,
-	PARSE_ERR_OOM = 5
+	PARSE_ERR_OOM = 5,
+	PARSE_ERR_ACTION = 6
 } parse_status_t;
+
+typedef enum parse_action_kind {
+	PARSE_ACTION_NONE = 0,
+	PARSE_ACTION_NAMED = 1,
+	PARSE_ACTION_INLINE = 2
+} parse_action_kind_t;
+
+typedef enum parse_action_status {
+	PARSE_ACTION_OK = 0,
+	PARSE_ACTION_SKIP_CHILDREN = 1,
+	PARSE_ACTION_ABORT = 2
+} parse_action_status_t;
+
+typedef struct parse_rule_action_info {
+	uint32_t rule_id;
+	uint8_t action_kind;
+	const char* action_name;
+	size_t action_name_len;
+	const char* action_source;
+	size_t action_source_len;
+} parse_rule_action_info_t;
+
+typedef struct parse_action_context {
+	void* ecrs_context;
+	uint32_t root_id;
+	uint32_t entity_id;
+	uint32_t rule_id;
+	const char* text;
+	size_t text_len;
+	const char* action_name;
+	size_t action_name_len;
+	const char* action_source;
+	size_t action_source_len;
+	void* user_data;
+} parse_action_context_t;
+
+typedef int (*parse_action_fn)(const parse_action_context_t* context);
 
 typedef enum parse_node_kind {
 	PARSE_NODE_RULE = 0,
@@ -102,6 +141,13 @@ PARSE_API int parse_grammar_set_rule_metadata(
 	uint8_t delimiter_kind,
 	uint8_t top_level);
 
+PARSE_API int parse_grammar_set_rule_action(
+	parse_grammar_t* grammar,
+	const char* rule_name,
+	size_t rule_name_len,
+	const char* action_name,
+	size_t action_name_len);
+
 PARSE_API int parse_grammar_add_fixit(
 	parse_grammar_t* grammar,
 	const char* code,
@@ -121,6 +167,30 @@ PARSE_API int parse_grammar_compile(const parse_grammar_t* grammar, parse_compil
 PARSE_API void parse_compiled_destroy(parse_compiled_t* compiled);
 PARSE_API size_t parse_compiled_warning_count(const parse_compiled_t* compiled);
 PARSE_API int parse_compiled_verify_fixits(const parse_compiled_t* compiled);
+PARSE_API int parse_compiled_rule_action(
+	const parse_compiled_t* compiled,
+	uint32_t rule_id,
+	parse_rule_action_info_t* out_info);
+
+PARSE_API parse_actions_t* parse_actions_create(void);
+PARSE_API void parse_actions_destroy(parse_actions_t* actions);
+PARSE_API int parse_actions_register(
+	parse_actions_t* actions,
+	const char* action_name,
+	size_t action_name_len,
+	parse_action_fn callback,
+	void* user_data);
+PARSE_API int parse_actions_set_inline_handler(
+	parse_actions_t* actions,
+	parse_action_fn callback,
+	void* user_data);
+PARSE_API int parse_tree_run_actions(
+	const parse_compiled_t* compiled,
+	const parse_actions_t* actions,
+	parse_tree_t* tree,
+	uint8_t traversal_order,
+	uint8_t error_policy,
+	size_t* out_invoked);
 
 PARSE_API int parse_run(const parse_compiled_t* compiled, const char* source, size_t source_len, parse_tree_t** out_tree);
 PARSE_API int parse_reparse_incremental(

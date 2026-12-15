@@ -5,11 +5,23 @@ Grammar <- Spacing RuleDef+ !.
 
 @top
 @symbol
-RuleDef <- Attribute* Ident Spacing '<-' Spacing Choice
+RuleDef <- Attribute* Ident Spacing '<-' Spacing Choice ActionBlock?
 
 Attribute <- '@' AttrName AttrArg? Spacing
 @parens
 AttrArg <- '(' Spacing AttrValue Spacing ')'
+
+@braces
+ActionBlock <- '{' ActionBody '}' Spacing
+ActionBody <- (ActionNested / ActionComment / ActionString / ![{}] .)*
+@braces
+ActionNested <- '{' ActionBody '}'
+@trivia
+@semantic(comment)
+ActionComment <- '//' (![\r\n] .)* / '/*' (!'*/' .)* '*/'
+@token
+@semantic(string)
+ActionString <- '"' ('\\' . / !'"' .)* '"' / '\'' ('\\' . / !['\r\n] .) '\''
 
 Choice <- Sequence ('/' Spacing Sequence)*
 Sequence <- (!RuleHeader Prefix)*
@@ -45,7 +57,7 @@ Ident <- [A-Za-z_][A-Za-z0-9_]*
 AttrName <- [A-Za-z_][A-Za-z0-9_]*
 @token
 @semantic(identifier)
-AttrValue <- [A-Za-z_][A-Za-z0-9_]*
+AttrValue <- [A-Za-z_][A-Za-z0-9_.]*
 @token
 LabelName <- [A-Za-z_][A-Za-z0-9_]*
 @token

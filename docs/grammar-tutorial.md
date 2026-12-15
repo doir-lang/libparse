@@ -83,6 +83,7 @@ You can place `@` annotations immediately above any rule definition in `.peg` te
 | `@fold` | Surfaces multi-line instances of the rule in `parse.editor.collectFoldingRanges`. |
 | `@braces`, `@parens`, `@brackets` | Marks balanced `{ ... }`, `( ... )`, or `[ ... ]` containers. Enables both folding ranges and O(edited block) incremental reparsing via `parse.vm.parseIncremental`. |
 | `@semantic(kind)` | Sets the rule's `SemanticKind` for `parse.editor.collectSemanticTokens` directly in `.peg` text (`none`, `keyword`, `identifier`, `type`, `function`, `number`, `string`, `comment`, `operator`, `punctuation`, `parameter`, `variable`). |
+| `@action(name)` | Attaches a named semantic action hook resolved at runtime through `parse.action.ActionRegistry` (supports dotted names like `@action(calc.sum)`), or tags the dialect/runtime of a trailing inline `{ ... }` action block. |
 
 You can also override semantic kinds dynamically from D (for example, when loading an unmodified third-party `.peg` file without `@semantic` annotations):
 
@@ -313,7 +314,100 @@ Every untouched CST entity keeps its exact `EntityId` and any custom compiler or
 
 ---
 
-## 10. `.peg` Syntax Cheat Sheet
+## 10. Semantic Actions (`@action(name)` and Inline `{ ... }` Blocks)
+
+Because PEG parsers backtrack, `libparse` never runs side-effecting callbacks mid-parse.
+Instead, `parse.action` walks the committed ECRS CST (bottom-up post-order by default, like yacc, or top-down pre-order) and dispatches rule actions in O(1) time via a `RuleId`-indexed `BoundActions` table.
+Actions write their results directly as components in the shared `ecrs.context.Context` rather than pushing onto a separate value stack.
+
+### Named Actions (Zero Code Generation)
+
+Tag rules with `@action(name)` in `.peg`:
+
+```peg
+@action(calc.sum)
+expr <- term ('+' term)* !.
+
+@action(calc.product)
+term <- number ('*' number)*
+
+@token
+@semantic(number)
+@action(calc.number)
+number <- [0-9]+
+```
+
+Then register D callbacks (or C callbacks via `parse_actions_register`) in a `parse.action.ActionRegistry` and run them over the parsed ECRS CST:
+
+```d
+struct CalcValue {
+	long value = 0;
+}
+
+static parse.action.ActionStatus evalNumber(
+	ref ecrs.context.Context store,
+	ref const parse.action.ActionContext context,
+) @nogc nothrow {
+	long parsed = 0;
+	foreach (byteValue; context.text)
+		parsed = parsed * 10 + (byteValue - '0');
+	return ecrs.context.setComponent!CalcValue(store, context.entity, CalcValue(parsed))
+		? parse.action.ActionStatus.ok
+		: parse.action.ActionStatus.abort;
+}
+
+static parse.action.ActionStatus evalSum(
+	ref ecrs.context.Context store,
+	ref const parse.action.ActionContext context,
+) @nogc nothrow {
+	long total = 0;
+	foreach (child; parse.cst.childrenOf(store, context.entity)) {
+		const childValue = ecrs.context.findComponent!CalcValue(store, child);
+		if (childValue !is null) total += childValue.value;
+	}
+	return ecrs.context.setComponent!CalcValue(store, context.entity, CalcValue(total))
+		? parse.action.ActionStatus.ok
+		: parse.action.ActionStatus.abort;
+}
+
+parse.action.ActionRegistry registry;
+scope(exit) parse.action.free(registry);
+parse.action.registerAction(registry, "calc.number", &evalNumber);
+parse.action.registerAction(registry, "calc.product", &evalProduct);
+parse.action.registerAction(registry, "calc.sum", &evalSum);
+
+auto bound = parse.action.bindActions(registry, compiled);
+scope(exit) parse.action.free(bound);
+assert(bound.ok); // catches typos or unregistered `@action(...)` names up front
+
+immutable run = parse.action.runBoundActions(bound, compiled, parsed.tree.store, parsed.tree.root);
+assert(run.ok);
+```
+
+For unmodified third-party `.peg` files without `@action` annotations, use `parse.action.registerRuleAction(registry, "ruleName", &handler)`.
+After an incremental reparse, pass the replaced `anchorEntity` as `startEntity` to `runBoundActions` to re-reduce only the changed subtree.
+
+### Inline `{ ... }` Action Blocks (For External Runtimes / JITs)
+
+A rule may also end with a verbatim balanced `{ ... }` action block (optionally tagged with `@action(dialect)`):
+
+```peg
+@token
+@action(doir)
+number <- [0-9]+ {
+	parse_int(text)
+}
+```
+
+`libparse` does not interpret or compile the block itself — it preserves the inner text verbatim on `CompiledRule.actionSource` (handling nested `{ ... }`, `//` / `/* */` comments, and quoted strings cleanly).
+An upper runtime (such as a JIT compiler or embedded script engine) hooks in without modifying `libparse` in either of two ways:
+
+- **Compile once at bind time:** `parse.action.setInlineCompiler(registry, &compileBlock, &releaseHandle, compilerData)` compiles each inline block once during `bindActions`, returning a native `ActionHandlerFn` trampoline + opaque handle released cleanly by `parse.action.free(bound)`.
+- **Interpret dynamically:** `parse.action.setInlineHandler(registry, &interpretBlock, runtimeData)` receives `context.actionSource` and `context.actionName` directly on each matching CST node.
+
+---
+
+## 11. `.peg` Syntax Cheat Sheet
 
 | Syntax | Meaning |
 | --- | --- |
@@ -330,4 +424,5 @@ Every untouched CST entity keeps its exact `EntityId` and any custom compiler or
 | `( expr )` | Grouping |
 | `^`, `^label` | Cut / commit (anonymous or labeled) |
 | `e~label(rec)`, `e~label` | Labeled recovery handler (`rec` defaults to epsilon) |
-| `@token`, `@trivia`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)` | Rule metadata and semantic token annotations |
+| `@token`, `@trivia`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)` | Rule metadata, semantic token, and named action annotations |
+| `Rule <- expr { ... }` | Verbatim trailing inline action block (for external runtimes / JIT compilers) |

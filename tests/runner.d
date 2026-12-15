@@ -7,6 +7,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
 	"parse.peg",
 	"parse.cst",
 	"parse.vm",
+	"parse.action",
 	"parse.fixit",
 	"parse.editor",
 	"parse.capi",

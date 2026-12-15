@@ -135,6 +135,13 @@ enum TopLevelPolicy : ubyte {
 	topLevelItem, /// Direct top-level item under the start rule.
 }
 
+/// Kind of semantic action attached to a rule.
+enum ActionKind : ubyte {
+	none, /// No semantic action attached.
+	named, /// Named action hook (`@action(name)`) resolved dynamically through an action registry.
+	inlineSource, /// Verbatim inline `{ ... }` action source payload for an external runtime or JIT compiler.
+}
+
 /// Polarity of a character class expression.
 enum NegationMode : ubyte {
 	positive, /// Matches codepoints inside the ranges.
@@ -255,6 +262,8 @@ struct PrattSpec {
 /// One rule declaration inside a mutable `Grammar`.
 struct RuleDef {
 	fp.string.String name; /// Owned rule name.
+	fp.string.String actionName; /// Owned `@action(name)` identifier or optional inline dialect tag.
+	fp.string.String actionSource; /// Owned verbatim inline `{ ... }` action source text, if any.
 	ExprId bodyExpr = invalidExpr; /// Root expression id of the rule body.
 	LabelId recoveryLabel = invalidLabel; /// Optional rule-level recovery label.
 	ExprId recoveryExpr = invalidExpr; /// Optional rule-level recovery expression.
@@ -262,6 +271,7 @@ struct RuleDef {
 	SemanticKind semanticKind = SemanticKind.none; /// Editor semantic token classification.
 	DelimiterKind delimiterKind = DelimiterKind.none; /// Balanced delimiter pair, if any.
 	TopLevelPolicy topLevel = TopLevelPolicy.normal; /// Whether this rule is a top-level item anchor.
+	ActionKind actionKind = ActionKind.none; /// Attached semantic action kind.
 }
 
 /// Static lint warning or fatal error collected while compiling a grammar.
@@ -306,6 +316,8 @@ struct PredictTable {
 /// Compiled rule metadata, entry point, and computed `FIRST`/`FOLLOW` sets.
 struct CompiledRule {
 	fp.string.String name; /// Owned rule name.
+	fp.string.String actionName; /// Copied `@action(name)` identifier or optional inline dialect tag.
+	fp.string.String actionSource; /// Copied verbatim inline `{ ... }` action source text, if any.
 	ByteSet firstSet; /// Computed `FIRST` byte set.
 	ByteSet followSet; /// Computed `FOLLOW` byte set for panic synchronization.
 	uint entryPc = noTarget; /// Bytecode entry point PC.
@@ -315,6 +327,7 @@ struct CompiledRule {
 	SemanticKind semanticKind = SemanticKind.none; /// Semantic token classification.
 	DelimiterKind delimiterKind = DelimiterKind.none; /// Balanced delimiter pair, if any.
 	TopLevelPolicy topLevel = TopLevelPolicy.normal; /// Whether this rule is a top-level item.
+	ActionKind actionKind = ActionKind.none; /// Attached semantic action kind.
 }
 
 /// Self-contained compiled grammar ready for bytecode execution by `parse.vm`.
@@ -806,6 +819,89 @@ void setRuleTopLevel(ref Grammar grammar, RuleId ruleId, TopLevelPolicy policy) 
 	assert(ruleId < fp.dynarray.size(grammar.rules), "ruleId exists in grammar");
 
 	grammar.rules[ruleId].topLevel = policy;
+}
+
+/// Attaches a named semantic action hook (`@action(name)`) to `ruleId`, or clears it when `actionName` is empty.
+///
+/// Params:
+///   grammar = Target grammar.
+///   ruleId = Existing rule id.
+///   actionName = Action name to resolve at dispatch time, or empty to clear.
+///
+/// Returns: True on success, or false on allocation refusal (leaving the rule unchanged).
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable rule = addRule(grammar, "add");
+/// assert(setRuleAction(grammar, rule, "evalAdd"));
+/// assert(grammar.rules[rule].actionKind == ActionKind.named);
+/// assert(fp.string.equal(grammar.rules[rule].actionName, "evalAdd"));
+/// ---
+bool setRuleAction(ref Grammar grammar, RuleId ruleId, const(char)[] actionName) @trusted {
+	assert(ruleId < fp.dynarray.size(grammar.rules), "ruleId exists in grammar");
+
+	if (actionName.length == 0) {
+		fp.string.free(grammar.rules[ruleId].actionName);
+		fp.string.free(grammar.rules[ruleId].actionSource);
+		grammar.rules[ruleId].actionKind = ActionKind.none;
+		return true;
+	}
+	std.typecons.Nullable!(fp.string.String) copied;
+	copied = fp.string.clone(actionName);
+	if (copied.isNull) return false;
+	fp.string.free(grammar.rules[ruleId].actionName);
+	fp.string.free(grammar.rules[ruleId].actionSource);
+	grammar.rules[ruleId].actionName = copied.get;
+	grammar.rules[ruleId].actionKind = ActionKind.named;
+	return true;
+}
+
+/// Attaches a verbatim inline action source block (`{ ... }`) and optional dialect tag to `ruleId`.
+///
+/// Params:
+///   grammar = Target grammar.
+///   ruleId = Existing rule id.
+///   actionSource = Raw inline action source payload stored verbatim for an external runtime or JIT compiler.
+///   dialectTag = Optional `@action(tag)` label naming the inline dialect or runtime (may be empty).
+///
+/// Returns: True on success, or false on allocation refusal (leaving the rule unchanged).
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable rule = addRule(grammar, "add");
+/// assert(setRuleInlineAction(grammar, rule, "lhs + rhs", "doir"));
+/// assert(grammar.rules[rule].actionKind == ActionKind.inlineSource);
+/// assert(fp.string.equal(grammar.rules[rule].actionName, "doir"));
+/// assert(fp.string.equal(grammar.rules[rule].actionSource, "lhs + rhs"));
+/// ---
+bool setRuleInlineAction(ref Grammar grammar, RuleId ruleId, const(char)[] actionSource, const(char)[] dialectTag = null) @trusted {
+	assert(ruleId < fp.dynarray.size(grammar.rules), "ruleId exists in grammar");
+
+	std.typecons.Nullable!(fp.string.String) copiedSource;
+	copiedSource = fp.string.clone(actionSource);
+	if (copiedSource.isNull) return false;
+	fp.string.String nextName;
+	if (dialectTag.length > 0) {
+		std.typecons.Nullable!(fp.string.String) copiedTag;
+		copiedTag = fp.string.clone(dialectTag);
+		if (copiedTag.isNull) {
+			fp.string.free(copiedSource.get);
+			return false;
+		}
+		nextName = copiedTag.get;
+	}
+	fp.string.free(grammar.rules[ruleId].actionName);
+	fp.string.free(grammar.rules[ruleId].actionSource);
+	grammar.rules[ruleId].actionName = nextName;
+	grammar.rules[ruleId].actionSource = copiedSource.get;
+	grammar.rules[ruleId].actionKind = ActionKind.inlineSource;
+	return true;
 }
 
 /// Attaches a rule-level recovery handler to `ruleId`.
@@ -1684,6 +1780,38 @@ private bool cloneStringList(ref const fp.dynarray.DynamicArray!(fp.string.Strin
 	return true;
 }
 
+private bool cloneCompiledRule(ref const RuleDef source, ref CompiledRule target) @trusted {
+	std.typecons.Nullable!(fp.string.String) copiedName;
+	copiedName = fp.string.clone(source.name);
+	if (copiedName.isNull) return false;
+	target.name = copiedName.get;
+	if (fp.string.size(source.actionName) > 0) {
+		std.typecons.Nullable!(fp.string.String) copiedAction;
+		copiedAction = fp.string.clone(source.actionName);
+		if (copiedAction.isNull) {
+			fp.lifecycle.endLifetime(target);
+			return false;
+		}
+		target.actionName = copiedAction.get;
+	}
+	if (fp.string.size(source.actionSource) > 0) {
+		std.typecons.Nullable!(fp.string.String) copiedSource;
+		copiedSource = fp.string.clone(source.actionSource);
+		if (copiedSource.isNull) {
+			fp.lifecycle.endLifetime(target);
+			return false;
+		}
+		target.actionSource = copiedSource.get;
+	}
+	target.recoveryLabel = source.recoveryLabel;
+	target.role = source.role;
+	target.semanticKind = source.semanticKind;
+	target.delimiterKind = source.delimiterKind;
+	target.topLevel = source.topLevel;
+	target.actionKind = source.actionKind;
+	return true;
+}
+
 private bool copyBaseTables(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
 	compiled.startRule = grammar.startRule;
 	compiled.triviaRule = grammar.triviaRule;
@@ -1709,16 +1837,8 @@ private bool copyBaseTables(ref const Grammar grammar, ref CompiledGrammar compi
 		if (!fp.dynarray.pushBack(compiled.hooks, entry)) return false;
 	}
 	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
-		std.typecons.Nullable!(fp.string.String) copied;
-		copied = fp.string.clone(grammar.rules[i].name);
-		if (copied.isNull) return false;
 		CompiledRule rule;
-		rule.name = copied.get;
-		rule.recoveryLabel = grammar.rules[i].recoveryLabel;
-		rule.role = grammar.rules[i].role;
-		rule.semanticKind = grammar.rules[i].semanticKind;
-		rule.delimiterKind = grammar.rules[i].delimiterKind;
-		rule.topLevel = grammar.rules[i].topLevel;
+		if (!cloneCompiledRule(grammar.rules[i], rule)) return false;
 		if (!fp.dynarray.pushBack(compiled.rules, rule)) return false;
 	}
 	return true;
