@@ -435,17 +435,15 @@ Every parsed document lives inside an `ecrs.context.Context` (`parsed.tree.store
 When you edit inside a balanced `@braces` / `@parens` / `@brackets` block or `@top` item, `parse.vm.parseIncremental` reparses only that subtree and splices it in place:
 
 ```d
-parse.vm.IncrementalStats stats;
 immutable updated = parse.vm.parseIncremental(
 	compiled,
 	parsed.tree.store,
 	parsed.tree.root,
 	parse.cst.SourceEdit(editStart, editOldEnd, "42"),
-	stats,
 );
 assert(updated.ok);
-assert(!stats.fellBackToFull);
-assert(stats.reusedNodes > 0);
+assert(!updated.stats.fellBackToFull);
+assert(updated.stats.reusedNodes > 0);
 ```
 
 Every untouched CST entity keeps its exact `EntityId` and any custom compiler or IDE components attached to it survive the edit intact.
@@ -574,10 +572,9 @@ const symbols = parse.query.documentSymbols(engine, doc);
 const folds = parse.query.foldingRanges(engine, doc);
 
 // Incremental edits reuse untouched sibling CST entities and their memos automatically.
-parse.vm.IncrementalStats stats;
-immutable edited = parse.query.setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n", stats);
+immutable edited = parse.query.setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n");
 assert(edited.ok);
-assert(!stats.fellBackToFull);
+assert(!edited.stats.fellBackToFull);
 ```
 
 Because `parse.query.ParseEngine` embeds `ecrs.query.QueryEngine` at offset 0:

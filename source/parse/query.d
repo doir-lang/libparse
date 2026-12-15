@@ -20,10 +20,9 @@
 /// scope(exit) free(engine);
 /// immutable doc = addDocument(engine, "{alpha}{beta}");
 /// assert(semanticTokens(engine, doc).length == 2);
-/// parse.vm.IncrementalStats stats;
-/// immutable edited = applyEdit(engine, doc, parse.cst.SourceEdit(1, 6, "gamma"), stats);
+/// immutable edited = applyEdit(engine, doc, parse.cst.SourceEdit(1, 6, "gamma"));
 /// assert(edited.ok);
-/// assert(!stats.fellBackToFull);
+/// assert(!edited.stats.fellBackToFull);
 /// assert(semanticTokens(engine, doc).length == 2);
 /// ---
 module parse.query;
@@ -339,9 +338,8 @@ ecrs.registry.EntityId addDocument(ref ParseEngine engine, const(char)[] source)
 ///   engine = Target parse engine.
 ///   documentEntity = Document entity created by `addDocument`.
 ///   edit = Byte-range replacement applied to the document source.
-///   stats = Output incremental reparse telemetry.
 ///
-/// Returns: `ParseIntoResult` for the updated document.
+/// Returns: `IncrementalResult` containing the updated root, status, and incremental reuse telemetry.
 ///
 /// Examples:
 /// ---
@@ -361,23 +359,22 @@ ecrs.registry.EntityId addDocument(ref ParseEngine engine, const(char)[] source)
 /// auto engine = create(store, compiled);
 /// scope(exit) free(engine);
 /// immutable doc = addDocument(engine, "{one}{two}");
-/// parse.vm.IncrementalStats stats;
-/// immutable updated = applyEdit(engine, doc, parse.cst.SourceEdit(1, 4, "alpha"), stats);
+/// immutable updated = applyEdit(engine, doc, parse.cst.SourceEdit(1, 4, "alpha"));
 /// assert(updated.ok);
-/// assert(!stats.fellBackToFull);
+/// assert(!updated.stats.fellBackToFull);
 /// assert(parse.cst.sourceOf(store, documentRoot(engine, doc)) == "{alpha}{two}");
 /// ---
-parse.vm.ParseIntoResult applyEdit(ref ParseEngine engine, ecrs.registry.EntityId documentEntity, parse.cst.SourceEdit edit, ref parse.vm.IncrementalStats stats) @trusted {
+parse.vm.IncrementalResult applyEdit(ref ParseEngine engine, ecrs.registry.EntityId documentEntity, parse.cst.SourceEdit edit) @trusted {
 	assert(validateInvariants(engine), "applyEdit requires a valid ParseEngine");
 	assert(documentEntity != ecrs.registry.invalidEntity, "applyEdit requires a valid document entity");
 
-	parse.vm.ParseIntoResult result;
+	parse.vm.IncrementalResult result;
 	const existing = ecrs.context.findComponent!DocumentRoot(*engine.store, documentEntity);
 	if (existing is null) return result;
 
 	ecrs.query.beginRevision(engine.base);
 	ecrs.registry.EntityId root = existing.root;
-	result = parse.vm.parseIncremental(*engine.grammar, *engine.store, root, edit, stats, engine.options, parse.cst.CstChangeHooks(&notifyBeforeRemove, &notifyChanged, null, &engine));
+	result = parse.vm.parseIncremental(*engine.grammar, *engine.store, root, edit, engine.options, parse.cst.CstChangeHooks(&notifyBeforeRemove, &notifyChanged, null, &engine));
 	if (result.allocationFailed) {
 		engine.refused = true;
 		return result;
@@ -400,9 +397,8 @@ parse.vm.ParseIntoResult applyEdit(ref ParseEngine engine, ecrs.registry.EntityI
 ///   engine = Target parse engine.
 ///   documentEntity = Document entity created by `addDocument`.
 ///   updatedText = Complete replacement UTF-8 document text.
-///   stats = Output incremental reparse telemetry.
 ///
-/// Returns: `ParseIntoResult` for the updated document.
+/// Returns: `IncrementalResult` containing the updated root, status, and incremental reuse telemetry.
 ///
 /// Examples:
 /// ---
@@ -422,26 +418,24 @@ parse.vm.ParseIntoResult applyEdit(ref ParseEngine engine, ecrs.registry.EntityI
 /// auto engine = create(store, compiled);
 /// scope(exit) free(engine);
 /// immutable doc = addDocument(engine, "{one}{two}");
-/// parse.vm.IncrementalStats stats;
-/// immutable updated = setDocumentText(engine, doc, "{first}{two}", stats);
+/// immutable updated = setDocumentText(engine, doc, "{first}{two}");
 /// assert(updated.ok);
-/// assert(!stats.fellBackToFull);
+/// assert(!updated.stats.fellBackToFull);
 /// assert(parse.cst.sourceOf(store, documentRoot(engine, doc)) == "{first}{two}");
 /// ---
-parse.vm.ParseIntoResult setDocumentText(ref ParseEngine engine, ecrs.registry.EntityId documentEntity, const(char)[] updatedText, ref parse.vm.IncrementalStats stats) @trusted {
+parse.vm.IncrementalResult setDocumentText(ref ParseEngine engine, ecrs.registry.EntityId documentEntity, const(char)[] updatedText) @trusted {
 	assert(validateInvariants(engine), "setDocumentText requires a valid ParseEngine");
 	assert(documentEntity != ecrs.registry.invalidEntity, "setDocumentText requires a valid document entity");
 
-	stats = parse.vm.IncrementalStats.init;
-	parse.vm.ParseIntoResult result;
+	parse.vm.IncrementalResult result;
 	const existing = ecrs.context.findComponent!DocumentRoot(*engine.store, documentEntity);
 	if (existing is null) return result;
 
 	const previous = parse.cst.sourceOf(*engine.store, existing.root);
 	if (previous == updatedText) {
-		stats.totalBytes = updatedText.length;
-		stats.reusedNodes = parse.cst.nodeCount(*engine.store, existing.root);
-		stats.fellBackToFull = false;
+		result.stats.totalBytes = updatedText.length;
+		result.stats.reusedNodes = parse.cst.nodeCount(*engine.store, existing.root);
+		result.stats.fellBackToFull = false;
 		result.root = existing.root;
 		result.errorCount = existing.errorCount;
 		result.stepsExecuted = 0;
@@ -449,7 +443,7 @@ parse.vm.ParseIntoResult setDocumentText(ref ParseEngine engine, ecrs.registry.E
 		return result;
 	}
 	const edit = minimalEdit(previous, updatedText);
-	return applyEdit(engine, documentEntity, edit, stats);
+	return applyEdit(engine, documentEntity, edit);
 }
 
 /// Removes `documentEntity` and its entire CST and diagnostics from `engine.store`, marking all dependent query readers stale in a new revision.
@@ -1151,10 +1145,9 @@ version (unittest) {
 	assert(digestZero != digestOne, "distinct blocks have distinct digests");
 
 	// Grow block 0 from "{ alpha }" to "{ alpha_extended }" (+9 bytes), shifting block 1 and block 2 offsets.
-	parse.vm.IncrementalStats stats;
-	immutable edited = applyEdit(engine, doc, parse.cst.SourceEdit(2, 7, "alpha_extended"), stats);
+	immutable edited = applyEdit(engine, doc, parse.cst.SourceEdit(2, 7, "alpha_extended"));
 	assert(edited.ok, "incremental edit succeeded");
-	assert(!stats.fellBackToFull, "edit stayed incremental inside block 0");
+	assert(!edited.stats.fellBackToFull, "edit stayed incremental inside block 0");
 	assert(documentRoot(engine, doc) == root, "incremental edit preserved root entity id");
 
 	const updatedBlocks = parse.cst.childrenOf(store, root);
@@ -1215,10 +1208,9 @@ version (unittest) {
 	assert(core.atomic.atomicLoad(diagnosticConsumerRuns) == 1, "diagnostic consumer ran once");
 
 	// Same-length edit inside alpha's body ("one" -> "six"): folding ranges, symbols, and empty diagnostics all stay equal and cut off consumers!
-	parse.vm.IncrementalStats stats;
-	immutable sameLen = setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n", stats);
+	immutable sameLen = setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n");
 	assert(sameLen.ok, "same-length edit succeeded");
-	assert(!stats.fellBackToFull, "setDocumentText narrowed edit to incremental anchor");
+	assert(!sameLen.stats.fellBackToFull, "setDocumentText narrowed edit to incremental anchor");
 	assert(*ecrs.query.query!FoldingCountQuery(engine, FoldingCountQuery.Key([doc])) == 2, "folding count unchanged");
 	assert(*ecrs.query.query!SymbolCountQuery(engine, SymbolCountQuery.Key([doc])) == 2, "symbol count unchanged");
 	assert(*ecrs.query.query!DiagnosticCountQuery(engine, DiagnosticCountQuery.Key([doc])) == 0, "diagnostic count unchanged");
@@ -1228,16 +1220,16 @@ version (unittest) {
 
 	// No-op setDocumentText does not even advance revision.
 	immutable revBeforeNoop = engine.revision;
-	immutable noopResult = setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n", stats);
+	immutable noopResult = setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n");
 	assert(noopResult.ok, "no-op setDocumentText succeeded");
 	assert(engine.revision == revBeforeNoop, "no-op setDocumentText kept revision unchanged");
 
 	// Introduce a syntax error: diagnostics update and re-run consumer; fixing it restores clean state.
-	immutable broken = setDocumentText(engine, doc, "fn alpha {\n  !!!\n}\n", stats);
+	immutable broken = setDocumentText(engine, doc, "fn alpha {\n  !!!\n}\n");
 	assert(!broken.ok, "invalid syntax produced error");
 	assert(*ecrs.query.query!DiagnosticCountQuery(engine, DiagnosticCountQuery.Key([doc])) > 0, "diagnostics consumer observed error");
 	assert(core.atomic.atomicLoad(diagnosticConsumerRuns) == 2, "diagnostics consumer re-ran on error");
-	immutable fixed = setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n", stats);
+	immutable fixed = setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n");
 	assert(fixed.ok, "syntax restored");
 	assert(*ecrs.query.query!DiagnosticCountQuery(engine, DiagnosticCountQuery.Key([doc])) == 0, "diagnostics cleared on fix");
 

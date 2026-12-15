@@ -629,14 +629,11 @@ private void benchIncrementalAndPipeline() @trusted {
 		size_t lastReparsed = 0;
 		immutable incStart = bc.thread.monotonicNanoseconds();
 		foreach (i; 0 .. incIters) {
-			parse.vm.IncrementalStats stats;
-			if ((i & 1) == 0) {
-				cast(void) parse.vm.parseIncremental(compiled, tree.tree.store, tree.tree.root, parse.cst.SourceEdit(editPos, editPos + 1, "99"), stats);
-			} else {
-				cast(void) parse.vm.parseIncremental(compiled, tree.tree.store, tree.tree.root, parse.cst.SourceEdit(editPos, editPos + 2, "1"), stats);
-			}
-			lastReused = stats.reusedNodes;
-			lastReparsed = stats.reparsedNodes;
+			immutable updated = (i & 1) == 0
+				? parse.vm.parseIncremental(compiled, tree.tree.store, tree.tree.root, parse.cst.SourceEdit(editPos, editPos + 1, "99"))
+				: parse.vm.parseIncremental(compiled, tree.tree.store, tree.tree.root, parse.cst.SourceEdit(editPos, editPos + 2, "1"));
+			lastReused = updated.stats.reusedNodes;
+			lastReparsed = updated.stats.reparsedNodes;
 		}
 		immutable incNs = bc.thread.monotonicNanoseconds() - incStart;
 

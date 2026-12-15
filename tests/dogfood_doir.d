@@ -82,11 +82,10 @@ version(unittest) {
 	assert(ecrs.context.setComponent!UserTag(parsed.tree.store, bannerEntity, UserTag(0xCAFE)), "attach custom ECRS component");
 
 	immutable editPos = fp.string.find(program, "(1 : std.u64)", 0) + 1;
-	parse.vm.IncrementalStats stats;
-	immutable reparsed = parse.vm.parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(editPos, editPos + 1, "42"), stats);
+	immutable reparsed = parse.vm.parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(editPos, editPos + 1, "42"));
 	assert(reparsed.ok, "incremental edit inside DOIR+ block succeeds");
-	assert(!stats.fellBackToFull, "edit inside balanced plus_block stays incremental");
-	assert(stats.reusedNodes > 0, "outer ECRS CST entities reused");
+	assert(!reparsed.stats.fellBackToFull, "edit inside balanced plus_block stays incremental");
+	assert(reparsed.stats.reusedNodes > 0, "outer ECRS CST entities reused");
 	const survivingTag = ecrs.context.findComponent!UserTag(parsed.tree.store, bannerEntity);
 	assert(survivingTag !is null, "untouched entity keeps its EntityId and custom ECRS components across incremental reparse");
 	assert(survivingTag.marker == 0xCAFE, "custom ECRS component payload preserved verbatim");

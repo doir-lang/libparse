@@ -110,6 +110,16 @@ struct ParseIntoResult {
 	bool allocationFailed = false; /// True if an allocation was refused.
 }
 
+/// Output of `parseIncremental`, combining the updated CST root and parse status with incremental reuse telemetry.
+struct IncrementalResult {
+	ecrs.registry.EntityId root = ecrs.registry.invalidEntity; /// Root CST entity inside the caller's ECRS store.
+	size_t stepsExecuted = 0; /// Total bytecode steps executed.
+	size_t errorCount = 0; /// Number of error diagnostics attached to `root`.
+	IncrementalStats stats; /// Incremental reuse and reparsed-byte telemetry.
+	bool ok = false; /// True if the reparse succeeded with zero errors and no allocation refusal.
+	bool allocationFailed = false; /// True if an allocation was refused.
+}
+
 /// Self-contained parse output owning a `parse.cst.SyntaxTree` (ECRS store + root entity).
 /// Release with `scope(exit) free(result)`.
 struct ParseResult {
@@ -275,11 +285,10 @@ ParseIntoResult parseInto(ref const parse.grammar.CompiledGrammar grammar, ref e
 ///   store = ECRS `Context` holding the previous document CST.
 ///   root = Previous root entity; updated in place if a full reparse runs.
 ///   edit = Byte-range edit applied to `parse.cst.sourceOf(store, root)`.
-///   stats = Telemetry struct populated with reuse and reparsed-byte metrics.
 ///   options = Optional VM bounds, typo-repair policy, and fix-it advisor.
 ///   hooks = Optional CST entity lifecycle callbacks fired on removed, created, modified, or shifted entities.
 ///
-/// Returns: `ParseIntoResult` for the updated document.
+/// Returns: `IncrementalResult` containing the updated root, status, and incremental reuse telemetry.
 ///
 /// Examples:
 /// ---
@@ -294,17 +303,15 @@ ParseIntoResult parseInto(ref const parse.grammar.CompiledGrammar grammar, ref e
 /// scope(exit) parse.grammar.free(compiled);
 /// auto parsed = parseDocument(compiled, "{a}{b}");
 /// scope(exit) free(parsed);
-/// IncrementalStats stats;
-/// immutable updated = parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(1, 2, "xyz"), stats);
+/// immutable updated = parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(1, 2, "xyz"));
 /// assert(updated.ok);
-/// assert(!stats.fellBackToFull);
-/// assert(stats.reusedNodes > 0);
+/// assert(!updated.stats.fellBackToFull);
+/// assert(updated.stats.reusedNodes > 0);
 /// ---
-ParseIntoResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar, ref ecrs.context.Context store, ref ecrs.registry.EntityId root, parse.cst.SourceEdit edit, ref IncrementalStats stats, ParseOptions options = ParseOptions.init, parse.cst.CstChangeHooks hooks = parse.cst.CstChangeHooks.init) @trusted {
+IncrementalResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar, ref ecrs.context.Context store, ref ecrs.registry.EntityId root, parse.cst.SourceEdit edit, ParseOptions options = ParseOptions.init, parse.cst.CstChangeHooks hooks = parse.cst.CstChangeHooks.init) @trusted {
 	assert(grammar.ok, "compiled grammar must be valid before parseIncremental");
 
-	stats = IncrementalStats.init;
-	ParseIntoResult output;
+	IncrementalResult output;
 	const previousSource = parse.cst.sourceOf(store, root);
 	std.typecons.Nullable!(fp.string.String) updatedText;
 	updatedText = parse.cst.applySourceEdit(previousSource, edit);
@@ -314,7 +321,7 @@ ParseIntoResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar
 	}
 	scope(exit) fp.string.free(updatedText.get);
 	const updatedSlice = fp.string.slice(updatedText.get);
-	stats.totalBytes = updatedSlice.length;
+	output.stats.totalBytes = updatedSlice.length;
 
 	immutable anchor = parse.cst.findReparseAnchor(store, root, grammar, edit, updatedSlice);
 	if (!anchor.isFullReparse && anchor.newEndByte <= updatedSlice.length) {
@@ -333,10 +340,10 @@ ParseIntoResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar
 				immutable newCount = materialized.nodeCount;
 				if (parse.cst.replaceSubtreeInStore(store, root, anchor, newSubtree, updatedSlice, hooks)) {
 					parse.cst.clearDiagnostics(store, root);
-					stats.reusedNodes = totalBefore > replacedBefore ? totalBefore - replacedBefore : 0;
-					stats.reparsedNodes = newCount;
-					stats.reparsedBytes = sliceText.length;
-					stats.fellBackToFull = false;
+					output.stats.reusedNodes = totalBefore > replacedBefore ? totalBefore - replacedBefore : 0;
+					output.stats.reparsedNodes = newCount;
+					output.stats.reparsedBytes = sliceText.length;
+					output.stats.fellBackToFull = false;
 					output.root = root;
 					output.stepsExecuted = state.stepsExecuted;
 					output.errorCount = 0;
@@ -349,18 +356,23 @@ ParseIntoResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar
 		}
 	}
 
-	stats.fellBackToFull = true;
-	stats.reparsedBytes = updatedSlice.length;
+	output.stats.fellBackToFull = true;
+	output.stats.reparsedBytes = updatedSlice.length;
 	immutable oldRoot = root;
-	output = parseInto(grammar, store, updatedSlice, grammar.startRule, options);
-	if (!output.allocationFailed && output.root != ecrs.registry.invalidEntity) {
+	immutable full = parseInto(grammar, store, updatedSlice, grammar.startRule, options);
+	output.root = full.root;
+	output.stepsExecuted = full.stepsExecuted;
+	output.errorCount = full.errorCount;
+	output.ok = full.ok;
+	output.allocationFailed = full.allocationFailed;
+	if (!full.allocationFailed && full.root != ecrs.registry.invalidEntity) {
 		if (oldRoot != ecrs.registry.invalidEntity) {
 			parse.cst.clearDiagnostics(store, oldRoot);
 			cast(void) parse.cst.removeSubtree(store, oldRoot, hooks);
 		}
-		root = output.root;
+		root = full.root;
 		cast(void) parse.cst.notifySubtreeChanged(store, root, hooks);
-		stats.reparsedNodes = parse.cst.nodeCount(store, root);
+		output.stats.reparsedNodes = parse.cst.nodeCount(store, root);
 	}
 	return output;
 }
@@ -2666,13 +2678,12 @@ version(unittest) {
 	assert(fp.string.equal(printed.get, doirProgram), "DOIR CST round-trips verbatim");
 
 	// Incremental edit inside the `{ ... }` block reuses all outer entities without reparsing the raw string!
-	IncrementalStats stats;
 	immutable offsetOfOne = fp.string.find(doirProgram, "1", 0);
-	immutable updated = parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(offsetOfOne, offsetOfOne + 1, "42"), stats);
+	immutable updated = parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(offsetOfOne, offsetOfOne + 1, "42"));
 	assert(updated.ok, "incremental edit inside DOIR block succeeds");
-	assert(!stats.fellBackToFull, "balanced block edit stays incremental");
-	assert(stats.reusedNodes > 0, "outer DOIR CST entities are reused in place");
-	assert(stats.reparsedBytes < stats.totalBytes, "only the edited block was reparsed");
+	assert(!updated.stats.fellBackToFull, "balanced block edit stays incremental");
+	assert(updated.stats.reusedNodes > 0, "outer DOIR CST entities are reused in place");
+	assert(updated.stats.reparsedBytes < updated.stats.totalBytes, "only the edited block was reparsed");
 }
 
 @system unittest {
@@ -2748,18 +2759,16 @@ version(unittest) {
 	assert(initialDoc !is null, "DocumentSource stored on root");
 	assert(initialDoc.cachedNodeCount == parse.cst.nodeCount(parsed.tree.store, parsed.tree.root), "cachedNodeCount matches exact tree size after initial parse");
 
-	IncrementalStats firstStats;
 	immutable alphaPos = fp.string.find(sample, "alpha", 0);
-	immutable firstEdit = parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(alphaPos, alphaPos + 5, "gamma delta"), firstStats);
+	immutable firstEdit = parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(alphaPos, alphaPos + 5, "gamma delta"));
 	assert(firstEdit.ok, "first incremental edit succeeds");
-	assert(!firstStats.fellBackToFull, "first edit stays incremental");
+	assert(!firstEdit.stats.fellBackToFull, "first edit stays incremental");
 	const afterFirstDoc = ecrs.context.findComponent!(parse.cst.DocumentSource)(parsed.tree.store, parsed.tree.root);
 	assert(afterFirstDoc.cachedNodeCount == parse.cst.nodeCount(parsed.tree.store, parsed.tree.root), "cachedNodeCount stays exact after adding nodes incrementally");
 
-	IncrementalStats secondStats;
-	immutable secondEdit = parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(alphaPos, alphaPos + 11, "x"), secondStats);
+	immutable secondEdit = parseIncremental(compiled, parsed.tree.store, parsed.tree.root, parse.cst.SourceEdit(alphaPos, alphaPos + 11, "x"));
 	assert(secondEdit.ok, "second incremental edit succeeds");
-	assert(!secondStats.fellBackToFull, "second edit stays incremental");
+	assert(!secondEdit.stats.fellBackToFull, "second edit stays incremental");
 	const afterSecondDoc = ecrs.context.findComponent!(parse.cst.DocumentSource)(parsed.tree.store, parsed.tree.root);
 	assert(afterSecondDoc.cachedNodeCount == parse.cst.nodeCount(parsed.tree.store, parsed.tree.root), "cachedNodeCount stays exact after removing nodes incrementally");
 }

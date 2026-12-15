@@ -657,18 +657,17 @@ export extern(C) int parse_reparse_incremental(const(ParseCompiled)* compiled, P
 
 	parse.vm.ParseOptions options;
 	options.advisor = parse.fixit.advisorFor(compiled.table);
-	parse.vm.IncrementalStats stats;
-	immutable updated = parse.vm.parseIncremental(compiled.compiled, tree.result.tree.store, tree.result.tree.root, parse.cst.SourceEdit(start_byte, old_end_byte, replSlice), stats, options);
+	immutable updated = parse.vm.parseIncremental(compiled.compiled, tree.result.tree.store, tree.result.tree.root, parse.cst.SourceEdit(start_byte, old_end_byte, replSlice), options);
 	if (updated.allocationFailed) return ParseStatus.PARSE_ERR_OOM;
 	tree.result.stepsExecuted = updated.stepsExecuted;
 	tree.result.errorCount = updated.errorCount;
 	tree.result.ok = updated.ok;
 	if (out_stats !is null) {
-		out_stats.reused_nodes = stats.reusedNodes;
-		out_stats.reparsed_nodes = stats.reparsedNodes;
-		out_stats.reparsed_bytes = stats.reparsedBytes;
-		out_stats.total_bytes = stats.totalBytes;
-		out_stats.fell_back_to_full = stats.fellBackToFull ? 1 : 0;
+		out_stats.reused_nodes = updated.stats.reusedNodes;
+		out_stats.reparsed_nodes = updated.stats.reparsedNodes;
+		out_stats.reparsed_bytes = updated.stats.reparsedBytes;
+		out_stats.total_bytes = updated.stats.totalBytes;
+		out_stats.fell_back_to_full = updated.stats.fellBackToFull ? 1 : 0;
 	}
 	return ParseStatus.PARSE_OK;
 }
