@@ -1,0 +1,331 @@
+# Writing `libparse` PEG Grammars
+
+This tutorial walks through building a grammar for `libparse` from a minimal `.peg` file up to committed error recovery, Pratt expressions, lexical hooks, self-verified `bad` -> `good` quick-fixes, and ECRS-backed incremental reparsing.
+
+`libparse`'s own `.peg` loader (`parse.peg`) is self-hosted on `libparse`: every `.peg` file is parsed into a lossless `libECRS` CST before lowering into `parse.grammar.Grammar`.
+See `tests/fixtures/peg.peg`, `tests/fixtures/doir.peg`, and `tests/fixtures/doir_plus.peg` for full real-world examples.
+
+---
+
+## 1. Your First Grammar
+
+A `.peg` file is a list of rules of the form `Name <- expression`, with `#` line comments.
+By default, the first rule in the file is the start rule.
+
+```peg
+# A minimal declaration language.
+program <- ws declaration* !.
+
+@top
+@symbol
+declaration <- 'let' !identContinue ws ident ws '=' ws number ws ';' ws
+
+@token
+ident <- [a-zA-Z_][a-zA-Z0-9_]*
+identContinue <- [a-zA-Z0-9_]
+
+@token
+number <- [0-9]+
+
+@trivia
+ws <- ([ \t\r\n] / lineComment)*
+@trivia
+lineComment <- '//' (![\r\n] .)*
+```
+
+A few PEG fundamentals to keep in mind:
+
+- **End of input (`!.`):** PEG rules match a prefix of the input unless you anchor the end with `!.` (not any character).
+- **Ordered choice (`A / B`):** PEG tries `A` first and only tries `B` if `A` fails.
+  Always place longer prefixes before shorter ones (`'==' / '='`, not `'=' / '=='`), or the static grammar linter will emit a `prefixShadowing` warning.
+- **Keyword boundaries (`'let' !identContinue`):** Because PEG has no separate greedy lexer by default, follow keywords with a negative lookahead on identifier-continuation characters so `'let'` never matches the prefix of `letter`.
+- **Character classes (`[...]`):** Supports single characters, ASCII and full UTF-8 codepoint ranges (`[a-zA-Z]`, `[À-Ö]`), escapes (`\n`, `\r`, `\t`, `\\`, `\'`, `\"`, `\xHH`, `\uHHHH`, `\UHHHHHHHH`), negation (`[^...]`), and literal `-` at the start or end (`[-+]`).
+
+Loading, compiling, and parsing from D:
+
+```d
+parse.grammar.Grammar grammar;
+scope(exit) parse.grammar.free(grammar);
+
+auto loaded = parse.peg.parsePegInto(grammar, pegSource);
+scope(exit) parse.peg.free(loaded);
+assert(loaded.ok);
+
+auto compiled = parse.grammar.compileGrammar(grammar);
+scope(exit) parse.grammar.free(compiled);
+assert(compiled.ok);
+
+auto parsed = parse.vm.parseDocument(compiled, "let count = 42;\n");
+scope(exit) parse.vm.free(parsed);
+assert(parsed.ok);
+
+// Every byte, comment, and whitespace span is preserved verbatim in the ECRS CST.
+auto printed = parse.cst.printLossless(parsed.tree.store, parsed.tree.root);
+scope(exit) fp.string.free(printed.get);
+assert(fp.string.equal(printed.get, "let count = 42;\n"));
+```
+
+---
+
+## 2. Rule Annotations, Trivia, and Editor Metadata
+
+You can place `@` annotations immediately above any rule definition in `.peg` text (or configure the same metadata in D via `parse.grammar.setRuleRole`, `setRuleSemantic`, `setRuleDelimiter`, and `setRuleTopLevel`, or in C via `parse_grammar_set_rule_metadata`):
+
+| Annotation | Effect in `libparse` |
+| --- | --- |
+| `@token` | Collapses all matched bytes of the rule into a single `NodeKind.token` ECRS leaf entity (keeps CSTs compact on identifiers, numbers, strings, and large character classes). |
+| `@trivia` | Marks whitespace/comment rules as `NodeKind.trivia`. If a `@trivia` rule contains nested sub-rules (such as `lineComment` or `blockComment` inside `ws`), those comment nodes stay distinct so semantic tokens and folding ranges see them while raw whitespace runs collapse into single trivia leaves. |
+| `@top` | Marks a direct top-level item under the start rule as an incremental reparsing anchor and outline item. |
+| `@symbol` | Surfaces the rule in `parse.editor.collectDocumentSymbols` (its display name and selection span come from its first `SemanticKind.identifier` descendant). |
+| `@fold` | Surfaces multi-line instances of the rule in `parse.editor.collectFoldingRanges`. |
+| `@braces`, `@parens`, `@brackets` | Marks balanced `{ ... }`, `( ... )`, or `[ ... ]` containers. Enables both folding ranges and O(edited block) incremental reparsing via `parse.vm.parseIncremental`. |
+
+Attach semantic token kinds in D for `parse.editor.collectSemanticTokens`:
+
+```d
+parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "ident"), parse.grammar.SemanticKind.identifier);
+parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "number"), parse.grammar.SemanticKind.number);
+parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "lineComment"), parse.grammar.SemanticKind.comment);
+```
+
+---
+
+## 3. Static Grammar Checks and Predictive Dispatch
+
+`parse.grammar.compileGrammar` analyzes your grammar before emitting bytecode and records diagnostics in `compiled.warnings`:
+
+- **`WarningKind.leftRecursion` (fatal):** PEG cannot execute direct or indirect left-recursive rules (`expr <- expr '+' term`).
+  Use repetition (`term ('+' term)*`) or built-in Pratt expressions (Section 6).
+- **`WarningKind.undefinedRule` (fatal):** A rule was referenced without a definition.
+- **`WarningKind.prefixShadowing` (warning):** A shorter literal alternative appears before a longer one sharing the same prefix (`'=' / '=='`).
+- **`WarningKind.unreachableAlternative` (warning):** A nullable alternative (`a? / b`) shadows every choice after it.
+- **`WarningKind.uncommittedKeyword` (warning):** A multi-term choice alternative begins with a keyword literal (`'return' expr ';'`) without a cut (`^`), meaning a syntax error after the keyword will silently backtrack instead of reporting a local error.
+- **Automatic O(1) Predictive Dispatch:** Whenever all alternatives of a choice have non-nullable, pairwise disjoint `FIRST` lead-byte sets, the compiler emits `OpCode.predict` with a 256-entry jump table instead of a speculative `choice` chain.
+
+---
+
+## 4. Committed PEG: Cut (`^`), Labeled Failures, and Recovery
+
+In plain PEG, a syntax error halfway through a statement causes the entire statement alternative to fail and backtrack, losing the partial tree and often reporting the error far from the real mistake.
+
+`libparse` adds explicit commit points and recovery operators directly to `.peg` syntax:
+
+```peg
+program <- ws statement* !.
+
+@top
+statement <- letStmt / returnStmt
+
+# Once 'let' matches, `^missing_let_semi` commits this branch:
+# failures will NOT silently backtrack to `returnStmt`.
+letStmt <- 'let' !identContinue ^missing_let_semi ws ident ws '=' ws number ws ';'~missing_let_semi('') ws
+
+returnStmt <- 'return' !identContinue ^bad_return ws number ws ';' ws
+
+@token
+ident <- [a-zA-Z_][a-zA-Z0-9_]*
+identContinue <- [a-zA-Z0-9_]
+@token
+number <- [0-9]+
+@trivia
+ws <- [ \t\r\n]*
+```
+
+How recovery executes when a committed rule fails:
+
+1. **Scope of `^`:** Cut prevents backtracking out of the enclosing choice branch or committed rule, while inner `*`, `?`, `+`, `!`, and `&` loops inside that rule still terminate normally.
+2. **Tier-2 Error Productions (if any `FixitTable` is attached):** Tried first on committed failures, with zero runtime cost on valid code.
+3. **Bounded 1–2 Token Automatic Typo Repair (zero-example fallback):** Before panicking, the VM probes whether inserting a single missing literal (emitting a `NodeKind.missing` node), substituting a 1–2 edit typo (`retrun` -> `return`), or deleting one extra token lets the continuation advance cleanly.
+   If so, it emits a structured diagnostic with a ready-to-apply `TextEdit` quick-fix and keeps parsing!
+4. **Explicit Recovery (`expr~label(recoveryExpr)`):** Catches labeled or committed failures while keeping all already-parsed sibling CST nodes of the parent rule intact.
+5. **`FOLLOW` Sync Panic Recovery:** If nothing else matches, the VM wraps unexpected bytes in a `NodeKind.error` node up to the rule's precomputed `FOLLOW` set (or closing delimiter `}`, `)`, `]`, `;`, `\n`), closes the partial parent rule with `NodeFlag.hasError | NodeFlag.recovered`, and continues parsing subsequent statements.
+
+Even on arbitrarily broken input, the ECRS CST covers 100% of the source bytes verbatim.
+
+---
+
+## 5. Extending an Existing Grammar
+
+Calling `parse.peg.parsePegInto` multiple times on the same `Grammar` merges new rules and lets later files reuse or override rules from earlier ones.
+This is how `doir_plus.peg` extends `doir.peg`:
+
+```d
+parse.grammar.Grammar grammar;
+scope(exit) parse.grammar.free(grammar);
+
+auto baseLoaded = parse.peg.parsePegInto(grammar, doirPegText);
+scope(exit) parse.peg.free(baseLoaded);
+assert(baseLoaded.ok);
+
+auto plusLoaded = parse.peg.parsePegInto(grammar, doirPlusPegText);
+scope(exit) parse.peg.free(plusLoaded);
+assert(plusLoaded.ok);
+
+parse.grammar.setStartRule(grammar, parse.grammar.findRule(grammar, "plus_program"));
+```
+
+---
+
+## 6. Built-In Pratt Precedence Climbing
+
+Instead of hand-writing ten cascading precedence rules (`addExpr`, `mulExpr`, `unaryExpr`, ...), build an operator table with `addPrattSpec` and embed it with `exprPratt`:
+
+```d
+parse.grammar.Grammar grammar;
+scope(exit) parse.grammar.free(grammar);
+
+auto loaded = parse.peg.parsePegInto(grammar, "@token\nnumber <- [0-9]+\n@trivia\nws <- [ \\t]*\n");
+scope(exit) parse.peg.free(loaded);
+
+immutable exprRule = parse.grammar.addRule(grammar, "expr");
+immutable addRule = parse.grammar.addRule(grammar, "add");
+immutable mulRule = parse.grammar.addRule(grammar, "mul");
+immutable negRule = parse.grammar.addRule(grammar, "neg");
+parse.grammar.setRuleBody(grammar, addRule, parse.grammar.exprEmpty(grammar));
+parse.grammar.setRuleBody(grammar, mulRule, parse.grammar.exprEmpty(grammar));
+parse.grammar.setRuleBody(grammar, negRule, parse.grammar.exprEmpty(grammar));
+
+immutable table = parse.grammar.addPrattSpec(
+	grammar,
+	parse.grammar.findRule(grammar, "number"),
+	parse.grammar.findRule(grammar, "ws"),
+);
+// Left-associative: leftPower < rightPower. Right-associative: leftPower > rightPower.
+assert(parse.grammar.addPrattOperator(grammar, table, "+", parse.grammar.OperatorKind.infixLeft, 10, 11, addRule));
+assert(parse.grammar.addPrattOperator(grammar, table, "*", parse.grammar.OperatorKind.infixLeft, 20, 21, mulRule));
+assert(parse.grammar.addPrattOperator(grammar, table, "-", parse.grammar.OperatorKind.prefix, 0, 30, negRule));
+
+parse.grammar.setRuleBody(grammar, exprRule, parse.grammar.exprPratt(grammar, table));
+parse.grammar.setStartRule(grammar, exprRule);
+```
+
+- Use `WordBoundaryMode.requireBoundary` for keyword operators (`and`, `or`, `in`) so they never split identifiers.
+- Use `addPrattExprOperator` when an operator itself has internal syntax (for example, DOIR+'s backtick infix `` `ident` ``).
+- All trivia between operands and operators is still recorded verbatim in the ECRS CST.
+
+---
+
+## 7. Context-Sensitive Tokens via Lexical Hooks
+
+Some tokens cannot be expressed in pure context-free PEG — for example, DOIR's multi-quote raw strings (`"""..."""`, `""""...""""`, closed by the exact run of quotes that opened them) or Python-style indentation.
+
+Write a pure `@nogc nothrow` callback matching `parse.grammar.LexicalHookFn`, register it, and bind any rule name to it:
+
+```d
+parse.grammar.LexicalMatch matchMyToken(const(char)[] source, size_t offset, void* userData) @nogc nothrow {
+	cast(void) userData;
+	// Return LexicalMatch(endOffset, tokenKind, true) on match, or LexicalMatch.init on mismatch.
+	return parse.grammar.matchMultiQuoteRawString(source, offset, null);
+}
+
+immutable hookId = parse.grammar.registerLexicalHook(grammar, "raw_string", &matchMyToken);
+assert(parse.grammar.bindRuleToHook(grammar, "RawString", hookId));
+```
+
+`parse.grammar.matchMultiQuoteRawString` is built into `libparse` and can be bound directly without writing a wrapper.
+
+---
+
+## 8. Example-Based `bad` -> `good` Diagnostics and Self-Verified Fix-Its
+
+Instead of hand-coding fragile error-message heuristics, declare concrete `bad` -> `good` pairs in a `parse.fixit.FixitSet`:
+
+- **Tier 1 (Failure Fingerprints):** Plain `bad` / `good` strings with no metavariables.
+  At build time, `compileFixits` runs the base grammar on `bad`, indexes `(ruleStackSuffix, expected, unexpected)`, and computes the minimal `TextEdit` diff to `good`.
+- **Tier 2 (Failure-Only Error Productions):** Patterns with typed metavariables `$name:RuleName`.
+  At build time, `compileFixits` compiles `badTemplate` into the unreachable failure-only tail of `CompiledGrammar.code` (zero cost on valid code).
+  On failure, each `$name:RuleName` is parsed by the real grammar rule, preserving its CST subtree and splicing the exact original bytes (including inner comments and formatting!) into `goodTemplate`.
+
+```d
+parse.fixit.FixitSet fixits;
+scope(exit) parse.fixit.free(fixits);
+
+// Tier 2: structural rewrite with typed metavariables.
+immutable fnFix = parse.fixit.addExample(
+	fixits,
+	"D003",
+	"functions are declarations: `name : (params) -> Return = { ... }`",
+	"Rewrite as declaration",
+	"fn $name:Identifier($params:ParameterList) -> $ret:Type $body:Block",
+	"$name : ($params) -> $ret = $body",
+);
+assert(parse.fixit.addSampleBinding(fixits, fnFix, "name", "add"));
+assert(parse.fixit.addSampleBinding(fixits, fnFix, "params", "a: i32"));
+assert(parse.fixit.addSampleBinding(fixits, fnFix, "ret", "i32"));
+assert(parse.fixit.addSampleBinding(fixits, fnFix, "body", "{ x : i32 = 1; }"));
+
+// Tier 1: failure fingerprint for an unclosed call.
+assert(parse.fixit.addExample(
+	fixits,
+	"D004",
+	"unclosed function call; expected `)`",
+	"Insert `)`",
+	"foo(",
+	"foo()",
+	parse.fixit.FixitTier.fingerprint,
+) != fp.pointer.notFound);
+
+auto table = parse.fixit.compileFixits(compiled, fixits);
+scope(exit) parse.fixit.free(table);
+
+// Build-time self-verification: proves every `bad` fails the base grammar,
+// triggers its fix-it, rewrites to `good`, `good` parses cleanly, and no two collide.
+auto report = parse.fixit.verifyFixits(compiled, fixits, table);
+scope(exit) parse.fixit.free(report);
+assert(report.ok);
+
+// Parse with fix-its active and render Ariadne diagnostics through libdiagnose.
+auto broken = parse.fixit.parseWithFixits(compiled, table, "fn f(x: i32) -> i32 { /* keep */ y : i32 = 1; }");
+scope(exit) parse.vm.free(broken);
+auto rendered = parse.editor.renderDiagnostics("demo.doir", broken.tree.store, broken.tree.root);
+scope(exit) fp.string.free(rendered.get);
+```
+
+---
+
+## 9. ECRS Storage and Incremental Reparsing
+
+Every parsed document lives inside an `ecrs.context.Context` (`parsed.tree.store`, or your own `Context` via `parse.vm.parseInto`):
+
+- CST nodes are `ecrs.registry.EntityId` entities carrying `SyntaxNode`, `ByteOffset`, `Children`, and `Parent` components (`parse.cst.CstView` works directly with every `fp.tree` algorithm and `ecrs.datalog`).
+- The verbatim source lives in `DocumentSource` on the root entity.
+- Diagnostics and quick-fixes live as entities linked from `DocumentDiagnostics` with `DiagnosticInfo` and `DiagnosticTarget`.
+
+When you edit inside a balanced `@braces` / `@parens` / `@brackets` block or `@top` item, `parse.vm.parseIncremental` reparses only that subtree and splices it in place:
+
+```d
+parse.vm.IncrementalStats stats;
+immutable updated = parse.vm.parseIncremental(
+	compiled,
+	parsed.tree.store,
+	parsed.tree.root,
+	parse.cst.SourceEdit(editStart, editOldEnd, "42"),
+	stats,
+);
+assert(updated.ok);
+assert(!stats.fellBackToFull);
+assert(stats.reusedNodes > 0);
+```
+
+Every untouched CST entity keeps its exact `EntityId` and any custom compiler or IDE components attached to it survive the edit intact.
+
+---
+
+## 10. `.peg` Syntax Cheat Sheet
+
+| Syntax | Meaning |
+| --- | --- |
+| `# comment` | Comment to end of line |
+| `Rule <- expr` | Rule definition |
+| `A / B` | Ordered choice (try `A`, then `B`) |
+| `A B` | Sequence |
+| `e*`, `e+`, `e?` | Zero-or-more, one-or-more, optional |
+| `&e`, `!e` | Positive / negative zero-width lookahead |
+| `!.` | End of input |
+| `.` | Any single UTF-8 codepoint |
+| `'abc'`, `"abc"` | Exact literal with escapes (`\n`, `\t`, `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\\`, `\'`, `\"`) |
+| `[a-z0-9]`, `[^"\n]` | Positive or negated Unicode codepoint class |
+| `( expr )` | Grouping |
+| `^`, `^label` | Cut / commit (anonymous or labeled) |
+| `e~label(rec)`, `e~label` | Labeled recovery handler (`rec` defaults to epsilon) |
+| `@token`, `@trivia`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets` | Rule metadata annotations |

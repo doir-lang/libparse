@@ -12,6 +12,10 @@ Reusable, LSP-first, early-error-recovery parsing library for `-betterC` D (LDC)
 - `parse.editor`: Transport-free LSP query layer (semantic tokens, folding ranges, document symbols, node-at-offset) and `libdiagnose` Ariadne rendering.
 - `parse.capi` + `include/libparse.h`: Thin C99 embedding ABI for `DOIR`, `.doir` libraries, `creek`, and C/C++ callers.
 
+## Documentation
+
+- [Writing `libparse` PEG Grammars](docs/grammar-tutorial.md): Step-by-step guide to `.peg` syntax, annotations, cut/recovery, Pratt expressions, lexical hooks, self-verified fix-its, and ECRS incremental reparsing.
+
 ## Example
 
 ```d
