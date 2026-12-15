@@ -7,7 +7,9 @@ Grammar <- Spacing RuleDef+ !.
 @symbol
 RuleDef <- Attribute* Ident Spacing '<-' Spacing Choice
 
-Attribute <- '@' AttrName Spacing
+Attribute <- '@' AttrName AttrArg? Spacing
+@parens
+AttrArg <- '(' Spacing AttrValue Spacing ')'
 
 Choice <- Sequence ('/' Spacing Sequence)*
 Sequence <- (!RuleHeader Prefix)*
@@ -36,14 +38,21 @@ ClassTerm <- CharClass Spacing
 RuleRef <- Ident Spacing
 
 @token
+@semantic(identifier)
 Ident <- [A-Za-z_][A-Za-z0-9_]*
 @token
+@semantic(keyword)
 AttrName <- [A-Za-z_][A-Za-z0-9_]*
+@token
+@semantic(identifier)
+AttrValue <- [A-Za-z_][A-Za-z0-9_]*
 @token
 LabelName <- [A-Za-z_][A-Za-z0-9_]*
 @token
+@semantic(string)
 StringLit <- '\'' ('\\' . / !'\'' .)* '\'' / '"' ('\\' . / !'"' .)* '"'
 @token
+@semantic(string)
 CharClass <- '[' '^'? ('\\' . / !']' .)* ']'
 @trivia
 Spacing <- ([ \t\r\n] / '#' (![\r\n] .)*)*

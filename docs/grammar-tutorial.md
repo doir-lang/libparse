@@ -21,15 +21,18 @@ program <- ws declaration* !.
 declaration <- 'let' !identContinue ws ident ws '=' ws number ws ';' ws
 
 @token
+@semantic(identifier)
 ident <- [a-zA-Z_][a-zA-Z0-9_]*
 identContinue <- [a-zA-Z0-9_]
 
 @token
+@semantic(number)
 number <- [0-9]+
 
 @trivia
 ws <- ([ \t\r\n] / lineComment)*
 @trivia
+@semantic(comment)
 lineComment <- '//' (![\r\n] .)*
 ```
 
@@ -79,13 +82,12 @@ You can place `@` annotations immediately above any rule definition in `.peg` te
 | `@symbol` | Surfaces the rule in `parse.editor.collectDocumentSymbols` (its display name and selection span come from its first `SemanticKind.identifier` descendant). |
 | `@fold` | Surfaces multi-line instances of the rule in `parse.editor.collectFoldingRanges`. |
 | `@braces`, `@parens`, `@brackets` | Marks balanced `{ ... }`, `( ... )`, or `[ ... ]` containers. Enables both folding ranges and O(edited block) incremental reparsing via `parse.vm.parseIncremental`. |
+| `@semantic(kind)` | Sets the rule's `SemanticKind` for `parse.editor.collectSemanticTokens` directly in `.peg` text (`none`, `keyword`, `identifier`, `type`, `function`, `number`, `string`, `comment`, `operator`, `punctuation`, `parameter`, `variable`). |
 
-Attach semantic token kinds in D for `parse.editor.collectSemanticTokens`:
+You can also override semantic kinds dynamically from D (for example, when loading an unmodified third-party `.peg` file without `@semantic` annotations):
 
 ```d
-parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "ident"), parse.grammar.SemanticKind.identifier);
-parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "number"), parse.grammar.SemanticKind.number);
-parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "lineComment"), parse.grammar.SemanticKind.comment);
+parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "Identifier"), parse.grammar.SemanticKind.identifier);
 ```
 
 ---
@@ -328,4 +330,4 @@ Every untouched CST entity keeps its exact `EntityId` and any custom compiler or
 | `( expr )` | Grouping |
 | `^`, `^label` | Cut / commit (anonymous or labeled) |
 | `e~label(rec)`, `e~label` | Labeled recovery handler (`rec` defaults to epsilon) |
-| `@token`, `@trivia`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets` | Rule metadata annotations |
+| `@token`, `@trivia`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)` | Rule metadata and semantic token annotations |

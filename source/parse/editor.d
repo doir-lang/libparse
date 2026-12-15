@@ -177,9 +177,8 @@ std.typecons.Nullable!(fp.string.String) renderDiagnostics(const(char)[] filenam
 /// static import parse.vm;
 /// parse.grammar.Grammar grammar;
 /// scope(exit) parse.grammar.free(grammar);
-/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- ident !.\n@token\nident <- [a-z]+\n");
+/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- ident !.\n@token\n@semantic(identifier)\nident <- [a-z]+\n");
 /// scope(exit) parse.peg.free(loaded);
-/// parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "ident"), parse.grammar.SemanticKind.identifier);
 /// auto compiled = parse.grammar.compileGrammar(grammar);
 /// scope(exit) parse.grammar.free(compiled);
 /// auto parsed = parse.vm.parseDocument(compiled, "alpha");
@@ -324,9 +323,8 @@ fp.dynarray.DynamicArray!FoldingRange collectFoldingRanges(ref const parse.gramm
 /// static import parse.vm;
 /// parse.grammar.Grammar grammar;
 /// scope(exit) parse.grammar.free(grammar);
-/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- decl* !.\n@symbol\ndecl <- ident '=' num ';'\n@token\nident <- [a-z]+\n@token\nnum <- [0-9]+\n");
+/// auto loaded = parse.peg.parsePegInto(grammar, "prog <- decl* !.\n@symbol\ndecl <- ident '=' num ';'\n@token\n@semantic(identifier)\nident <- [a-z]+\n@token\n@semantic(number)\nnum <- [0-9]+\n");
 /// scope(exit) parse.peg.free(loaded);
-/// parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "ident"), parse.grammar.SemanticKind.identifier);
 /// auto compiled = parse.grammar.compileGrammar(grammar);
 /// scope(exit) parse.grammar.free(compiled);
 /// auto parsed = parse.vm.parseDocument(compiled, "alpha=1;beta=2;");
