@@ -444,10 +444,7 @@ struct CalcValue {
 	long value = 0;
 }
 
-static parse.action.ActionStatus evalNumber(
-	ref ecrs.context.Context store,
-	ref const parse.action.ActionContext context,
-) @nogc nothrow {
+static parse.action.ActionStatus evalNumber(ref ecrs.context.Context store, ref const parse.action.ActionContext context) @nogc nothrow {
 	long parsed = 0;
 	foreach (byteValue; context.text)
 		parsed = parsed * 10 + (byteValue - '0');
@@ -456,10 +453,7 @@ static parse.action.ActionStatus evalNumber(
 		: parse.action.ActionStatus.abort;
 }
 
-static parse.action.ActionStatus evalSum(
-	ref ecrs.context.Context store,
-	ref const parse.action.ActionContext context,
-) @nogc nothrow {
+static parse.action.ActionStatus evalSum(ref ecrs.context.Context store, ref const parse.action.ActionContext context, ) @nogc nothrow {
 	long total = 0;
 	foreach (child; parse.cst.childrenOf(store, context.entity)) {
 		const childValue = ecrs.context.findComponent!CalcValue(store, child);
@@ -504,6 +498,20 @@ An upper runtime (such as a JIT compiler or embedded script engine) hooks in wit
 
 - **Compile once at bind time:** `parse.action.setInlineCompiler(registry, &compileBlock, &releaseHandle, compilerData)` compiles each inline block once during `bindActions`, returning a native `ActionHandlerFn` trampoline + opaque handle released cleanly by `parse.action.free(bound)`.
 - **Interpret dynamically:** `parse.action.setInlineHandler(registry, &interpretBlock, runtimeData)` receives `context.actionSource` and `context.actionName` directly on each matching CST node.
+
+### Generating Typed CST & Action Bindings (`parse.codegen`)
+
+To eliminate stringly-typed rule lookups (`findCompiledRule`) and action names in D frontends while keeping runtime `parse.vm` and ECRS storage, generate a typed binding module from your `.peg` file(s):
+
+```sh
+dub run --config=codegen --compiler=ldc2 -- --module=calc.cst -o source/calc/cst.d calc.peg
+```
+
+Or programmatically via `parse.codegen.generateDBindings(grammar, parse.codegen.CodegenOptions("calc.cst"))`.
+The generated `-betterC` module provides:
+- `enum RuleId` + `verifyCompiledLayout(compiled)` to catch `.peg` / binding drift immediately at startup.
+- Typed CST wrapper structs (`ProgNode`, `ExprNode`, `AddNode`, ...), downcasts (`asProg`), direct child accessors (`exprOf`, `exprCountOf`), and Pratt operand helpers (`leftOperandOf`, `rightOperandOf`, `operandOf`).
+- A compile-time checked `ActionHandlers` struct + `registerActionHandlers(registry, handlers)` covering every `@action(name)` in the grammar.
 
 ---
 

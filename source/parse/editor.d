@@ -192,6 +192,9 @@ fp.dynarray.DynamicArray!SemanticToken collectSemanticTokens(ref const parse.gra
 	fp.dynarray.DynamicArray!SemanticToken tokens;
 	if (root == ecrs.registry.invalidEntity) return tokens;
 	const source = parse.cst.sourceOf(store, root);
+	fp.dynarray.DynamicArray!size_t lineStarts;
+	scope(exit) fp.dynarray.free(lineStarts);
+	if (!buildLineStarts(source, lineStarts)) return tokens;
 
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
 	scope(exit) fp.dynarray.free(worklist);
@@ -206,7 +209,7 @@ fp.dynarray.DynamicArray!SemanticToken collectSemanticTokens(ref const parse.gra
 			kind = grammar.rules[node.ruleId].semanticKind;
 		if (kind != parse.grammar.SemanticKind.none && node.byteLength > 0) {
 			immutable span = parse.cst.spanOf(store, entity);
-			immutable position = diagnose.source_location.lineColumn(source, span.startByte <= source.length ? span.startByte : source.length);
+			immutable position = lookupLineColumn(lineStarts, span.startByte <= source.length ? span.startByte : source.length);
 			if (!fp.dynarray.pushBack(tokens, SemanticToken(span.startByte, node.byteLength, position.line, position.column, kind, 0))) {
 				fp.dynarray.free(tokens);
 				return tokens;
@@ -259,6 +262,9 @@ fp.dynarray.DynamicArray!FoldingRange collectFoldingRanges(ref const parse.gramm
 	fp.dynarray.DynamicArray!FoldingRange ranges;
 	if (root == ecrs.registry.invalidEntity) return ranges;
 	const source = parse.cst.sourceOf(store, root);
+	fp.dynarray.DynamicArray!size_t lineStarts;
+	scope(exit) fp.dynarray.free(lineStarts);
+	if (!buildLineStarts(source, lineStarts)) return ranges;
 
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
 	scope(exit) fp.dynarray.free(worklist);
@@ -284,8 +290,8 @@ fp.dynarray.DynamicArray!FoldingRange collectFoldingRanges(ref const parse.gramm
 			}
 			if (isFoldable) {
 				immutable span = parse.cst.spanOf(store, entity);
-				immutable startPos = diagnose.source_location.lineColumn(source, span.startByte <= source.length ? span.startByte : source.length);
-				immutable endPos = diagnose.source_location.lineColumn(source, span.endByte <= source.length ? span.endByte : source.length);
+				immutable startPos = lookupLineColumn(lineStarts, span.startByte <= source.length ? span.startByte : source.length);
+				immutable endPos = lookupLineColumn(lineStarts, span.endByte <= source.length ? span.endByte : source.length);
 				if (endPos.line > startPos.line) {
 					if (!fp.dynarray.pushBack(ranges, FoldingRange(startPos.line, endPos.line, span.startByte, span.endByte, foldKind))) {
 						fp.dynarray.free(ranges);
@@ -476,6 +482,28 @@ fp.dynarray.DynamicArray!NodeQueryResult collectAncestorsAtOffset(ref const ecrs
 
 
 // --- helpers -----------------------------------------------------------------
+
+private bool buildLineStarts(const(char)[] source, ref fp.dynarray.DynamicArray!size_t lineStarts) @trusted {
+	if (!fp.dynarray.pushBack(lineStarts, 0)) return false;
+	foreach (i; 0 .. source.length) {
+		if (source[i] == '\n') {
+			if (!fp.dynarray.pushBack(lineStarts, i + 1)) return false;
+		}
+	}
+	return true;
+}
+
+private diagnose.source_location.LineColumn lookupLineColumn(ref const fp.dynarray.DynamicArray!size_t lineStarts, size_t byteOffset) @trusted {
+	size_t low = 0;
+	size_t high = fp.dynarray.size(lineStarts);
+	while (low + 1 < high) {
+		immutable middle = low + (high - low) / 2;
+		if (lineStarts[middle] <= byteOffset) low = middle;
+		else high = middle;
+	}
+	immutable lineStart = lineStarts[low];
+	return diagnose.source_location.LineColumn(low + 1, byteOffset - lineStart + 1);
+}
 
 private diagnose.diagnostics.Kind mapSeverity(parse.cst.DiagnosticSeverity severity) {
 	final switch (severity) {

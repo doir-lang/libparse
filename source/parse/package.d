@@ -19,6 +19,7 @@ module parse;
 
 public import parse.action;
 public import parse.capi;
+public import parse.codegen;
 public import parse.cst;
 public import parse.editor;
 public import parse.fixit;

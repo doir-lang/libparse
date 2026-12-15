@@ -54,7 +54,29 @@
 			"targetName": "parse-example",
 			"mainSourceFile": "examples/example.d",
 			"sourcePaths": ["source", "examples"],
-			"importPaths": ["source", "examples"]
+			"importPaths": ["source", "examples"],
+			"excludedSourceFiles": ["examples/codegen.d", "examples/benchmark.d"]
+		},
+		{
+			"name": "codegen",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "parse-codegen",
+			"mainSourceFile": "examples/codegen.d",
+			"sourcePaths": ["source", "examples"],
+			"importPaths": ["source", "examples"],
+			"excludedSourceFiles": ["examples/example.d", "examples/benchmark.d"]
+		},
+		{
+			"name": "benchmark",
+			"targetType": "executable",
+			"targetPath": "bin",
+			"targetName": "parse-bench",
+			"mainSourceFile": "examples/benchmark.d",
+			"sourcePaths": ["source", "examples"],
+			"importPaths": ["source", "examples"],
+			"stringImportPaths": ["tests/fixtures"],
+			"excludedSourceFiles": ["examples/example.d", "examples/codegen.d"]
 		},
 		{
 			"name": "unittest",

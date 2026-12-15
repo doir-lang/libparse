@@ -11,6 +11,7 @@ Reusable, LSP-first, early-error-recovery parsing library for `-betterC` D (LDC)
 - `parse.action`: Runtime semantic action dispatch and ECRS tree reduction supporting `@action(name)` hooks, rule-name overrides, and verbatim inline `{ ... }` action blocks bound through external interpreter or compile-once JIT callbacks.
 - `parse.fixit`: Example-based `bad` -> `good` diagnostics and quick-fixes with Tier-1 failure fingerprints, Tier-2 failure-only error productions capturing metavariable subtrees and splicing verbatim spans/trivia, and build-time self-verification with collision detection.
 - `parse.editor`: Transport-free LSP query layer (semantic tokens, folding ranges, document symbols, node-at-offset) and `libdiagnose` Ariadne rendering.
+- `parse.codegen`: Phase-1 typed ECRS CST binding generator emitting `-betterC` D modules with strongly-typed `RuleId` enums, layout checks, typed CST wrapper structs, child/Pratt operand accessors, and compile-time checked `@action(name)` registration helpers (also exposed via the `parse-codegen` CLI).
 - `parse.capi` + `include/libparse.h`: Thin C99 embedding ABI for `DOIR`, `.doir` libraries, `creek`, and C/C++ callers.
 
 ## Documentation
@@ -33,7 +34,7 @@ scope(exit) parse.vm.free(parsed);
 assert(parsed.ok);
 ```
 
-## Testing
+## Testing & Tools
 
 ```sh
 dub test --compiler=ldc2
@@ -42,4 +43,6 @@ python3 tools/lint.py
 python3 tools/coverage.py
 python3 tools/wasi.py --node --single-threaded
 python3 tools/wasi.py --node
+dub run --config=codegen --compiler=ldc2 -- --module=my.cst tests/fixtures/doir.peg
+dub run --config=benchmark --build=release --compiler=ldc2
 ```
