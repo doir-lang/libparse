@@ -8,6 +8,7 @@ static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.ascii;
+static import fp.string.unicode;
 static import fp.string.utf;
 static import std.algorithm.sorting;
 static import std.typecons;
@@ -255,11 +256,13 @@ struct ExprNode {
 	ExprKind kind = ExprKind.empty; /// Discriminator for the payload fields.
 }
 
-/// Slice into `charRanges` defining one character class, plus a precomputed 128-bit ASCII fast-path bitmap.
+/// Slice into `charRanges` defining one character class, plus precomputed ASCII fast-path bits and O(1) Unicode property masks.
 struct CharClassSpan {
 	ulong[2] asciiBits = [0, 0]; /// Precomputed match bits for ASCII bytes `0 .. 127` (already accounting for `negation`).
 	uint start = 0; /// First range index in `charRanges`.
 	uint count = 0; /// Number of sorted `[low, high]` ranges in `charRanges`.
+	ushort unicodePosMask = 0; /// Bitwise OR of `fp.string.unicode.UnicodeProperty` flags (`\p{...}`).
+	ushort unicodeNegMask = 0; /// Bitwise OR of negated `fp.string.unicode.UnicodeProperty` flags (`\P{...}`).
 	NegationMode negation = NegationMode.positive; /// Positive or negated match polarity.
 }
 
@@ -1392,12 +1395,14 @@ ExprId exprLiteral(ref Grammar grammar, const(char)[] text) {
 	return appendExpr(grammar, ExprNode(index, 0, 0, ExprKind.literal));
 }
 
-/// Builds a `CharClassSpan` referencing `ranges` at `start` with its 128-bit ASCII fast-path bitmap precomputed.
+/// Builds a `CharClassSpan` referencing `ranges` at `start` with its 128-bit ASCII fast-path bitmap and optional Unicode property masks precomputed.
 ///
 /// Params:
 ///   ranges = Inclusive sorted codepoint ranges for the class.
 ///   start = First range index inside `charRanges`.
 ///   negation = Positive or negated match polarity.
+///   unicodePosMask = Bitwise OR of positive `fp.string.unicode.UnicodeProperty` flags (`\p{...}`).
+///   unicodeNegMask = Bitwise OR of negated `fp.string.unicode.UnicodeProperty` flags (`\P{...}`).
 ///
 /// Returns: Populated `CharClassSpan`.
 ///
@@ -1408,8 +1413,10 @@ ExprId exprLiteral(ref Grammar grammar, const(char)[] text) {
 /// assert((span.asciiBits['5' >> 6] & (1UL << ('5' & 63))) != 0);
 /// assert((span.asciiBits['a' >> 6] & (1UL << ('a' & 63))) == 0);
 /// ---
-CharClassSpan makeCharClassSpan(const(uint[2])[] ranges, uint start, NegationMode negation = NegationMode.positive) @safe {
+CharClassSpan makeCharClassSpan(const(uint[2])[] ranges, uint start, NegationMode negation = NegationMode.positive, ushort unicodePosMask = 0, ushort unicodeNegMask = 0) @safe {
 	ulong[2] asciiBits = [0, 0];
+	if ((unicodePosMask | unicodeNegMask) != 0)
+		asciiBits = fp.string.unicode.asciiBitsForProperties(unicodePosMask, unicodeNegMask);
 	foreach (range; ranges) {
 		if (range[0] < 128) {
 			immutable limit = range[1] < 127 ? range[1] : 127;
@@ -1421,17 +1428,19 @@ CharClassSpan makeCharClassSpan(const(uint[2])[] ranges, uint start, NegationMod
 		asciiBits[0] = ~asciiBits[0];
 		asciiBits[1] = ~asciiBits[1];
 	}
-	return CharClassSpan(asciiBits, start, cast(uint) ranges.length, negation);
+	return CharClassSpan(asciiBits, start, cast(uint) ranges.length, unicodePosMask, unicodeNegMask, negation);
 }
 
-/// Creates a character class expression from `ranges` (each `[low, high]`), sorting and merging overlaps automatically.
+/// Creates a character class expression from `ranges` (each `[low, high]`) and optional O(1) Unicode property masks, sorting and merging overlaps automatically.
 ///
 /// Params:
 ///   grammar = Target grammar.
 ///   ranges = Inclusive Unicode codepoint ranges.
 ///   negation = Positive or negated polarity.
+///   unicodePosMask = Bitwise OR of positive `fp.string.unicode.UnicodeProperty` flags (`\p{...}`).
+///   unicodeNegMask = Bitwise OR of negated `fp.string.unicode.UnicodeProperty` flags (`\P{...}`).
 ///
-/// Returns: New `ExprId`, or `invalidExpr` on refusal or empty range table.
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
 ///
 /// Examples:
 /// ---
@@ -1440,7 +1449,7 @@ CharClassSpan makeCharClassSpan(const(uint[2])[] ranges, uint start, NegationMod
 /// static immutable uint[2][2] ranges = [['a', 'z'], ['0', '9']];
 /// assert(exprCharClass(grammar, ranges[], NegationMode.positive) != invalidExpr);
 /// ---
-ExprId exprCharClass(ref Grammar grammar, const(uint[2])[] ranges, NegationMode negation = NegationMode.positive) @trusted {
+ExprId exprCharClass(ref Grammar grammar, const(uint[2])[] ranges, NegationMode negation = NegationMode.positive, ushort unicodePosMask = 0, ushort unicodeNegMask = 0) @trusted {
 	assert(ranges.length <= maxCharClassRanges, "character class range count stays within bound");
 
 	fp.dynarray.DynamicArray!(uint[2]) sorted;
@@ -1470,7 +1479,7 @@ ExprId exprCharClass(ref Grammar grammar, const(uint[2])[] ranges, NegationMode 
 
 	immutable classIndex = cast(uint) fp.dynarray.size(grammar.charClasses);
 	const mergedRanges = fp.dynarray.slice(grammar.charRanges)[startIndex .. startIndex + mergedCount];
-	if (!fp.dynarray.pushBack(grammar.charClasses, makeCharClassSpan(mergedRanges, startIndex, negation))) {
+	if (!fp.dynarray.pushBack(grammar.charClasses, makeCharClassSpan(mergedRanges, startIndex, negation, unicodePosMask, unicodeNegMask))) {
 		cast(void) fp.dynarray.resize(grammar.charRanges, startIndex);
 		return invalidExpr;
 	}
@@ -2329,12 +2338,19 @@ private ByteSet charClassFirst(ref const Grammar grammar, uint classIndex) @trus
 	ByteSet result;
 	const span = grammar.charClasses[classIndex];
 	if (span.negation == NegationMode.negated) {
-		byteSetAddRange(result, 0, 255);
+		result.bits[0] = span.asciiBits[0];
+		result.bits[1] = span.asciiBits[1];
+		byteSetAddRange(result, 0xC2, 0xF4);
 		return result;
 	}
 	foreach (i; 0 .. span.count) {
 		immutable range = grammar.charRanges[span.start + i];
 		addUtf8LeadBytes(result, range[0], range[1]);
+	}
+	if ((span.unicodePosMask | span.unicodeNegMask) != 0) {
+		immutable leads = fp.string.unicode.utf8LeadByteMask(span.unicodePosMask, span.unicodeNegMask);
+		foreach (word; 0 .. 4)
+			result.bits[word] |= leads[word];
 	}
 	return result;
 }
@@ -2738,12 +2754,14 @@ private bool canGuardFirst(ref const Grammar grammar, ref const CompiledGrammar 
 }
 
 // bounded: depth is capped at 8 inline-rule hops
-private bool collectSingleCodepointRanges(ref const Grammar grammar, ExprId exprId, bool insideToken, size_t depth, ref fp.dynarray.DynamicArray!(uint[2]) outRanges) @trusted {
+private bool collectSingleCodepointRanges(ref const Grammar grammar, ExprId exprId, bool insideToken, size_t depth, ref fp.dynarray.DynamicArray!(uint[2]) outRanges, ref ushort outPosMask, ref ushort outNegMask) @trusted {
 	if (exprId == invalidExpr || depth >= 8) return false;
 	const node = grammar.expressions[exprId];
 	if (node.kind == ExprKind.charClass) {
 		const span = grammar.charClasses[node.first];
 		if (span.negation != NegationMode.positive) return false;
+		outPosMask |= span.unicodePosMask;
+		outNegMask |= span.unicodeNegMask;
 		foreach (i; 0 .. span.count)
 			if (!fp.dynarray.pushBack(outRanges, grammar.charRanges[span.start + i])) return false;
 		return true;
@@ -2760,12 +2778,12 @@ private bool collectSingleCodepointRanges(ref const Grammar grammar, ExprId expr
 	if (node.kind == ExprKind.ruleRef) {
 		const target = &grammar.rules[node.first];
 		if ((target.role == RuleRole.inlined || insideToken) && target.recoveryExpr == invalidExpr)
-			return collectSingleCodepointRanges(grammar, target.bodyExpr, insideToken, depth + 1, outRanges);
+			return collectSingleCodepointRanges(grammar, target.bodyExpr, insideToken, depth + 1, outRanges, outPosMask, outNegMask);
 		return false;
 	}
 	if (node.kind == ExprKind.choice) {
 		foreach (i; 0 .. node.second)
-			if (!collectSingleCodepointRanges(grammar, grammar.children[node.first + i], insideToken, depth + 1, outRanges))
+			if (!collectSingleCodepointRanges(grammar, grammar.children[node.first + i], insideToken, depth + 1, outRanges, outPosMask, outNegMask))
 				return false;
 		return node.second > 0;
 	}
@@ -2776,11 +2794,13 @@ private uint tryBuildMergedCharClass(ref const Grammar grammar, ref CompiledGram
 	if (choiceNode.second < 2) return uint.max;
 	fp.dynarray.DynamicArray!(uint[2]) collected;
 	scope(exit) fp.dynarray.free(collected);
+	ushort posMask = 0;
+	ushort negMask = 0;
 	foreach (i; 0 .. choiceNode.second) {
-		if (!collectSingleCodepointRanges(grammar, grammar.children[choiceNode.first + i], insideToken, depth + 1, collected))
+		if (!collectSingleCodepointRanges(grammar, grammar.children[choiceNode.first + i], insideToken, depth + 1, collected, posMask, negMask))
 			return uint.max;
 	}
-	if (fp.dynarray.size(collected) == 0) return uint.max;
+	if (fp.dynarray.size(collected) == 0 && (posMask | negMask) == 0) return uint.max;
 	if (fp.dynarray.size(collected) > 1)
 		std.algorithm.sorting.sort!compareCodepointRange(fp.dynarray.slice(collected));
 
@@ -2801,7 +2821,7 @@ private uint tryBuildMergedCharClass(ref const Grammar grammar, ref CompiledGram
 	}
 	immutable classIndex = cast(uint) fp.dynarray.size(compiled.charClasses);
 	const merged = fp.dynarray.slice(compiled.charRanges)[startIndex .. startIndex + mergedCount];
-	if (!fp.dynarray.pushBack(compiled.charClasses, makeCharClassSpan(merged, startIndex, NegationMode.positive))) {
+	if (!fp.dynarray.pushBack(compiled.charClasses, makeCharClassSpan(merged, startIndex, NegationMode.positive, posMask, negMask))) {
 		cast(void) fp.dynarray.resize(compiled.charRanges, startIndex);
 		return uint.max;
 	}

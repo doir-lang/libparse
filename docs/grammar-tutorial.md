@@ -153,6 +153,32 @@ foreach (child; parse.cst.childrenOf(store, entity)) {
 }
 ```
 
+### Built-In O(1) Unicode Character Classes (`\p{...}` / `\P{...}`)
+
+Instead of pasting hundreds of explicit Unicode codepoint ranges into your `.peg` file, use built-in `\p{Name}` (match) and `\P{Name}` (negated) properties — either standalone or combined inside `[...]`:
+
+```peg
+@token
+@semantic(identifier)
+ident <- [\p{XID_Start}_] [\p{XID_Continue}]*
+
+@trivia
+ws <- (\p{White_Space} / lineComment / blockComment)*
+```
+
+Backings live in `fp.string.unicode` (Unicode 16.0.0): ASCII bytes (`< 0x80`) execute in a single precomputed bit test inside `CharClassSpan.asciiBits`, non-ASCII codepoints use a 20 KB L1-resident O(1) 3-stage bit-trie, and loops like `[\p{XID_Continue}]*` fuse into a single `matchCharClassStar` instruction. Supported property names (matched case-, underscore-, and hyphen-insensitively):
+
+| Property | Aliases | Matches |
+| --- | --- | --- |
+| `XID_Start` | `XIDS` | Unicode UAX #31 identifier start characters (add `_` via `[\p{XID_Start}_]`) |
+| `XID_Continue` | `XIDC` | Unicode UAX #31 identifier continuation characters (includes `_`, digits, combining marks) |
+| `White_Space` | `WSpace`, `Whitespace`, `Space` | All 25 Unicode horizontal and vertical whitespace codepoints |
+| `Blank` | — | Horizontal whitespace (`\t` and General Category `Zs`) |
+| `L`, `Lu`, `Ll` | `Letter`, `Upper`, `Lower` | Letters, uppercase letters, lowercase letters |
+| `N`, `Nd` | `Number`, `Digit`, `Decimal_Number` | Numbers, decimal digits |
+| `P`, `S`, `M`, `Z`, `C` | `Punct`, `Symbol`, `Mark`, `Separator`, `Other` | Major Unicode General Categories |
+| `Hex_Digit`, `ASCII_Hex_Digit` | `XDigit`, `AHex` | Unicode (ASCII + fullwidth) or ASCII-only hex digits |
+
 ---
 
 ## 4. Static Grammar Checks and Predictive Dispatch
@@ -529,7 +555,7 @@ The generated `-betterC` module provides:
 | `!.` | End of input |
 | `.` | Any single UTF-8 codepoint |
 | `'abc'`, `"abc"` | Exact literal with escapes (`\n`, `\t`, `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\\`, `\'`, `\"`) |
-| `[a-z0-9]`, `[^"\n]` | Positive or negated Unicode codepoint class |
+| `[a-z0-9]`, `[^"\n]`, `\p{XID_Start}`, `\P{White_Space}` | Positive/negated character class or O(1) built-in Unicode property (also combinable inside `[...]`) |
 | `( expr )` | Grouping |
 | `^`, `^label` | Cut / commit (anonymous or labeled) |
 | `e~label(rec)`, `e~label` | Labeled recovery handler (`rec` defaults to epsilon) |

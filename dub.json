@@ -12,7 +12,7 @@
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
-			"version": "4d686a74f49faade799816f3860a41c93d208933"
+			"version": "c3d48e475ba8df81113eaeb455170a47085e1909"
 		},
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",

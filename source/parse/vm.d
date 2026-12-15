@@ -8,6 +8,7 @@ static import fp.lifecycle;
 static import fp.pointer;
 static import fp.string;
 static import fp.string.ascii;
+static import fp.string.unicode;
 static import fp.string.utf;
 static import parse.cst;
 static import parse.grammar;
@@ -956,6 +957,20 @@ private StepStatus execMatchLiteral(ref VmState state, uint literalIndex) @trust
 }
 
 pragma(inline, true)
+private bool matchesNonAsciiCharClass(ref const VmState state, const(parse.grammar.CharClassSpan)* span, uint codepoint) @trusted {
+	bool inside = false;
+	if ((span.unicodePosMask | span.unicodeNegMask) != 0) {
+		immutable props = fp.string.unicode.propertiesOf(codepoint);
+		inside = (props & span.unicodePosMask) != 0 || (cast(ushort)(~props) & span.unicodeNegMask) != 0;
+	}
+	if (!inside && span.count > 0) {
+		const ranges = fp.dynarray.slice(state.grammar.charRanges)[span.start .. span.start + span.count];
+		inside = fp.string.utf.inRanges(ranges, codepoint);
+	}
+	return span.negation == parse.grammar.NegationMode.positive ? inside : !inside;
+}
+
+pragma(inline, true)
 private StepStatus execMatchCharClass(ref VmState state, uint classIndex) @trusted {
 	if (state.offset >= state.source.length) {
 		recordFailureSite(state, "character");
@@ -976,10 +991,7 @@ private StepStatus execMatchCharClass(ref VmState state, uint classIndex) @trust
 			recordFailureSite(state, "valid UTF-8 character");
 			return StepStatus.failed;
 		}
-		const ranges = fp.dynarray.slice(state.grammar.charRanges)[span.start .. span.start + span.count];
-		immutable inside = fp.string.utf.inRanges(ranges, decoded.codepoint);
-		immutable matched = span.negation == parse.grammar.NegationMode.positive ? inside : !inside;
-		if (!matched) {
+		if (!matchesNonAsciiCharClass(state, span, decoded.codepoint)) {
 			recordFailureSite(state, "character");
 			return StepStatus.failed;
 		}
@@ -1012,10 +1024,7 @@ private StepStatus execMatchCharClassLoop(ref VmState state, uint classIndex, bo
 		size_t next = cursor;
 		immutable decoded = fp.string.utf.decode(source, next);
 		if (!decoded.valid) break;
-		const ranges = fp.dynarray.slice(state.grammar.charRanges)[span.start .. span.start + span.count];
-		immutable inside = fp.string.utf.inRanges(ranges, decoded.codepoint);
-		immutable matched = span.negation == parse.grammar.NegationMode.positive ? inside : !inside;
-		if (!matched) break;
+		if (!matchesNonAsciiCharClass(state, span, decoded.codepoint)) break;
 		cursor = next;
 	}
 	if (requireOne && cursor == start) {

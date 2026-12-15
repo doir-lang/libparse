@@ -47,12 +47,13 @@ RecoverOp <- '~' LabelName? RecoverBody? Spacing
 @parens
 RecoverBody <- '(' Spacing Choice ')' Spacing
 
-Primary <- Group / AnyDot / StringTerm / ClassTerm / RuleRef
+Primary <- Group / AnyDot / StringTerm / ClassTerm / UnicodeTerm / RuleRef
 @parens
 Group <- '(' Spacing Choice ')' Spacing
 AnyDot <- '.' Spacing
 StringTerm <- StringLit Spacing
 ClassTerm <- CharClass Spacing
+UnicodeTerm <- UnicodeClass Spacing
 RuleRef <- Ident Spacing
 
 @token
@@ -81,5 +82,8 @@ StringLit <- '\'' ('\\' . / !'\'' .)* '\'' / '"' ('\\' . / !'"' .)* '"'
 @token
 @semantic(string)
 CharClass <- '[' '^'? ('\\' . / !']' .)* ']'
+@token
+@semantic(string)
+UnicodeClass <- '\\' [pP] '{' [A-Za-z0-9_ -]+ '}'
 @trivia
 Spacing <- ([ \t\r\n] / '#' (![\r\n] .)*)*

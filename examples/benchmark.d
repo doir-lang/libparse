@@ -101,6 +101,24 @@ private fp.string.String buildDoirSource(size_t blockCount) @trusted {
 	return output;
 }
 
+private fp.string.String buildUnicodeDoirSource(size_t blockCount) @trusted {
+	fp.string.String output;
+	foreach (i; 0 .. blockCount) {
+		cast(void) fp.string.append(output, "/* 日本語コメント */\n関数_");
+		appendUnsigned(output, i);
+		cast(void) fp.string.append(output, " : (入力_αβ: std.u64) -> std.u64 = {\n\t変数_éà : std.u64 = 1\n\t計算_λμ : std.u64 = 42\n\t結果_Ω : std.u64 = 入力_αβ\n}\n");
+	}
+	return output;
+}
+
+private fp.string.String buildDoirUnicodePeg(const(char)[] rawDoirPeg) @trusted {
+	immutable cut = fp.string.find(rawDoirPeg, "UnicodeIdentifierContinue <-", 0);
+	fp.string.String output;
+	cast(void) fp.string.append(output, rawDoirPeg[0 .. cut]);
+	cast(void) fp.string.append(output, "UnicodeIdentifierContinue <- \\p{XID_Continue}\nUnicodeIdentifierStart <- [\\p{XID_Start}_]\n");
+	return output;
+}
+
 private fp.string.String buildDoirPlusSource(size_t blockCount) @trusted {
 	fp.string.String output;
 	foreach (i; 0 .. blockCount) {
@@ -189,6 +207,26 @@ private void benchCompileAndCodegen() @trusted {
 			rules = fp.dynarray.size(compiled.rules);
 		}
 		reportLatency("COMPILE", "doir.peg", rules, iters, bc.thread.monotonicNanoseconds() - start);
+	}
+
+	// 2b. doir.peg with built-in \p{XID_Start} / \p{XID_Continue} compile
+	{
+		auto unicodePeg = buildDoirUnicodePeg(doirPeg);
+		scope(exit) fp.string.free(unicodePeg);
+		const pegSlice = fp.string.slice(unicodePeg);
+		enum size_t iters = 20;
+		size_t rules = 0;
+		immutable start = bc.thread.monotonicNanoseconds();
+		foreach (i; 0 .. iters) {
+			parse.grammar.Grammar grammar;
+			scope(exit) parse.grammar.free(grammar);
+			auto loaded = parse.peg.parsePegInto(grammar, pegSlice);
+			scope(exit) parse.peg.free(loaded);
+			auto compiled = parse.grammar.compileGrammar(grammar);
+			scope(exit) parse.grammar.free(compiled);
+			rules = fp.dynarray.size(compiled.rules);
+		}
+		reportLatency("COMPILE", "doir.peg (\\p{XID_*})", rules, iters, bc.thread.monotonicNanoseconds() - start);
 	}
 
 	// 3. doir.peg + doir_plus.peg compile + codegen
@@ -453,6 +491,79 @@ private void benchThroughput() @trusted {
 			parse.vm.free(parsed);
 		}
 		reportThroughput("Self-hosted PEG (~32 KB)", slice.length, iters, bc.thread.monotonicNanoseconds() - start, nodes);
+	}
+
+	// Non-ASCII UTF-8 DOIR throughput: explicit 700 ranges vs built-in O(1) \p{XID_*}
+	{
+		auto utfSource = buildUnicodeDoirSource(200);
+		scope(exit) fp.string.free(utfSource);
+		const utfSlice = fp.string.slice(utfSource);
+		auto unicodePeg = buildDoirUnicodePeg(doirPeg);
+		scope(exit) fp.string.free(unicodePeg);
+
+		static immutable string[2] labels = ["DOIR UTF-8 (700 ranges)", "DOIR UTF-8 (\\p{XID_*})"];
+		const(char)[][2] grammarTexts = [doirPeg, fp.string.slice(unicodePeg)];
+		foreach (k; 0 .. 2) {
+			parse.grammar.Grammar grammar;
+			scope(exit) parse.grammar.free(grammar);
+			auto loaded = parse.peg.parsePegInto(grammar, grammarTexts[k]);
+			scope(exit) parse.peg.free(loaded);
+			parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Identifier"), parse.grammar.RuleRole.token);
+			parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "Constant"), parse.grammar.RuleRole.token);
+			parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "LongComment"), parse.grammar.RuleRole.trivia);
+			parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "LineComment"), parse.grammar.RuleRole.trivia);
+			parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "_"), parse.grammar.RuleRole.trivia);
+			parse.grammar.setRuleRole(grammar, parse.grammar.findRule(grammar, "wsc"), parse.grammar.RuleRole.trivia);
+			auto compiled = parse.grammar.compileGrammar(grammar);
+			scope(exit) parse.grammar.free(compiled);
+
+			auto warm = parse.vm.parseDocument(compiled, utfSlice);
+			immutable nodes = parse.cst.nodeCount(warm.tree.store, warm.tree.root);
+			parse.vm.free(warm);
+
+			enum size_t iters = 15;
+			immutable start = bc.thread.monotonicNanoseconds();
+			foreach (i; 0 .. iters) {
+				auto parsed = parse.vm.parseDocument(compiled, utfSlice);
+				parse.vm.free(parsed);
+			}
+			reportThroughput(labels[k], utfSlice.length, iters, bc.thread.monotonicNanoseconds() - start, nodes);
+		}
+
+		// Pure non-ASCII identifier scan (1 token, isolates O(1) bit-trie vs 700-range binary search).
+		fp.string.String denseUtf;
+		scope(exit) fp.string.free(denseUtf);
+		foreach (i; 0 .. 4000)
+			cast(void) fp.string.append(denseUtf, "αβγδλμΩ日本語変数café");
+		const denseSlice = fp.string.slice(denseUtf);
+
+		immutable cut = fp.string.find(doirPeg, "UnicodeIdentifierContinue <-", 0);
+		const rangeRule = doirPeg[cut .. $];
+		fp.string.String rangeScanPeg;
+		scope(exit) fp.string.free(rangeScanPeg);
+		cast(void) fp.string.append(rangeScanPeg, "@token\nprog <- UnicodeIdentifierContinue+ !.\n", rangeRule);
+
+		static immutable string[2] scanLabels = ["UTF-8 scan (700 ranges)", "UTF-8 scan (\\p{XID_Continue})"];
+		const(char)[][2] scanGrammars = [fp.string.slice(rangeScanPeg), "@token\nprog <- \\p{XID_Continue}+ !.\n"];
+		foreach (k; 0 .. 2) {
+			parse.grammar.Grammar grammar;
+			scope(exit) parse.grammar.free(grammar);
+			auto loaded = parse.peg.parsePegInto(grammar, scanGrammars[k]);
+			scope(exit) parse.peg.free(loaded);
+			auto compiled = parse.grammar.compileGrammar(grammar);
+			scope(exit) parse.grammar.free(compiled);
+			auto warm = parse.vm.parseDocument(compiled, denseSlice);
+			immutable nodes = parse.cst.nodeCount(warm.tree.store, warm.tree.root);
+			parse.vm.free(warm);
+
+			enum size_t scanIters = 100;
+			immutable start = bc.thread.monotonicNanoseconds();
+			foreach (i; 0 .. scanIters) {
+				auto parsed = parse.vm.parseDocument(compiled, denseSlice);
+				parse.vm.free(parsed);
+			}
+			reportThroughput(scanLabels[k], denseSlice.length, scanIters, bc.thread.monotonicNanoseconds() - start, nodes);
+		}
 	}
 }
 

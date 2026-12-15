@@ -7,6 +7,7 @@ static import ecrs.registry;
 static import fp.dynarray;
 static import fp.string;
 static import fp.string.ascii;
+static import fp.string.unicode;
 static import fp.string.utf;
 static import parse.cst;
 static import parse.grammar;
@@ -259,6 +260,7 @@ private struct MetaRuleIds {
 	parse.grammar.RuleId anyDot = parse.grammar.invalidRule;
 	parse.grammar.RuleId stringTerm = parse.grammar.invalidRule;
 	parse.grammar.RuleId classTerm = parse.grammar.invalidRule;
+	parse.grammar.RuleId unicodeTerm = parse.grammar.invalidRule;
 	parse.grammar.RuleId ruleRef = parse.grammar.invalidRule;
 	parse.grammar.RuleId ident = parse.grammar.invalidRule;
 	parse.grammar.RuleId attrName = parse.grammar.invalidRule;
@@ -269,6 +271,7 @@ private struct MetaRuleIds {
 	parse.grammar.RuleId labelName = parse.grammar.invalidRule;
 	parse.grammar.RuleId stringLit = parse.grammar.invalidRule;
 	parse.grammar.RuleId charClass = parse.grammar.invalidRule;
+	parse.grammar.RuleId unicodeClass = parse.grammar.invalidRule;
 	parse.grammar.RuleId spacing = parse.grammar.invalidRule;
 }
 
@@ -307,6 +310,7 @@ private MetaRuleIds allocateMetaRuleIds(ref parse.grammar.Grammar meta) {
 	ids.anyDot = parse.grammar.addRule(meta, "AnyDot");
 	ids.stringTerm = parse.grammar.addRule(meta, "StringTerm");
 	ids.classTerm = parse.grammar.addRule(meta, "ClassTerm");
+	ids.unicodeTerm = parse.grammar.addRule(meta, "UnicodeTerm");
 	ids.ruleRef = parse.grammar.addRule(meta, "RuleRef");
 	ids.ident = parse.grammar.addRule(meta, "Ident");
 	ids.attrName = parse.grammar.addRule(meta, "AttrName");
@@ -317,6 +321,7 @@ private MetaRuleIds allocateMetaRuleIds(ref parse.grammar.Grammar meta) {
 	ids.labelName = parse.grammar.addRule(meta, "LabelName");
 	ids.stringLit = parse.grammar.addRule(meta, "StringLit");
 	ids.charClass = parse.grammar.addRule(meta, "CharClass");
+	ids.unicodeClass = parse.grammar.addRule(meta, "UnicodeClass");
 	ids.spacing = parse.grammar.addRule(meta, "Spacing");
 	return ids;
 }
@@ -356,6 +361,7 @@ private MetaRuleIds resolveMetaIds(ref const parse.grammar.CompiledGrammar meta)
 	ids.anyDot = parse.grammar.findCompiledRule(meta, "AnyDot");
 	ids.stringTerm = parse.grammar.findCompiledRule(meta, "StringTerm");
 	ids.classTerm = parse.grammar.findCompiledRule(meta, "ClassTerm");
+	ids.unicodeTerm = parse.grammar.findCompiledRule(meta, "UnicodeTerm");
 	ids.ruleRef = parse.grammar.findCompiledRule(meta, "RuleRef");
 	ids.ident = parse.grammar.findCompiledRule(meta, "Ident");
 	ids.attrName = parse.grammar.findCompiledRule(meta, "AttrName");
@@ -366,6 +372,7 @@ private MetaRuleIds resolveMetaIds(ref const parse.grammar.CompiledGrammar meta)
 	ids.labelName = parse.grammar.findCompiledRule(meta, "LabelName");
 	ids.stringLit = parse.grammar.findCompiledRule(meta, "StringLit");
 	ids.charClass = parse.grammar.findCompiledRule(meta, "CharClass");
+	ids.unicodeClass = parse.grammar.findCompiledRule(meta, "UnicodeClass");
 	ids.spacing = parse.grammar.findCompiledRule(meta, "Spacing");
 	return ids;
 }
@@ -440,8 +447,19 @@ private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds 
 	immutable fixityExpr = seqOf(meta, [fixityWord, parse.grammar.exprNot(meta, parse.grammar.exprCharClass(meta, identContinue[]))]);
 	if (fixityExpr == parse.grammar.invalidExpr) return false;
 	parse.grammar.setRuleBody(meta, ids.fixity, fixityExpr);
+	static immutable uint[2][2] unicodeKind = [['P', 'P'], ['p', 'p']];
+	static immutable uint[2][6] unicodeNameChars = [[' ', ' '], ['-', '-'], ['0', '9'], ['A', 'Z'], ['_', '_'], ['a', 'z']];
+	immutable unicodeExpr = seqOf(meta, [
+		parse.grammar.exprLiteral(meta, "\\"),
+		parse.grammar.exprCharClass(meta, unicodeKind[]),
+		parse.grammar.exprLiteral(meta, "{"),
+		parse.grammar.exprOneOrMore(meta, parse.grammar.exprCharClass(meta, unicodeNameChars[])),
+		parse.grammar.exprLiteral(meta, "}"),
+	]);
+	if (unicodeExpr == parse.grammar.invalidExpr) return false;
 	parse.grammar.setRuleBody(meta, ids.stringLit, stringExpr);
 	parse.grammar.setRuleBody(meta, ids.charClass, classExpr);
+	parse.grammar.setRuleBody(meta, ids.unicodeClass, unicodeExpr);
 	parse.grammar.setRuleBody(meta, ids.spacing, spacingExpr);
 	return true;
 }
@@ -523,11 +541,12 @@ private bool defineMetaExpressionRules(ref parse.grammar.Grammar meta, MetaRuleI
 	if (!setRuleSeq(meta, ids.recoverOp, [parse.grammar.exprLiteral(meta, "~"), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.labelName)), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.recoverBody)), ws])) return false;
 	if (!setRuleSeq(meta, ids.recoverBody, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprLiteral(meta, ")"), ws])) return false;
 
-	if (!setRuleChoice(meta, ids.primary, [parse.grammar.exprRuleRef(meta, ids.group), parse.grammar.exprRuleRef(meta, ids.anyDot), parse.grammar.exprRuleRef(meta, ids.stringTerm), parse.grammar.exprRuleRef(meta, ids.classTerm), parse.grammar.exprRuleRef(meta, ids.ruleRef)])) return false;
+	if (!setRuleChoice(meta, ids.primary, [parse.grammar.exprRuleRef(meta, ids.group), parse.grammar.exprRuleRef(meta, ids.anyDot), parse.grammar.exprRuleRef(meta, ids.stringTerm), parse.grammar.exprRuleRef(meta, ids.classTerm), parse.grammar.exprRuleRef(meta, ids.unicodeTerm), parse.grammar.exprRuleRef(meta, ids.ruleRef)])) return false;
 	if (!setRuleSeq(meta, ids.group, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprLiteral(meta, ")"), ws])) return false;
 	if (!setRuleSeq(meta, ids.anyDot, [parse.grammar.exprLiteral(meta, "."), ws])) return false;
 	if (!setRuleSeq(meta, ids.stringTerm, [parse.grammar.exprRuleRef(meta, ids.stringLit), ws])) return false;
 	if (!setRuleSeq(meta, ids.classTerm, [parse.grammar.exprRuleRef(meta, ids.charClass), ws])) return false;
+	if (!setRuleSeq(meta, ids.unicodeTerm, [parse.grammar.exprRuleRef(meta, ids.unicodeClass), ws])) return false;
 	return setRuleSeq(meta, ids.ruleRef, [parse.grammar.exprRuleRef(meta, ids.ident), ws]);
 }
 
@@ -594,6 +613,8 @@ private void configureMetaAnnotations(ref parse.grammar.Grammar meta, MetaRuleId
 	parse.grammar.setRuleSemantic(meta, ids.stringLit, parse.grammar.SemanticKind.string_);
 	parse.grammar.setRuleRole(meta, ids.charClass, parse.grammar.RuleRole.token);
 	parse.grammar.setRuleSemantic(meta, ids.charClass, parse.grammar.SemanticKind.string_);
+	parse.grammar.setRuleRole(meta, ids.unicodeClass, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.unicodeClass, parse.grammar.SemanticKind.string_);
 	parse.grammar.setRuleRole(meta, ids.spacing, parse.grammar.RuleRole.trivia);
 	parse.grammar.setTriviaRule(meta, ids.spacing);
 }
@@ -1214,6 +1235,10 @@ private parse.grammar.ExprId lowerPrimary(ref LowerContext lower, ecrs.registry.
 			immutable classEntity = findChildByRule(*lower.store, child, lower.ids.charClass);
 			return lowerCharClass(lower, classEntity, result);
 		}
+		if (ruleId == lower.ids.unicodeTerm) {
+			immutable unicodeEntity = findChildByRule(*lower.store, child, lower.ids.unicodeClass);
+			return lowerUnicodeClass(lower, unicodeEntity, result);
+		}
 		if (ruleId == lower.ids.ruleRef) {
 			immutable nameEntity = findChildByRule(*lower.store, child, lower.ids.ident);
 			const ruleName = parse.cst.textOf(*lower.store, lower.root, nameEntity);
@@ -1346,6 +1371,61 @@ private uint readClassUnit(const(char)[] inner, ref size_t cursor, ref bool ok) 
 	return decoded.valid ? decoded.codepoint : fp.string.utf.replacementCharacter;
 }
 
+private struct ParsedUnicodeEscape {
+	fp.string.unicode.UnicodeProperty property = fp.string.unicode.UnicodeProperty.none;
+	string errorText = null;
+	bool negated = false;
+	bool ok = false;
+}
+
+private ParsedUnicodeEscape parseUnicodeEscape(const(char)[] slice, ref size_t cursor) {
+	ParsedUnicodeEscape result;
+	if (cursor + 4 > slice.length || slice[cursor] != '\\') {
+		result.errorText = "malformed Unicode property escape";
+		return result;
+	}
+	immutable kind = slice[cursor + 1];
+	if (kind != 'p' && kind != 'P') {
+		result.errorText = "malformed Unicode property escape";
+		return result;
+	}
+	if (slice[cursor + 2] != '{') {
+		result.errorText = "expected `{` after `\\p` or `\\P`";
+		return result;
+	}
+	size_t closeIndex = cursor + 3;
+	while (closeIndex < slice.length && slice[closeIndex] != '}') ++closeIndex;
+	if (closeIndex >= slice.length) {
+		result.errorText = "unterminated Unicode property escape `\\p{...}`";
+		return result;
+	}
+	immutable property = fp.string.unicode.propertyByName(slice[cursor + 3 .. closeIndex]);
+	if (property == fp.string.unicode.UnicodeProperty.none) {
+		result.errorText = "unknown Unicode property name in `\\p{...}`";
+		return result;
+	}
+	result.property = property;
+	result.negated = kind == 'P';
+	result.ok = true;
+	cursor = closeIndex + 1;
+	return result;
+}
+
+private parse.grammar.ExprId lowerUnicodeClass(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
+	const raw = parse.cst.textOf(*lower.store, lower.root, entity);
+	immutable baseOffset = parse.cst.spanOf(*lower.store, entity).startByte;
+	size_t cursor = 0;
+	immutable parsed = parseUnicodeEscape(raw, cursor);
+	if (!parsed.ok || cursor != raw.length) {
+		failLower(lower, result, baseOffset, parsed.errorText.length > 0 ? parsed.errorText : "malformed Unicode property class");
+		return parse.grammar.invalidExpr;
+	}
+	immutable negation = parsed.negated ? parse.grammar.NegationMode.negated : parse.grammar.NegationMode.positive;
+	immutable created = parse.grammar.exprCharClass(*lower.target, null, negation, parsed.property, 0);
+	if (created == parse.grammar.invalidExpr) failLower(lower, result, baseOffset, "allocation refused");
+	return created;
+}
+
 private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
 	const raw = parse.cst.textOf(*lower.store, lower.root, entity);
 	immutable baseOffset = parse.cst.spanOf(*lower.store, entity).startByte;
@@ -1361,8 +1441,20 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 	}
 	fp.dynarray.DynamicArray!(uint[2]) ranges;
 	scope(exit) fp.dynarray.free(ranges);
+	ushort unicodePosMask = 0;
+	ushort unicodeNegMask = 0;
 	size_t cursor = 0;
 	while (cursor < inner.length) {
+		if (cursor + 1 < inner.length && inner[cursor] == '\\' && (inner[cursor + 1] == 'p' || inner[cursor + 1] == 'P')) {
+			immutable parsed = parseUnicodeEscape(inner, cursor);
+			if (!parsed.ok) {
+				failLower(lower, result, baseOffset + cursor, parsed.errorText);
+				return parse.grammar.invalidExpr;
+			}
+			if (parsed.negated) unicodeNegMask |= parsed.property;
+			else unicodePosMask |= parsed.property;
+			continue;
+		}
 		bool ok;
 		ok = true;
 		immutable low = readClassUnit(inner, cursor, ok);
@@ -1392,7 +1484,7 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 		failLower(lower, result, baseOffset, "character class exceeds range limit");
 		return parse.grammar.invalidExpr;
 	}
-	immutable created = parse.grammar.exprCharClass(*lower.target, fp.dynarray.slice(ranges), negation);
+	immutable created = parse.grammar.exprCharClass(*lower.target, fp.dynarray.slice(ranges), negation, unicodePosMask, unicodeNegMask);
 	if (created == parse.grammar.invalidExpr) failLower(lower, result, baseOffset, "allocation refused");
 	return created;
 }
@@ -1492,7 +1584,7 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 	auto stage1Loaded = parsePegInto(stage1Grammar, pegGrammarText);
 	scope(exit) free(stage1Loaded);
 	assert(stage1Loaded.ok, "Stage 0 parses peg.peg cleanly");
-	assert(stage1Loaded.rulesLoaded == 44, "peg.peg defines all 44 meta-grammar rules");
+	assert(stage1Loaded.rulesLoaded == 46, "peg.peg defines all 46 meta-grammar rules");
 	immutable stage1Ident = parse.grammar.findRule(stage1Grammar, "Ident");
 	assert(stage1Grammar.rules[stage1Ident].semanticKind == parse.grammar.SemanticKind.identifier, "Stage 1 preserves @semantic(identifier) from peg.peg");
 	auto stage1Compiled = parse.grammar.compileGrammar(stage1Grammar);
@@ -1698,4 +1790,65 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 	assert(!badAnchorCompiled.ok, "unknown @extend anchor fails compileGrammar");
 	assert(fp.dynarray.size(badAnchorCompiled.warnings) > 0, "compileGrammar reports invalidPratt diagnostic");
 	assert(badAnchorCompiled.warnings[0].kind == parse.grammar.WarningKind.invalidPratt, "warning kind is invalidPratt");
+}
+
+@system unittest {
+	// Built-in O(1) Unicode property classes (`\p{...}` / `\P{...}`) work standalone, inside `[...]`, negated, merged across choices, and reject unknown names cleanly.
+	static immutable string unicodePeg =
+		"prog <- ws (item ws)* !.\n" ~
+		"item <- hexLit / ident / num / word\n" ~
+		"@token\n" ~
+		"ident <- [\\p{XID_Start}_] ('.' / \\p{XID_Continue})*\n" ~
+		"@token\n" ~
+		"hexLit <- '0x' \\p{Hex_Digit}+\n" ~
+		"@token\n" ~
+		"num <- \\p{Nd}+\n" ~
+		"@token\n" ~
+		"word <- \\P{White_Space}+\n" ~
+		"@trivia\n" ~
+		"ws <- \\p{White_Space}*\n";
+
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parsePegInto(grammar, unicodePeg);
+	scope(exit) free(loaded);
+	assert(loaded.ok, "Unicode property PEG grammar loads cleanly");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "Unicode property PEG grammar compiles cleanly");
+
+	static immutable string sample = "αβγ.café\u3000世界_1\u00A0\U0001D400x\t0x1Aｆ9\n٠١٢ ###\n";
+	auto parsed = parse.vm.parseDocument(compiled, sample);
+	scope(exit) parse.vm.free(parsed);
+	assert(parsed.ok, "Unicode identifiers, ideographic spaces, fullwidth hex, Arabic digits, and non-whitespace words parse cleanly");
+	auto printed = parse.cst.printLossless(parsed.tree.store, parsed.tree.root);
+	assert(!printed.isNull, "Unicode CST prints");
+	scope(exit) fp.string.free(printed.get);
+	assert(fp.string.equal(printed.get, sample), "Unicode CST round-trips UTF-8 verbatim");
+
+	// Negated class with embedded `\p{...}` and embedded `\P{...}` inside `[...]`.
+	parse.grammar.Grammar negGrammar;
+	scope(exit) parse.grammar.free(negGrammar);
+	auto negLoaded = parsePegInto(negGrammar, "prog <- [^\\p{White_Space}]+ [\\p{White_Space}]+ [\\P{White_Space}]+ !.\n");
+	scope(exit) free(negLoaded);
+	assert(negLoaded.ok, "negated and embedded Unicode classes load cleanly");
+	auto negCompiled = parse.grammar.compileGrammar(negGrammar);
+	scope(exit) parse.grammar.free(negCompiled);
+	assert(negCompiled.ok, "negated and embedded Unicode classes compile cleanly");
+	auto negParsed = parse.vm.parseDocument(negCompiled, "héllo\u3000世界");
+	scope(exit) parse.vm.free(negParsed);
+	assert(negParsed.ok, "negated and embedded Unicode classes match UTF-8 cleanly");
+
+	// Unknown or unterminated Unicode property names report clear load errors.
+	parse.grammar.Grammar badProp;
+	scope(exit) parse.grammar.free(badProp);
+	auto badStandalone = parsePegInto(badProp, "start <- \\p{NoSuchProp}\n");
+	scope(exit) free(badStandalone);
+	assert(!badStandalone.ok, "unknown standalone Unicode property fails cleanly");
+	auto badInClass = parsePegInto(badProp, "start <- [\\p{NoSuchProp}]\n");
+	scope(exit) free(badInClass);
+	assert(!badInClass.ok, "unknown in-class Unicode property fails cleanly");
+	auto badUnterm = parsePegInto(badProp, "start <- [\\p{XID_Start]\n");
+	scope(exit) free(badUnterm);
+	assert(!badUnterm.ok, "unterminated in-class Unicode property fails cleanly");
 }
