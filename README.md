@@ -5,7 +5,7 @@ Reusable, LSP-first, early-error-recovery parsing library for `-betterC` D (LDC)
 ## Modules
 
 - `parse.grammar`: Committed/predictive PEG + Pratt precedence-climbing IR, lexical hook callbacks, static grammar checks (`FIRST`/`FOLLOW` sets, disjoint predictive dispatch, prefix-shadowing, unreachable-alternative, uncommitted-keyword, and left-recursion diagnostics), and bytecode compiler.
-- `parse.peg`: Self-contained `.peg` grammar loader supporting Unicode character classes, grammar extension merging, cut (`^`), labeled cut (`^label`), recovery (`~label(...)`), and rule metadata annotations.
+- `parse.peg`: Self-hosted `.peg` grammar loader parsed through `libparse` itself into an ECRS CST (with a fixed-point bootstrap verified against `tests/fixtures/peg.peg`), supporting Unicode character classes, grammar extension merging, cut (`^`), labeled cut (`^label`), recovery (`~label(...)`), and rule metadata annotations.
 - `parse.cst`: ECRS-backed lossless Green/Red CST (`SyntaxNode`, `Children`, `Parent`, `ByteOffset`, `DocumentSource`, `DiagnosticInfo`, `DocumentDiagnostics`), `ecrs.tree.View` integration, verbatim round-trip printing, and balanced-delimiter / top-level incremental anchor replacement.
 - `parse.vm`: Parsing-machine bytecode VM with cut/commit, labeled failure recovery preserving partial CST nodes, built-in Pratt precedence climbing, lexical hooks, bounded 1-2 token automatic typo repair, and ECRS incremental reparsing.
 - `parse.fixit`: Example-based `bad` -> `good` diagnostics and quick-fixes with Tier-1 failure fingerprints, Tier-2 failure-only error productions capturing metavariable subtrees and splicing verbatim spans/trivia, and build-time self-verification with collision detection.

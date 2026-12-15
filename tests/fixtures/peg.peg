@@ -1,0 +1,49 @@
+# Self-hosted PEG meta-grammar for libparse.
+# Parses standard PEG syntax (including doir.peg and doir_plus.peg), libparse cut/recovery extensions, and itself.
+
+Grammar <- Spacing RuleDef+ !.
+
+@top
+@symbol
+RuleDef <- Attribute* Ident Spacing '<-' Spacing Choice
+
+Attribute <- '@' AttrName Spacing
+
+Choice <- Sequence ('/' Spacing Sequence)*
+Sequence <- (!RuleHeader Prefix)*
+RuleHeader <- '@' / Ident Spacing '<-'
+
+Prefix <- AndPred / NotPred / CutExpr / Postfix
+AndPred <- '&' Spacing Prefix
+NotPred <- '!' Spacing Prefix
+CutExpr <- '^' LabelName? Spacing
+
+Postfix <- Primary PostfixOp*
+PostfixOp <- StarOp / PlusOp / OptOp / RecoverOp
+StarOp <- '*' Spacing
+PlusOp <- '+' Spacing
+OptOp <- '?' Spacing
+RecoverOp <- '~' LabelName? RecoverBody? Spacing
+@parens
+RecoverBody <- '(' Spacing Choice ')' Spacing
+
+Primary <- Group / AnyDot / StringTerm / ClassTerm / RuleRef
+@parens
+Group <- '(' Spacing Choice ')' Spacing
+AnyDot <- '.' Spacing
+StringTerm <- StringLit Spacing
+ClassTerm <- CharClass Spacing
+RuleRef <- Ident Spacing
+
+@token
+Ident <- [A-Za-z_][A-Za-z0-9_]*
+@token
+AttrName <- [A-Za-z_][A-Za-z0-9_]*
+@token
+LabelName <- [A-Za-z_][A-Za-z0-9_]*
+@token
+StringLit <- '\'' ('\\' . / !'\'' .)* '\'' / '"' ('\\' . / !'"' .)* '"'
+@token
+CharClass <- '[' '^'? ('\\' . / !']' .)* ']'
+@trivia
+Spacing <- ([ \t\r\n] / '#' (![\r\n] .)*)*
