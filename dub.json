@@ -2,13 +2,14 @@
 	"name": "libparse",
 	"description": "ECRS-backed lossless CST, committed PEG + Pratt parser, example-based fix-its, and transport-free LSP query layer for -betterC D",
 	"license": "MIT",
-	"targetType": "staticLibrary",
+	"targetType": "sourceLibrary",
 	"sourcePaths": ["source"],
 	"importPaths": ["source"],
+	"stringImportPaths": ["tests/fixtures"],
 	"dependencies": {
 		"bc-threads": {
 			"repository": "git+https://github.com/doir-lang/bc-threads.git",
-			"version": "89a3cdfcf551b3f4d5f61fb2d1e5c976591de3e2"
+			"version": "315d348f5dab4775b6c73b2a1043bfca304842cc"
 		},
 		"libfp": {
 			"repository": "git+https://github.com/doir-lang/libfp.git",
@@ -16,7 +17,7 @@
 		},
 		"libdiagnose": {
 			"repository": "git+https://github.com/doir-lang/libdiagnose.git",
-			"version": "b2c5f42824d361e570db30e4cea04a71732c4b23"
+			"version": "87eeca6d6acb25b041b3c6cd8a00fe4516cf5592"
 		},
 		"libecrs": {
 			"repository": "git+https://github.com/doir-lang/libECRS.git",
@@ -33,7 +34,7 @@
 	"configurations": [
 		{
 			"name": "library",
-			"targetType": "staticLibrary"
+			"targetType": "sourceLibrary"
 		},
 		{
 			"name": "capi-static",
