@@ -11,6 +11,7 @@ Reusable, LSP-first, early-error-recovery parsing library for `-betterC` D (LDC)
 - `parse.action`: Runtime semantic action dispatch and ECRS tree reduction supporting `@action(name)` hooks, rule-name overrides, and verbatim inline `{ ... }` action blocks bound through external interpreter or compile-once JIT callbacks.
 - `parse.fixit`: Example-based `bad` -> `good` diagnostics and quick-fixes with Tier-1 failure fingerprints, Tier-2 failure-only error productions capturing metavariable subtrees and splicing verbatim spans/trivia, and build-time self-verification with collision detection.
 - `parse.editor`: Transport-free LSP query layer (semantic tokens, folding ranges, document symbols, node-at-offset) and `libdiagnose` Ariadne rendering.
+- `parse.query`: Optional demand-driven incremental query layer built on `ecrs.query` (`ParseEngine`, incremental CST change hooks, memoized semantic tokens / folding ranges / document symbols / diagnostics with early cutoff, and parallel multi-document `demandEach`), kept out of core `parse.*` modules so zero-overhead batch parsing stays decoupled.
 - `parse.codegen`: Phase-1 typed ECRS CST binding generator emitting `-betterC` D modules with strongly-typed `RuleId` enums, layout checks, typed CST wrapper structs, child/Pratt operand accessors, and compile-time checked `@action(name)` registration helpers (also exposed via the `parse-codegen` CLI).
 - `parse.capi` + `include/libparse.h`: Thin C99 embedding ABI for `DOIR`, `.doir` libraries, `creek`, and C/C++ callers.
 

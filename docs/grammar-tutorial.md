@@ -543,7 +543,40 @@ The generated `-betterC` module provides:
 
 ---
 
-## 12. `.peg` Syntax Cheat Sheet
+## 12. Optional Demand-Driven Incremental Queries (`parse.query`)
+
+`libparse`'s core modules (`parse.grammar`, `parse.cst`, `parse.vm`, `parse.editor`, etc.) never import `ecrs.query`, so batch parsers and embedded frontends stay completely free of query-engine overhead.
+When building an IDE, LSP server, or multi-document analyzer that wants Salsa-style memoization, early cutoff, and parallel batching directly over `libparse` CSTs, opt in by importing `parse.query`:
+
+```d
+static import ecrs.context;
+static import parse.cst;
+static import parse.query;
+static import parse.vm;
+
+auto store = ecrs.context.create();
+scope(exit) ecrs.context.free(store);
+auto engine = parse.query.create(store, compiled);
+scope(exit) parse.query.free(engine);
+
+immutable doc = parse.query.addDocument(engine, "fn alpha {\n  one\n}\nfn beta {\n  two\n}\n");
+const symbols = parse.query.documentSymbols(engine, doc);
+const folds = parse.query.foldingRanges(engine, doc);
+
+// Incremental edits reuse untouched sibling CST entities and their memos automatically.
+parse.vm.IncrementalStats stats;
+immutable edited = parse.query.setDocumentText(engine, doc, "fn alpha {\n  six\n}\nfn beta {\n  two\n}\n", stats);
+assert(edited.ok);
+assert(!stats.fellBackToFull);
+```
+
+Because `parse.query.ParseEngine` embeds `ecrs.query.QueryEngine` at offset 0:
+- Built-in queries (`DocumentRootQuery`, `SemanticTokensQuery`, `FoldingRangesQuery`, `DocumentSymbolsQuery`, `DocumentDiagnosticsQuery`) memoize in ECRS with early-cutoff equality checks and automatic entity remapping across `parse.query.compact`.
+- Custom per-subtree queries accepting `ref parse.query.ParseEngine` run directly through `parse.query.query!MyQuery(engine, key)` and `parse.query.demandEach!MyQuery(engine, keys)`: untouched sibling subtrees preserve their `EntityId`s and skip recomputation even when earlier edits shift byte offsets.
+
+---
+
+## 13. `.peg` Syntax Cheat Sheet
 
 | Syntax | Meaning |
 | --- | --- |

@@ -6,6 +6,7 @@ static import diagnose.render;
 static import diagnose.source_location;
 static import ecrs.context;
 static import ecrs.registry;
+static import ecrs.relation;
 static import fp.dynarray;
 static import fp.lifecycle;
 static import fp.pointer;
@@ -54,13 +55,14 @@ struct FoldingRange {
 }
 
 /// Transport-free outline symbol extracted from an ECRS CST.
+/// Mixes in `ecrs.relation.Relates!"entity"` so entity compaction and renumbering keep `entity` valid automatically.
 struct DocumentSymbol {
+	mixin ecrs.relation.Relates!"entity"; /// Backing CST entity in the ECRS store.
 	fp.string.String name; /// Owned display name sliced from the symbol's identifier child.
 	size_t spanStart = 0; /// Inclusive byte offset of the entire declaration.
 	size_t spanEnd = 0; /// Exclusive byte offset of the entire declaration.
 	size_t selectionStart = 0; /// Inclusive byte offset of the symbol's name.
 	size_t selectionEnd = 0; /// Exclusive byte offset of the symbol's name.
-	ecrs.registry.EntityId entity = ecrs.registry.invalidEntity; /// Backing CST entity in the ECRS store.
 	size_t parentIndex = fp.pointer.notFound; /// Index of the enclosing symbol in the returned array, or `notFound`.
 	SymbolKind kind = SymbolKind.declaration; /// Symbol category.
 }

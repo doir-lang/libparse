@@ -185,6 +185,17 @@ struct ReparseAnchor {
 	bool isFullReparse = true; /// True if the entire document must be reparsed from the start rule.
 }
 
+/// Callback invoked for CST entity lifecycle notifications during incremental reparsing.
+alias CstEntityHook = void function(void* userData, ecrs.registry.EntityId entity) @nogc nothrow;
+
+/// Optional callbacks notified during `removeSubtree`, `replaceSubtreeInStore`, and `parse.vm.parseIncremental` so external layers (such as `parse.query`) can track removed, created, modified, or offset-shifted CST entities without coupling `parse.cst` to any query engine.
+struct CstChangeHooks {
+	CstEntityHook beforeRemove = null; /// Invoked before each removed CST entity is deleted from the store.
+	CstEntityHook onChanged = null; /// Invoked for each newly created or structurally modified CST entity (including ancestors up to root).
+	CstEntityHook onShifted = null; /// Optional hook invoked for untouched sibling entities whose byte or token offsets shifted.
+	void* userData = null; /// Opaque caller state forwarded to each callback.
+}
+
 /// Self-contained parsed CST holding an owned `ecrs.context.Context` and its root entity.
 /// Callers embedding `libparse` in a larger compiler may also materialize directly into their own `ecrs.context.Context`.
 /// Release with `scope(exit) free(tree)`.
@@ -390,10 +401,12 @@ void clearDiagnostics(ref ecrs.context.Context store, ecrs.registry.EntityId roo
 }
 
 /// Removes `subtreeRoot` and all of its descendant CST entities from `store` using an explicit worklist, leaving all other entities in `store` untouched.
+/// When `hooks.beforeRemove` is non-null, notifies it for each entity immediately before removal.
 ///
 /// Params:
 ///   store = Target ECRS `Context`.
 ///   subtreeRoot = Root entity of the subtree to delete.
+///   hooks = Optional CST lifecycle callbacks.
 ///
 /// Returns: Number of entities removed.
 ///
@@ -410,7 +423,7 @@ void clearDiagnostics(ref ecrs.context.Context store, ecrs.registry.EntityId roo
 /// immutable root = materializeEvents(store, events[], 0);
 /// assert(removeSubtree(store, root) == 1);
 /// ---
-size_t removeSubtree(ref ecrs.context.Context store, ecrs.registry.EntityId subtreeRoot) @trusted {
+size_t removeSubtree(ref ecrs.context.Context store, ecrs.registry.EntityId subtreeRoot, CstChangeHooks hooks = CstChangeHooks.init) @trusted {
 	if (subtreeRoot == ecrs.registry.invalidEntity) return 0;
 	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
 	scope(exit) fp.dynarray.free(worklist);
@@ -425,9 +438,55 @@ size_t removeSubtree(ref ecrs.context.Context store, ecrs.registry.EntityId subt
 			foreach (i; 0 .. fp.dynarray.size(kids.related))
 				cast(void) fp.dynarray.pushBack(worklist, kids.related[i]);
 		}
+		if (hooks.beforeRemove !is null) hooks.beforeRemove(hooks.userData, current);
 		if (ecrs.context.removeEntity(store, current)) ++removed;
 	}
 	return removed;
+}
+
+/// Invokes `hooks.onChanged` for `subtreeRoot` and every descendant CST entity using an explicit worklist (no-op when `hooks.onChanged` is null).
+///
+/// Params:
+///   store = ECRS store holding the subtree.
+///   subtreeRoot = Root entity of the subtree to notify.
+///   hooks = Optional CST lifecycle callbacks.
+///
+/// Returns: True on success, or false on worklist allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable ParseEvent[3] events = [
+/// 	ParseEvent(0, 1, 0, parse.grammar.invalidToken, EventKind.openNode, 0),
+/// 	ParseEvent(0, 1, parse.grammar.invalidRule, 1, EventKind.leafToken, 0),
+/// 	ParseEvent(0, 1, 0, parse.grammar.invalidToken, EventKind.closeNode, 0),
+/// ];
+/// immutable root = materializeEvents(store, events[], 0);
+/// size_t seen = 0;
+/// static void count(void* data, ecrs.registry.EntityId) @nogc nothrow { ++(*cast(size_t*) data); }
+/// assert(notifySubtreeChanged(store, root, CstChangeHooks(null, &count, null, &seen)));
+/// assert(seen == 1);
+/// ---
+bool notifySubtreeChanged(ref const ecrs.context.Context store, ecrs.registry.EntityId subtreeRoot, CstChangeHooks hooks) @trusted {
+	if (hooks.onChanged is null || subtreeRoot == ecrs.registry.invalidEntity) return true;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId) worklist;
+	scope(exit) fp.dynarray.free(worklist);
+	if (!fp.dynarray.pushBack(worklist, subtreeRoot)) return false;
+
+	while (fp.dynarray.size(worklist) > 0) {
+		immutable current = *fp.dynarray.back(worklist);
+		cast(void) fp.dynarray.removeLast(worklist);
+		hooks.onChanged(hooks.userData, current);
+		const kids = ecrs.context.findComponent!Children(store, current);
+		if (kids !is null) {
+			foreach (i; 0 .. fp.dynarray.size(kids.related)) {
+				if (!fp.dynarray.pushBack(worklist, kids.related[i])) return false;
+			}
+		}
+	}
+	return true;
 }
 
 /// Recomputes `SyntaxNode.startByte` (and `DocumentTokens` offsets, when present) for every entity in the subtree rooted at `root` in a single linear pass.
@@ -578,6 +637,7 @@ ReparseAnchor findReparseAnchor(ref const ecrs.context.Context store, ecrs.regis
 }
 
 /// Replaces `anchor.anchorEntity` in `store` with `newSubtree`, splicing `DocumentTokens`, deleting only the old anchor's descendants, updating ancestor spans/flags, and preserving every untouched entity's `EntityId`.
+/// When `hooks` callbacks are supplied, notifies `beforeRemove` before deleting old anchor entities, `onChanged` for `newSubtree` and modified ancestors, and `onShifted` for untouched shifted siblings.
 ///
 /// Params:
 ///   store = Target ECRS `Context`.
@@ -585,6 +645,7 @@ ReparseAnchor findReparseAnchor(ref const ecrs.context.Context store, ecrs.regis
 ///   anchor = Non-full reparse anchor returned by `findReparseAnchor`.
 ///   newSubtree = Freshly materialized subtree root replacing `anchor.anchorEntity`.
 ///   updatedSource = Updated document UTF-8 source text.
+///   hooks = Optional CST lifecycle callbacks.
 ///
 /// Returns: True on success, or false on allocation refusal.
 ///
@@ -612,7 +673,7 @@ ReparseAnchor findReparseAnchor(ref const ecrs.context.Context store, ecrs.regis
 /// assert(replaceSubtreeInStore(store, root, anchor, newChild, "xyz"));
 /// assert(childrenOf(store, root)[0] == newChild);
 /// ---
-bool replaceSubtreeInStore(ref ecrs.context.Context store, ecrs.registry.EntityId root, ReparseAnchor anchor, ecrs.registry.EntityId newSubtree, const(char)[] updatedSource) @trusted {
+bool replaceSubtreeInStore(ref ecrs.context.Context store, ecrs.registry.EntityId root, ReparseAnchor anchor, ecrs.registry.EntityId newSubtree, const(char)[] updatedSource, CstChangeHooks hooks = CstChangeHooks.init) @trusted {
 	assert(!anchor.isFullReparse, "replaceSubtreeInStore handles incremental non-root anchors");
 	assert(anchor.parentEntity != ecrs.registry.invalidEntity, "incremental anchor has a parent");
 	assert(newSubtree != ecrs.registry.invalidEntity, "replacement subtree is valid");
@@ -634,15 +695,16 @@ bool replaceSubtreeInStore(ref ecrs.context.Context store, ecrs.registry.EntityI
 
 	parentKids = ecrs.context.findForWriting!Children(store, anchor.parentEntity);
 	parentKids.related[anchor.childIndex] = newSubtree;
-	immutable removedCount = removeSubtree(store, anchor.anchorEntity);
+	immutable removedCount = removeSubtree(store, anchor.anchorEntity, hooks);
 
-	updateAncestorsAfterReplace(store, root, anchor.parentEntity, byteDelta, tokenDelta, oldNode.flags, newNode.flags);
+	updateAncestorsAfterReplace(store, root, anchor.parentEntity, byteDelta, tokenDelta, oldNode.flags, newNode.flags, hooks);
 	size_t updatedNodeCount = 0;
 	const prevDoc = ecrs.context.findComponent!DocumentSource(store, root);
 	if (prevDoc !is null && prevDoc.cachedNodeCount >= removedCount)
 		updatedNodeCount = prevDoc.cachedNodeCount - removedCount + nodeCount(store, newSubtree);
 	if (!setDocumentSource(store, root, updatedSource, updatedNodeCount)) return false;
-	return shiftOffsetsAfterAnchor(store, root, anchor, byteDelta, tokenDelta);
+	if (!shiftOffsetsAfterAnchor(store, root, anchor, byteDelta, tokenDelta, hooks)) return false;
+	return notifySubtreeChanged(store, newSubtree, hooks);
 }
 
 
@@ -1485,7 +1547,7 @@ private bool shiftSubtreeOffsets(ref ecrs.context.Context store, ecrs.registry.E
 	return true;
 }
 
-private bool shiftOffsetsAfterAnchor(ref ecrs.context.Context store, ecrs.registry.EntityId root, ReparseAnchor anchor, ptrdiff_t byteDelta, ptrdiff_t tokenDelta) @trusted {
+private bool shiftOffsetsAfterAnchor(ref ecrs.context.Context store, ecrs.registry.EntityId root, ReparseAnchor anchor, ptrdiff_t byteDelta, ptrdiff_t tokenDelta, CstChangeHooks hooks) @trusted {
 	if (byteDelta == 0 && tokenDelta == 0) return true;
 	immutable syntaxId = ecrs.registry.componentId!SyntaxNode();
 	immutable childrenId = ecrs.registry.componentId!Children();
@@ -1526,6 +1588,7 @@ private bool shiftOffsetsAfterAnchor(ref ecrs.context.Context store, ecrs.regist
 		if (nodePtr !is null) {
 			nodePtr.startByte = cast(size_t)(cast(ptrdiff_t) nodePtr.startByte + byteDelta);
 			nodePtr.firstToken = cast(uint)(cast(ptrdiff_t) nodePtr.firstToken + tokenDelta);
+			if (hooks.onShifted !is null) hooks.onShifted(hooks.userData, entity);
 		}
 		const kidsComp = cast(const(Children)*) ecrs.context.findComponent(store, entity, childrenId, Children.sizeof);
 		if (kidsComp !is null) {
@@ -1536,7 +1599,7 @@ private bool shiftOffsetsAfterAnchor(ref ecrs.context.Context store, ecrs.regist
 	return true;
 }
 
-private void updateAncestorsAfterReplace(ref ecrs.context.Context store, ecrs.registry.EntityId root, ecrs.registry.EntityId start, ptrdiff_t byteDelta, ptrdiff_t tokenDelta, ubyte oldFlags, ubyte newFlags) @trusted {
+private void updateAncestorsAfterReplace(ref ecrs.context.Context store, ecrs.registry.EntityId root, ecrs.registry.EntityId start, ptrdiff_t byteDelta, ptrdiff_t tokenDelta, ubyte oldFlags, ubyte newFlags, CstChangeHooks hooks) @trusted {
 	immutable needFlagRecompute = ((oldFlags & (NodeFlag.hasError | NodeFlag.hasTrivia)) & ~(newFlags & (NodeFlag.hasError | NodeFlag.hasTrivia))) != 0;
 	const docTokens = documentTokensOf(store, root);
 	ecrs.registry.EntityId current = start;
@@ -1561,6 +1624,7 @@ private void updateAncestorsAfterReplace(ref ecrs.context.Context store, ecrs.re
 				node.flags |= cast(ubyte)(newFlags & (NodeFlag.hasError | NodeFlag.hasTrivia));
 			}
 		}
+		if (hooks.onChanged !is null) hooks.onChanged(hooks.userData, current);
 		current = parentOf(store, current);
 	}
 }

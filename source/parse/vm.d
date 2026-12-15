@@ -277,6 +277,7 @@ ParseIntoResult parseInto(ref const parse.grammar.CompiledGrammar grammar, ref e
 ///   edit = Byte-range edit applied to `parse.cst.sourceOf(store, root)`.
 ///   stats = Telemetry struct populated with reuse and reparsed-byte metrics.
 ///   options = Optional VM bounds, typo-repair policy, and fix-it advisor.
+///   hooks = Optional CST entity lifecycle callbacks fired on removed, created, modified, or shifted entities.
 ///
 /// Returns: `ParseIntoResult` for the updated document.
 ///
@@ -299,7 +300,7 @@ ParseIntoResult parseInto(ref const parse.grammar.CompiledGrammar grammar, ref e
 /// assert(!stats.fellBackToFull);
 /// assert(stats.reusedNodes > 0);
 /// ---
-ParseIntoResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar, ref ecrs.context.Context store, ref ecrs.registry.EntityId root, parse.cst.SourceEdit edit, ref IncrementalStats stats, ParseOptions options = ParseOptions.init) @trusted {
+ParseIntoResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar, ref ecrs.context.Context store, ref ecrs.registry.EntityId root, parse.cst.SourceEdit edit, ref IncrementalStats stats, ParseOptions options = ParseOptions.init, parse.cst.CstChangeHooks hooks = parse.cst.CstChangeHooks.init) @trusted {
 	assert(grammar.ok, "compiled grammar must be valid before parseIncremental");
 
 	stats = IncrementalStats.init;
@@ -330,7 +331,7 @@ ParseIntoResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar
 			immutable newSubtree = materialized.root;
 			if (newSubtree != ecrs.registry.invalidEntity) {
 				immutable newCount = materialized.nodeCount;
-				if (parse.cst.replaceSubtreeInStore(store, root, anchor, newSubtree, updatedSlice)) {
+				if (parse.cst.replaceSubtreeInStore(store, root, anchor, newSubtree, updatedSlice, hooks)) {
 					parse.cst.clearDiagnostics(store, root);
 					stats.reusedNodes = totalBefore > replacedBefore ? totalBefore - replacedBefore : 0;
 					stats.reparsedNodes = newCount;
@@ -355,9 +356,10 @@ ParseIntoResult parseIncremental(ref const parse.grammar.CompiledGrammar grammar
 	if (!output.allocationFailed && output.root != ecrs.registry.invalidEntity) {
 		if (oldRoot != ecrs.registry.invalidEntity) {
 			parse.cst.clearDiagnostics(store, oldRoot);
-			cast(void) parse.cst.removeSubtree(store, oldRoot);
+			cast(void) parse.cst.removeSubtree(store, oldRoot, hooks);
 		}
 		root = output.root;
+		cast(void) parse.cst.notifySubtreeChanged(store, root, hooks);
 		stats.reparsedNodes = parse.cst.nodeCount(store, root);
 	}
 	return output;
