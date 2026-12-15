@@ -20,7 +20,7 @@ static import std.typecons;
 // --- public types and constants ----------------------------------------------
 
 /// Maximum CST nesting depth supported by tree views and iterative walkers.
-enum size_t maxCstDepth = 512;
+enum size_t maxCstDepth = 2048;
 
 /// Maximum number of CST entities permitted in a single document.
 enum size_t maxCstNodes = 4_000_000;
