@@ -859,3 +859,141 @@ version(unittest) {
 		free(partial);
 	}
 }
+
+@system unittest {
+	// End-to-end `@pratt` + `@extend` + `@action(name)` calculator evaluating real precedence and associativity directly in ECRS!
+	struct PrattValue {
+		long value = 0;
+	}
+	struct OperandPair {
+		long left = 0;
+		long right = 0;
+		bool ok = false;
+	}
+
+	static OperandPair extractPair(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) @nogc nothrow {
+		OperandPair pair;
+		size_t found = 0;
+		foreach (child; parse.cst.childrenOf(store, entity)) {
+			const stored = ecrs.context.findComponent!PrattValue(store, child);
+			if (stored is null) continue;
+			if (found == 0) pair.left = stored.value;
+			else if (found == 1) pair.right = stored.value;
+			found++;
+		}
+		pair.ok = found == 2;
+		return pair;
+	}
+
+	static ActionStatus evalNumber(ref ecrs.context.Context store, ref const ActionContext context) @nogc nothrow {
+		long parsed = 0;
+		foreach (byteValue; context.text)
+			parsed = parsed * 10 + (byteValue - '0');
+		return ecrs.context.setComponent!PrattValue(store, context.entity, PrattValue(parsed)) ? ActionStatus.ok : ActionStatus.abort;
+	}
+
+	static ActionStatus forwardSingle(ref ecrs.context.Context store, ref const ActionContext context) @nogc nothrow {
+		foreach (child; parse.cst.childrenOf(store, context.entity)) {
+			const stored = ecrs.context.findComponent!PrattValue(store, child);
+			if (stored !is null)
+				return ecrs.context.setComponent!PrattValue(store, context.entity, *stored) ? ActionStatus.ok : ActionStatus.abort;
+		}
+		return ActionStatus.abort;
+	}
+
+	static ActionStatus evalNeg(ref ecrs.context.Context store, ref const ActionContext context) @nogc nothrow {
+		foreach (child; parse.cst.childrenOf(store, context.entity)) {
+			const stored = ecrs.context.findComponent!PrattValue(store, child);
+			if (stored !is null)
+				return ecrs.context.setComponent!PrattValue(store, context.entity, PrattValue(-stored.value)) ? ActionStatus.ok : ActionStatus.abort;
+		}
+		return ActionStatus.abort;
+	}
+
+	static ActionStatus evalPow(ref ecrs.context.Context store, ref const ActionContext context) @nogc nothrow {
+		immutable pair = extractPair(store, context.entity);
+		if (!pair.ok) return ActionStatus.abort;
+		long power = 1;
+		foreach (i; 0 .. pair.right) power *= pair.left;
+		return ecrs.context.setComponent!PrattValue(store, context.entity, PrattValue(power)) ? ActionStatus.ok : ActionStatus.abort;
+	}
+
+	static ActionStatus evalMul(ref ecrs.context.Context store, ref const ActionContext context) @nogc nothrow {
+		immutable pair = extractPair(store, context.entity);
+		if (!pair.ok) return ActionStatus.abort;
+		return ecrs.context.setComponent!PrattValue(store, context.entity, PrattValue(pair.left * pair.right)) ? ActionStatus.ok : ActionStatus.abort;
+	}
+
+	static ActionStatus evalAdd(ref ecrs.context.Context store, ref const ActionContext context) @nogc nothrow {
+		immutable pair = extractPair(store, context.entity);
+		if (!pair.ok) return ActionStatus.abort;
+		return ecrs.context.setComponent!PrattValue(store, context.entity, PrattValue(pair.left + pair.right)) ? ActionStatus.ok : ActionStatus.abort;
+	}
+
+	static ActionStatus evalSub(ref ecrs.context.Context store, ref const ActionContext context) @nogc nothrow {
+		immutable pair = extractPair(store, context.entity);
+		if (!pair.ok) return ActionStatus.abort;
+		return ecrs.context.setComponent!PrattValue(store, context.entity, PrattValue(pair.left - pair.right)) ? ActionStatus.ok : ActionStatus.abort;
+	}
+
+	static immutable string prattCalcPeg =
+		"@action(pass)\nprog <- ws expr ws !.\n" ~
+		"@pratt\n@action(pass)\nexpr <- primary\n" ~
+		"  -- power:\n" ~
+		"  @action(pow)\n  | right pow <- '^'\n" ~
+		"  -- unary:\n" ~
+		"  @action(neg)\n  | prefix neg <- '-'\n" ~
+		"  -- multiplicative:\n" ~
+		"  @action(mul)\n  | left mul <- '*'\n" ~
+		"  -- additive:\n" ~
+		"  @action(add)\n  | left add <- '+'\n" ~
+		"  @action(sub)\n  | left sub <- '-'\n" ~
+		"@action(pass)\nprimary <- '(' ws expr ws ')' / num\n" ~
+		"@token\n@action(num)\nnum <- [0-9]+\n" ~
+		"@trivia\nws <- [ \\t]*\n";
+
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, prattCalcPeg);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "Pratt calculator PEG loads");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "Pratt calculator PEG compiles");
+
+	ActionRegistry registry;
+	scope(exit) free(registry);
+	assert(registerAction(registry, "pass", &forwardSingle), "register pass");
+	assert(registerAction(registry, "num", &evalNumber), "register num");
+	assert(registerAction(registry, "neg", &evalNeg), "register neg");
+	assert(registerAction(registry, "pow", &evalPow), "register pow");
+	assert(registerAction(registry, "mul", &evalMul), "register mul");
+	assert(registerAction(registry, "add", &evalAdd), "register add");
+	assert(registerAction(registry, "sub", &evalSub), "register sub");
+	auto bound = bindActions(registry, compiled);
+	scope(exit) free(bound);
+	assert(bound.ok, "all Pratt arm @action handlers bind cleanly");
+
+	static struct EvalCase {
+		string input;
+		long expected;
+	}
+	static immutable EvalCase[6] cases = [
+		EvalCase("2 + 3 * 4 ^ 2", 50),
+		EvalCase("2 ^ 3 ^ 2", 512),
+		EvalCase("10 - 3 - 2", 5),
+		EvalCase("-2 ^ 3", -8),
+		EvalCase("-2 * 3", -6),
+		EvalCase("(2 + 3) * (4 - 1)", 15),
+	];
+	foreach (entry; cases) {
+		auto parsed = parse.vm.parseDocument(compiled, entry.input);
+		scope(exit) parse.vm.free(parsed);
+		assert(parsed.ok, "Pratt calculator input parses");
+		immutable run = runBoundActions(bound, compiled, parsed.tree.store, parsed.tree.root);
+		assert(run.ok, "Pratt calculator actions succeed");
+		const resultValue = ecrs.context.findComponent!PrattValue(parsed.tree.store, parsed.tree.root);
+		assert(resultValue !is null, "root carries evaluated PrattValue");
+		assert(resultValue.value == entry.expected, "Pratt precedence and associativity evaluate to expected result");
+	}
+}

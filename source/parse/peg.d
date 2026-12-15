@@ -1,11 +1,12 @@
 /// Self-hosted PEG grammar loader built directly on `libparse`: parses `.peg` text into an ECRS CST using `parse.vm` and lowers the ECRS CST into a `parse.grammar.Grammar`.
-/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@trivia`, `@token`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`), and trailing verbatim inline `{ ... }` action blocks.
+/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@trivia`, `@token`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`, `@pratt`, `@extend(...)`), inline Pratt precedence tiers and arms, and trailing verbatim inline `{ ... }` action blocks.
 module parse.peg;
 
 static import ecrs.context;
 static import ecrs.registry;
 static import fp.dynarray;
 static import fp.string;
+static import fp.string.ascii;
 static import fp.string.utf;
 static import parse.cst;
 static import parse.grammar;
@@ -228,7 +229,12 @@ private struct MetaRuleIds {
 	parse.grammar.RuleId grammar = parse.grammar.invalidRule;
 	parse.grammar.RuleId ruleDef = parse.grammar.invalidRule;
 	parse.grammar.RuleId attribute = parse.grammar.invalidRule;
-	parse.grammar.RuleId attrArg = parse.grammar.invalidRule;
+	parse.grammar.RuleId attrArgs = parse.grammar.invalidRule;
+	parse.grammar.RuleId attrItem = parse.grammar.invalidRule;
+	parse.grammar.RuleId attrKeyValue = parse.grammar.invalidRule;
+	parse.grammar.RuleId prattItem = parse.grammar.invalidRule;
+	parse.grammar.RuleId prattTier = parse.grammar.invalidRule;
+	parse.grammar.RuleId prattArm = parse.grammar.invalidRule;
 	parse.grammar.RuleId actionBlock = parse.grammar.invalidRule;
 	parse.grammar.RuleId actionBody = parse.grammar.invalidRule;
 	parse.grammar.RuleId actionNested = parse.grammar.invalidRule;
@@ -256,7 +262,10 @@ private struct MetaRuleIds {
 	parse.grammar.RuleId ruleRef = parse.grammar.invalidRule;
 	parse.grammar.RuleId ident = parse.grammar.invalidRule;
 	parse.grammar.RuleId attrName = parse.grammar.invalidRule;
+	parse.grammar.RuleId attrKey = parse.grammar.invalidRule;
 	parse.grammar.RuleId attrValue = parse.grammar.invalidRule;
+	parse.grammar.RuleId tierName = parse.grammar.invalidRule;
+	parse.grammar.RuleId fixity = parse.grammar.invalidRule;
 	parse.grammar.RuleId labelName = parse.grammar.invalidRule;
 	parse.grammar.RuleId stringLit = parse.grammar.invalidRule;
 	parse.grammar.RuleId charClass = parse.grammar.invalidRule;
@@ -268,7 +277,12 @@ private MetaRuleIds allocateMetaRuleIds(ref parse.grammar.Grammar meta) {
 	ids.grammar = parse.grammar.addRule(meta, "Grammar");
 	ids.ruleDef = parse.grammar.addRule(meta, "RuleDef");
 	ids.attribute = parse.grammar.addRule(meta, "Attribute");
-	ids.attrArg = parse.grammar.addRule(meta, "AttrArg");
+	ids.attrArgs = parse.grammar.addRule(meta, "AttrArgs");
+	ids.attrItem = parse.grammar.addRule(meta, "AttrItem");
+	ids.attrKeyValue = parse.grammar.addRule(meta, "AttrKeyValue");
+	ids.prattItem = parse.grammar.addRule(meta, "PrattItem");
+	ids.prattTier = parse.grammar.addRule(meta, "PrattTier");
+	ids.prattArm = parse.grammar.addRule(meta, "PrattArm");
 	ids.actionBlock = parse.grammar.addRule(meta, "ActionBlock");
 	ids.actionBody = parse.grammar.addRule(meta, "ActionBody");
 	ids.actionNested = parse.grammar.addRule(meta, "ActionNested");
@@ -296,7 +310,10 @@ private MetaRuleIds allocateMetaRuleIds(ref parse.grammar.Grammar meta) {
 	ids.ruleRef = parse.grammar.addRule(meta, "RuleRef");
 	ids.ident = parse.grammar.addRule(meta, "Ident");
 	ids.attrName = parse.grammar.addRule(meta, "AttrName");
+	ids.attrKey = parse.grammar.addRule(meta, "AttrKey");
 	ids.attrValue = parse.grammar.addRule(meta, "AttrValue");
+	ids.tierName = parse.grammar.addRule(meta, "TierName");
+	ids.fixity = parse.grammar.addRule(meta, "Fixity");
 	ids.labelName = parse.grammar.addRule(meta, "LabelName");
 	ids.stringLit = parse.grammar.addRule(meta, "StringLit");
 	ids.charClass = parse.grammar.addRule(meta, "CharClass");
@@ -309,7 +326,12 @@ private MetaRuleIds resolveMetaIds(ref const parse.grammar.CompiledGrammar meta)
 	ids.grammar = parse.grammar.findCompiledRule(meta, "Grammar");
 	ids.ruleDef = parse.grammar.findCompiledRule(meta, "RuleDef");
 	ids.attribute = parse.grammar.findCompiledRule(meta, "Attribute");
-	ids.attrArg = parse.grammar.findCompiledRule(meta, "AttrArg");
+	ids.attrArgs = parse.grammar.findCompiledRule(meta, "AttrArgs");
+	ids.attrItem = parse.grammar.findCompiledRule(meta, "AttrItem");
+	ids.attrKeyValue = parse.grammar.findCompiledRule(meta, "AttrKeyValue");
+	ids.prattItem = parse.grammar.findCompiledRule(meta, "PrattItem");
+	ids.prattTier = parse.grammar.findCompiledRule(meta, "PrattTier");
+	ids.prattArm = parse.grammar.findCompiledRule(meta, "PrattArm");
 	ids.actionBlock = parse.grammar.findCompiledRule(meta, "ActionBlock");
 	ids.actionBody = parse.grammar.findCompiledRule(meta, "ActionBody");
 	ids.actionNested = parse.grammar.findCompiledRule(meta, "ActionNested");
@@ -337,7 +359,10 @@ private MetaRuleIds resolveMetaIds(ref const parse.grammar.CompiledGrammar meta)
 	ids.ruleRef = parse.grammar.findCompiledRule(meta, "RuleRef");
 	ids.ident = parse.grammar.findCompiledRule(meta, "Ident");
 	ids.attrName = parse.grammar.findCompiledRule(meta, "AttrName");
+	ids.attrKey = parse.grammar.findCompiledRule(meta, "AttrKey");
 	ids.attrValue = parse.grammar.findCompiledRule(meta, "AttrValue");
+	ids.tierName = parse.grammar.findCompiledRule(meta, "TierName");
+	ids.fixity = parse.grammar.findCompiledRule(meta, "Fixity");
 	ids.labelName = parse.grammar.findCompiledRule(meta, "LabelName");
 	ids.stringLit = parse.grammar.findCompiledRule(meta, "StringLit");
 	ids.charClass = parse.grammar.findCompiledRule(meta, "CharClass");
@@ -401,8 +426,20 @@ private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds 
 		return false;
 	parse.grammar.setRuleBody(meta, ids.ident, identExpr);
 	parse.grammar.setRuleBody(meta, ids.attrName, identExpr);
+	parse.grammar.setRuleBody(meta, ids.attrKey, identExpr);
 	parse.grammar.setRuleBody(meta, ids.attrValue, attrValueExpr);
+	parse.grammar.setRuleBody(meta, ids.tierName, identExpr);
 	parse.grammar.setRuleBody(meta, ids.labelName, identExpr);
+	immutable fixityWord = choiceOf(meta, [
+		parse.grammar.exprLiteral(meta, "postfix"),
+		parse.grammar.exprLiteral(meta, "prefix"),
+		parse.grammar.exprLiteral(meta, "nonassoc"),
+		parse.grammar.exprLiteral(meta, "right"),
+		parse.grammar.exprLiteral(meta, "left"),
+	]);
+	immutable fixityExpr = seqOf(meta, [fixityWord, parse.grammar.exprNot(meta, parse.grammar.exprCharClass(meta, identContinue[]))]);
+	if (fixityExpr == parse.grammar.invalidExpr) return false;
+	parse.grammar.setRuleBody(meta, ids.fixity, fixityExpr);
 	parse.grammar.setRuleBody(meta, ids.stringLit, stringExpr);
 	parse.grammar.setRuleBody(meta, ids.charClass, classExpr);
 	parse.grammar.setRuleBody(meta, ids.spacing, spacingExpr);
@@ -428,9 +465,9 @@ private bool defineMetaSyntaxRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 	immutable eof = parse.grammar.exprNot(meta, parse.grammar.exprAnyChar(meta));
 
 	if (!setRuleSeq(meta, ids.grammar, [ws, parse.grammar.exprOneOrMore(meta, parse.grammar.exprRuleRef(meta, ids.ruleDef)), eof])) return false;
-	if (!setRuleSeq(meta, ids.ruleDef, [parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.attribute)), parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "<-"), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.actionBlock))])) return false;
-	if (!setRuleSeq(meta, ids.attribute, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprRuleRef(meta, ids.attrName), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.attrArg)), ws])) return false;
-	if (!setRuleSeq(meta, ids.attrArg, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.attrValue), ws, parse.grammar.exprLiteral(meta, ")")])) return false;
+	if (!setRuleSeq(meta, ids.ruleDef, [parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.attribute)), parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "<-"), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.actionBlock)), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.prattItem))])) return false;
+	if (!setRuleSeq(meta, ids.attribute, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprRuleRef(meta, ids.attrName), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.attrArgs)), ws])) return false;
+	if (!defineMetaPrattRules(meta, ids, ws)) return false;
 	if (!defineMetaActionRules(meta, ids, ws)) return false;
 
 	immutable choiceTail = seqOf(meta, [parse.grammar.exprLiteral(meta, "/"), ws, parse.grammar.exprRuleRef(meta, ids.sequence)]);
@@ -442,9 +479,34 @@ private bool defineMetaSyntaxRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 	parse.grammar.setRuleBody(meta, ids.sequence, seqBody);
 
 	immutable headerRule = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "<-")]);
-	if (!setRuleChoice(meta, ids.ruleHeader, [parse.grammar.exprLiteral(meta, "@"), headerRule])) return false;
+	if (!setRuleChoice(meta, ids.ruleHeader, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprLiteral(meta, "--"), parse.grammar.exprLiteral(meta, "|"), headerRule])) return false;
 
 	return defineMetaExpressionRules(meta, ids, ws);
+}
+
+private bool defineMetaPrattRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
+	immutable argTail = seqOf(meta, [parse.grammar.exprLiteral(meta, ","), ws, parse.grammar.exprRuleRef(meta, ids.attrItem)]);
+	if (!setRuleSeq(meta, ids.attrArgs, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.attrItem), parse.grammar.exprZeroOrMore(meta, argTail), parse.grammar.exprLiteral(meta, ")")])) return false;
+	immutable plainArg = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.attrValue), ws]);
+	if (!setRuleChoice(meta, ids.attrItem, [parse.grammar.exprRuleRef(meta, ids.attrKeyValue), plainArg])) return false;
+	if (!setRuleSeq(meta, ids.attrKeyValue, [parse.grammar.exprRuleRef(meta, ids.attrKey), ws, parse.grammar.exprLiteral(meta, ":"), ws, parse.grammar.exprRuleRef(meta, ids.attrValue), ws])) return false;
+
+	if (!setRuleChoice(meta, ids.prattItem, [parse.grammar.exprRuleRef(meta, ids.prattTier), parse.grammar.exprRuleRef(meta, ids.prattArm)])) return false;
+	immutable tierLabel = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.tierName), ws, parse.grammar.exprLiteral(meta, ":"), ws]);
+	if (!setRuleSeq(meta, ids.prattTier, [parse.grammar.exprLiteral(meta, "--"), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprLiteral(meta, "-")), ws, parse.grammar.exprOptional(meta, tierLabel)])) return false;
+	return setRuleSeq(meta, ids.prattArm, [
+		parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.attribute)),
+		parse.grammar.exprLiteral(meta, "|"),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.fixity),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.ident),
+		ws,
+		parse.grammar.exprLiteral(meta, "<-"),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.choice),
+		parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.actionBlock)),
+	]);
 }
 
 private bool defineMetaExpressionRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
@@ -506,7 +568,7 @@ private bool defineMetaActionRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 private void configureMetaAnnotations(ref parse.grammar.Grammar meta, MetaRuleIds ids) {
 	parse.grammar.setRuleTopLevel(meta, ids.ruleDef, parse.grammar.TopLevelPolicy.topLevelItem);
 	parse.grammar.setRuleRole(meta, ids.ruleDef, parse.grammar.RuleRole.symbol);
-	parse.grammar.setRuleDelimiter(meta, ids.attrArg, parse.grammar.DelimiterKind.parens);
+	parse.grammar.setRuleDelimiter(meta, ids.attrArgs, parse.grammar.DelimiterKind.parens);
 	parse.grammar.setRuleDelimiter(meta, ids.actionBlock, parse.grammar.DelimiterKind.braces);
 	parse.grammar.setRuleDelimiter(meta, ids.actionNested, parse.grammar.DelimiterKind.braces);
 	parse.grammar.setRuleRole(meta, ids.actionComment, parse.grammar.RuleRole.trivia);
@@ -519,8 +581,14 @@ private void configureMetaAnnotations(ref parse.grammar.Grammar meta, MetaRuleId
 	parse.grammar.setRuleSemantic(meta, ids.ident, parse.grammar.SemanticKind.identifier);
 	parse.grammar.setRuleRole(meta, ids.attrName, parse.grammar.RuleRole.token);
 	parse.grammar.setRuleSemantic(meta, ids.attrName, parse.grammar.SemanticKind.keyword);
+	parse.grammar.setRuleRole(meta, ids.attrKey, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.attrKey, parse.grammar.SemanticKind.identifier);
 	parse.grammar.setRuleRole(meta, ids.attrValue, parse.grammar.RuleRole.token);
 	parse.grammar.setRuleSemantic(meta, ids.attrValue, parse.grammar.SemanticKind.identifier);
+	parse.grammar.setRuleRole(meta, ids.tierName, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.tierName, parse.grammar.SemanticKind.identifier);
+	parse.grammar.setRuleRole(meta, ids.fixity, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.fixity, parse.grammar.SemanticKind.keyword);
 	parse.grammar.setRuleRole(meta, ids.labelName, parse.grammar.RuleRole.token);
 	parse.grammar.setRuleRole(meta, ids.stringLit, parse.grammar.RuleRole.token);
 	parse.grammar.setRuleSemantic(meta, ids.stringLit, parse.grammar.SemanticKind.string_);
@@ -544,15 +612,28 @@ private struct LowerContext {
 
 private struct RuleAttributes {
 	const(char)[] actionName = null;
+	const(char)[] prattTriviaRuleName = null;
+	const(char)[] extendTargetRule = null;
+	const(char)[] extendAnchorName = null;
 	parse.grammar.RuleRole role = parse.grammar.RuleRole.syntax;
 	parse.grammar.SemanticKind semanticKind = parse.grammar.SemanticKind.none;
 	parse.grammar.DelimiterKind delimiter = parse.grammar.DelimiterKind.none;
 	parse.grammar.TopLevelPolicy topLevel = parse.grammar.TopLevelPolicy.normal;
+	parse.grammar.PrattTriviaMode prattTriviaMode = parse.grammar.PrattTriviaMode.useGrammarTrivia;
+	parse.grammar.OperatorKind extendFixity = parse.grammar.OperatorKind.infixLeft;
+	parse.grammar.PrattAnchorKind extendAnchor = parse.grammar.PrattAnchorKind.top;
 	bool hasRole = false;
 	bool hasSemantic = false;
 	bool hasDelimiter = false;
 	bool hasTopLevel = false;
 	bool hasAction = false;
+	bool hasPratt = false;
+	bool hasExtend = false;
+}
+
+private struct AttrArgument {
+	const(char)[] key = null;
+	const(char)[] value = null;
 }
 
 private void setLoadError(ref PegLoadResult result, size_t offset, const(char)[] message) {
@@ -629,22 +710,111 @@ private bool applyZeroArgAttribute(const(char)[] tag, ref RuleAttributes attribu
 	return true;
 }
 
+private bool parseFixityName(const(char)[] value, ref parse.grammar.OperatorKind fixity) {
+	if (value == "prefix") fixity = parse.grammar.OperatorKind.prefix;
+	else if (value == "postfix") fixity = parse.grammar.OperatorKind.postfix;
+	else if (value == "left") fixity = parse.grammar.OperatorKind.infixLeft;
+	else if (value == "right") fixity = parse.grammar.OperatorKind.infixRight;
+	else if (value == "nonassoc") fixity = parse.grammar.OperatorKind.infixNonAssoc;
+	else return false;
+	return true;
+}
+
+private bool isAsciiWordLiteral(const(char)[] text) {
+	if (text.length == 0) return false;
+	foreach (byteValue; text) {
+		if (!fp.string.ascii.isLetter(byteValue) && byteValue != '_') return false;
+	}
+	return true;
+}
+
+private bool collectAttrArgs(ref LowerContext lower, ecrs.registry.EntityId argsEntity, ref AttrArgument[4] items, ref size_t count) @trusted {
+	foreach (child; parse.cst.childrenOf(*lower.store, argsEntity)) {
+		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.attrItem) continue;
+		if (count >= items.length) return false;
+		AttrArgument item;
+		immutable pairNode = findChildByRule(*lower.store, child, lower.ids.attrKeyValue);
+		if (pairNode != ecrs.registry.invalidEntity) {
+			immutable keyNode = findChildByRule(*lower.store, pairNode, lower.ids.attrKey);
+			immutable valNode = findChildByRule(*lower.store, pairNode, lower.ids.attrValue);
+			if (keyNode != ecrs.registry.invalidEntity) item.key = parse.cst.textOf(*lower.store, lower.root, keyNode);
+			if (valNode != ecrs.registry.invalidEntity) item.value = parse.cst.textOf(*lower.store, lower.root, valNode);
+		} else {
+			immutable valNode = findChildByRule(*lower.store, child, lower.ids.attrValue);
+			if (valNode != ecrs.registry.invalidEntity) item.value = parse.cst.textOf(*lower.store, lower.root, valNode);
+		}
+		items[count++] = item;
+	}
+	return true;
+}
+
+private bool applyPrattAttribute(ref LowerContext lower, size_t offset, const(AttrArgument)[] arguments, ref RuleAttributes attributes, ref PegLoadResult result) {
+	if (arguments.length == 0) {
+		attributes.hasPratt = true;
+		attributes.prattTriviaMode = parse.grammar.PrattTriviaMode.useGrammarTrivia;
+		attributes.prattTriviaRuleName = null;
+		return true;
+	}
+	if (arguments.length == 1 && arguments[0].key.length == 0 && arguments[0].value.length > 0) {
+		attributes.hasPratt = true;
+		attributes.prattTriviaMode = parse.grammar.PrattTriviaMode.explicit;
+		attributes.prattTriviaRuleName = arguments[0].value == "none" ? null : arguments[0].value;
+		return true;
+	}
+	failLower(lower, result, offset, "expected `@pratt`, `@pratt(triviaRule)`, or `@pratt(none)`");
+	return false;
+}
+
+private bool applyExtendAttribute(ref LowerContext lower, size_t offset, const(AttrArgument)[] arguments, ref RuleAttributes attributes, ref PegLoadResult result) {
+	if (arguments.length != 3 || arguments[0].key.length > 0 || arguments[1].key.length > 0) {
+		failLower(lower, result, offset, "expected `@extend(targetRule, fixity, anchor)`");
+		return false;
+	}
+	if (!parseFixityName(arguments[1].value, attributes.extendFixity)) {
+		failLower(lower, result, offset, "expected fixity (`left`, `right`, `nonassoc`, `prefix`, or `postfix`) in `@extend`");
+		return false;
+	}
+	if (arguments[2].key.length == 0) {
+		if (arguments[2].value == "top") attributes.extendAnchor = parse.grammar.PrattAnchorKind.top;
+		else if (arguments[2].value == "bottom") attributes.extendAnchor = parse.grammar.PrattAnchorKind.bottom;
+		else {
+			failLower(lower, result, offset, "expected `top`, `bottom`, `same: target`, `above: target`, or `below: target` in `@extend`");
+			return false;
+		}
+		attributes.extendAnchorName = null;
+	} else {
+		if (arguments[2].key == "same") attributes.extendAnchor = parse.grammar.PrattAnchorKind.sameAs;
+		else if (arguments[2].key == "above") attributes.extendAnchor = parse.grammar.PrattAnchorKind.above;
+		else if (arguments[2].key == "below") attributes.extendAnchor = parse.grammar.PrattAnchorKind.below;
+		else {
+			failLower(lower, result, offset, "expected `same:`, `above:`, or `below:` anchor key in `@extend`");
+			return false;
+		}
+		attributes.extendAnchorName = arguments[2].value;
+	}
+	attributes.extendTargetRule = arguments[0].value;
+	attributes.hasExtend = true;
+	return true;
+}
+
 private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrEntity, ref RuleAttributes attributes, ref PegLoadResult result) @trusted {
 	const(char)[] tag = null;
-	const(char)[] argument = null;
+	AttrArgument[4] arguments;
+	size_t argCount = 0;
+	immutable offset = parse.cst.spanOf(*lower.store, attrEntity).startByte;
 	foreach (child; parse.cst.childrenOf(*lower.store, attrEntity)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
 		if (childRule == lower.ids.attrName) {
 			tag = parse.cst.textOf(*lower.store, lower.root, child);
-		} else if (childRule == lower.ids.attrArg) {
-			immutable valueEntity = findChildByRule(*lower.store, child, lower.ids.attrValue);
-			if (valueEntity != ecrs.registry.invalidEntity)
-				argument = parse.cst.textOf(*lower.store, lower.root, valueEntity);
+		} else if (childRule == lower.ids.attrArgs) {
+			if (!collectAttrArgs(lower, child, arguments, argCount)) {
+				failLower(lower, result, offset, "too many arguments in rule annotation");
+				return false;
+			}
 		}
 	}
-	immutable offset = parse.cst.spanOf(*lower.store, attrEntity).startByte;
 	if (tag == "semantic") {
-		if (argument.length == 0 || !parseSemanticKindName(argument, attributes.semanticKind)) {
+		if (argCount != 1 || arguments[0].key.length > 0 || !parseSemanticKindName(arguments[0].value, attributes.semanticKind)) {
 			failLower(lower, result, offset, "expected valid `@semantic(kind)` annotation argument");
 			return false;
 		}
@@ -652,15 +822,17 @@ private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrE
 		return true;
 	}
 	if (tag == "action") {
-		if (argument.length == 0) {
+		if (argCount != 1 || arguments[0].key.length > 0 || arguments[0].value.length == 0) {
 			failLower(lower, result, offset, "expected `@action(name)` annotation argument");
 			return false;
 		}
-		attributes.actionName = argument;
+		attributes.actionName = arguments[0].value;
 		attributes.hasAction = true;
 		return true;
 	}
-	if (argument.length > 0) {
+	if (tag == "pratt") return applyPrattAttribute(lower, offset, arguments[0 .. argCount], attributes, result);
+	if (tag == "extend") return applyExtendAttribute(lower, offset, arguments[0 .. argCount], attributes, result);
+	if (argCount > 0) {
 		failLower(lower, result, offset, "unexpected argument on zero-argument rule annotation");
 		return false;
 	}
@@ -671,35 +843,12 @@ private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrE
 	return true;
 }
 
-private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
-	RuleAttributes attributes;
-	const(char)[] ruleName = null;
-	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
-	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
-	foreach (child; parse.cst.childrenOf(*lower.store, entity)) {
-		immutable ruleId = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
-		if (ruleId == lower.ids.attribute) {
-			if (!applyAttribute(lower, child, attributes, result)) return false;
-		} else if (ruleId == lower.ids.ident) {
-			ruleName = parse.cst.textOf(*lower.store, lower.root, child);
-		} else if (ruleId == lower.ids.choice) {
-			choiceEntity = child;
-		} else if (ruleId == lower.ids.actionBlock) {
-			actionBlockEntity = child;
-		}
+private bool applyRuleMetadata(ref LowerContext lower, parse.grammar.RuleId ruleId, ref const RuleAttributes attributes, ecrs.registry.EntityId entity, ecrs.registry.EntityId actionBlockEntity, ref PegLoadResult result) @trusted {
+	if (attributes.hasRole) {
+		parse.grammar.setRuleRole(*lower.target, ruleId, attributes.role);
+		if (attributes.role == parse.grammar.RuleRole.trivia && lower.target.triviaRule == parse.grammar.invalidRule)
+			parse.grammar.setTriviaRule(*lower.target, ruleId);
 	}
-	if (ruleName.length == 0 || choiceEntity == ecrs.registry.invalidEntity) {
-		failLower(lower, result, parse.cst.spanOf(*lower.store, entity).startByte, "malformed rule definition");
-		return false;
-	}
-	immutable ruleId = parse.grammar.addRule(*lower.target, ruleName);
-	if (ruleId == parse.grammar.invalidRule) {
-		failLower(lower, result, parse.cst.spanOf(*lower.store, entity).startByte, "allocation refused while creating rule");
-		return false;
-	}
-	if (lower.target.startRule == parse.grammar.invalidRule)
-		parse.grammar.setStartRule(*lower.target, ruleId);
-	if (attributes.hasRole) parse.grammar.setRuleRole(*lower.target, ruleId, attributes.role);
 	if (attributes.hasSemantic) parse.grammar.setRuleSemantic(*lower.target, ruleId, attributes.semanticKind);
 	if (attributes.hasDelimiter) parse.grammar.setRuleDelimiter(*lower.target, ruleId, attributes.delimiter);
 	if (attributes.hasTopLevel) parse.grammar.setRuleTopLevel(*lower.target, ruleId, attributes.topLevel);
@@ -716,10 +865,192 @@ private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity,
 			return false;
 		}
 	}
+	return true;
+}
+
+private bool registerPrattOpFromExpr(ref LowerContext lower, parse.grammar.RuleId targetRule, parse.grammar.RuleId resultRuleId, parse.grammar.ExprId opExpr, parse.grammar.OperatorKind fixity, parse.grammar.PrattAnchorKind anchor, uint tierIndex, const(char)[] anchorName, size_t offset, ref PegLoadResult result) @trusted {
+	const node = lower.target.expressions[opExpr];
+	bool added = false;
+	if (node.kind == parse.grammar.ExprKind.literal) {
+		const litText = fp.string.slice(lower.target.literals[node.first]);
+		immutable boundary = isAsciiWordLiteral(litText) ? parse.grammar.WordBoundaryMode.requireBoundary : parse.grammar.WordBoundaryMode.none;
+		added = parse.grammar.addPrattRuleLiteralOp(*lower.target, targetRule, litText, fixity, resultRuleId, anchor, tierIndex, anchorName, boundary);
+	} else {
+		added = parse.grammar.addPrattRuleExprOp(*lower.target, targetRule, opExpr, fixity, resultRuleId, anchor, tierIndex, anchorName);
+	}
+	if (!added) failLower(lower, result, offset, "allocation refused while registering Pratt operator");
+	return added;
+}
+
+private parse.grammar.RuleId resolvePrattAtomRule(ref LowerContext lower, const(char)[] ruleName, parse.grammar.ExprId atomExpr, size_t offset, ref PegLoadResult result) @trusted {
+	if (lower.target.expressions[atomExpr].kind == parse.grammar.ExprKind.ruleRef)
+		return lower.target.expressions[atomExpr].first;
+	fp.string.String synthName;
+	scope(exit) fp.string.free(synthName);
+	if (!fp.string.append(synthName, ruleName) || !fp.string.append(synthName, "__atom")) {
+		failLower(lower, result, offset, "allocation refused while creating synthetic Pratt atom rule");
+		return parse.grammar.invalidRule;
+	}
+	immutable atomRule = parse.grammar.addRule(*lower.target, fp.string.slice(synthName));
+	if (atomRule == parse.grammar.invalidRule) {
+		failLower(lower, result, offset, "allocation refused while creating synthetic Pratt atom rule");
+		return parse.grammar.invalidRule;
+	}
+	parse.grammar.setRuleBody(*lower.target, atomRule, atomExpr);
+	return atomRule;
+}
+
+private bool lowerPrattArm(ref LowerContext lower, parse.grammar.RuleId ownerRule, parse.grammar.PrattId prattId, ecrs.registry.EntityId armEntity, ref uint currentTier, ref PegLoadResult result) @trusted {
+	RuleAttributes armAttrs;
+	const(char)[] armName = null;
+	const(char)[] fixityText = null;
+	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
+	immutable offset = parse.cst.spanOf(*lower.store, armEntity).startByte;
+	foreach (child; parse.cst.childrenOf(*lower.store, armEntity)) {
+		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
+		if (childRule == lower.ids.attribute) {
+			if (!applyAttribute(lower, child, armAttrs, result)) return false;
+		} else if (childRule == lower.ids.fixity) {
+			fixityText = parse.cst.textOf(*lower.store, lower.root, child);
+		} else if (childRule == lower.ids.ident) {
+			armName = parse.cst.textOf(*lower.store, lower.root, child);
+		} else if (childRule == lower.ids.choice) {
+			choiceEntity = child;
+		} else if (childRule == lower.ids.actionBlock) {
+			actionBlockEntity = child;
+		}
+	}
+	if (armAttrs.hasPratt || armAttrs.hasExtend) {
+		failLower(lower, result, offset, "`@pratt` and `@extend` cannot be applied to an inline Pratt arm");
+		return false;
+	}
+	parse.grammar.OperatorKind fixity = parse.grammar.OperatorKind.infixLeft;
+	if (armName.length == 0 || choiceEntity == ecrs.registry.invalidEntity || !parseFixityName(fixityText, fixity)) {
+		failLower(lower, result, offset, "malformed Pratt operator arm");
+		return false;
+	}
+	if (currentTier == uint.max) {
+		currentTier = parse.grammar.addPrattTier(*lower.target, prattId, null);
+		if (currentTier == uint.max) {
+			failLower(lower, result, offset, "allocation refused while creating implicit Pratt tier");
+			return false;
+		}
+	}
+	immutable armRuleId = parse.grammar.addRule(*lower.target, armName);
+	if (armRuleId == parse.grammar.invalidRule) {
+		failLower(lower, result, offset, "allocation refused while creating Pratt arm rule");
+		return false;
+	}
+	if (!applyRuleMetadata(lower, armRuleId, armAttrs, armEntity, actionBlockEntity, result)) return false;
+	immutable opExpr = lowerChoice(lower, choiceEntity, result, 0);
+	if (lower.failed || opExpr == parse.grammar.invalidExpr) return false;
+	parse.grammar.setRuleBody(*lower.target, armRuleId, opExpr);
+	return registerPrattOpFromExpr(lower, ownerRule, armRuleId, opExpr, fixity, parse.grammar.PrattAnchorKind.inlineTier, currentTier, null, offset, result);
+}
+
+private bool lowerPrattRule(ref LowerContext lower, parse.grammar.RuleId ruleId, const(char)[] ruleName, ref const RuleAttributes attributes, ecrs.registry.EntityId ruleEntity, parse.grammar.ExprId atomExpr, ref PegLoadResult result) @trusted {
+	immutable offset = parse.cst.spanOf(*lower.store, ruleEntity).startByte;
+	immutable atomRule = resolvePrattAtomRule(lower, ruleName, atomExpr, offset, result);
+	if (atomRule == parse.grammar.invalidRule) return false;
+	parse.grammar.RuleId triviaRule = parse.grammar.invalidRule;
+	if (attributes.prattTriviaMode == parse.grammar.PrattTriviaMode.explicit && attributes.prattTriviaRuleName.length > 0) {
+		triviaRule = parse.grammar.addRule(*lower.target, attributes.prattTriviaRuleName);
+		if (triviaRule == parse.grammar.invalidRule) {
+			failLower(lower, result, offset, "allocation refused while resolving Pratt trivia rule");
+			return false;
+		}
+	}
+	immutable prattId = parse.grammar.addPrattSpec(*lower.target, atomRule, triviaRule, ruleId, attributes.prattTriviaMode);
+	if (prattId == parse.grammar.invalidPratt) {
+		failLower(lower, result, offset, "allocation refused while creating Pratt specification");
+		return false;
+	}
+	immutable prattExpr = parse.grammar.exprPratt(*lower.target, prattId);
+	if (prattExpr == parse.grammar.invalidExpr) {
+		failLower(lower, result, offset, "allocation refused while creating Pratt expression");
+		return false;
+	}
+	parse.grammar.setRuleBody(*lower.target, ruleId, prattExpr);
+
+	uint currentTier = uint.max;
+	foreach (child; parse.cst.childrenOf(*lower.store, ruleEntity)) {
+		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.prattItem) continue;
+		immutable tierEntity = findChildByRule(*lower.store, child, lower.ids.prattTier);
+		if (tierEntity != ecrs.registry.invalidEntity) {
+			immutable nameEntity = findChildByRule(*lower.store, tierEntity, lower.ids.tierName);
+			const tierNameText = nameEntity != ecrs.registry.invalidEntity ? parse.cst.textOf(*lower.store, lower.root, nameEntity) : null;
+			currentTier = parse.grammar.addPrattTier(*lower.target, prattId, tierNameText);
+			if (currentTier == uint.max) {
+				failLower(lower, result, parse.cst.spanOf(*lower.store, tierEntity).startByte, "allocation refused while adding Pratt tier");
+				return false;
+			}
+			continue;
+		}
+		immutable armEntity = findChildByRule(*lower.store, child, lower.ids.prattArm);
+		if (armEntity != ecrs.registry.invalidEntity) {
+			if (!lowerPrattArm(lower, ruleId, prattId, armEntity, currentTier, result)) return false;
+		}
+	}
+	return true;
+}
+
+private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
+	RuleAttributes attributes;
+	const(char)[] ruleName = null;
+	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
+	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
+	bool hasPrattItems = false;
+	immutable offset = parse.cst.spanOf(*lower.store, entity).startByte;
+	foreach (child; parse.cst.childrenOf(*lower.store, entity)) {
+		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
+		if (childRule == lower.ids.attribute) {
+			if (!applyAttribute(lower, child, attributes, result)) return false;
+		} else if (childRule == lower.ids.ident) {
+			ruleName = parse.cst.textOf(*lower.store, lower.root, child);
+		} else if (childRule == lower.ids.choice) {
+			choiceEntity = child;
+		} else if (childRule == lower.ids.actionBlock) {
+			actionBlockEntity = child;
+		} else if (childRule == lower.ids.prattItem) {
+			hasPrattItems = true;
+		}
+	}
+	if (ruleName.length == 0 || choiceEntity == ecrs.registry.invalidEntity) {
+		failLower(lower, result, offset, "malformed rule definition");
+		return false;
+	}
+	if (attributes.hasPratt && attributes.hasExtend) {
+		failLower(lower, result, offset, "`@pratt` and `@extend` cannot be combined on the same rule");
+		return false;
+	}
+	if (hasPrattItems && !attributes.hasPratt) {
+		failLower(lower, result, offset, "Pratt operator arms require `@pratt` annotation on the rule");
+		return false;
+	}
+	immutable ruleId = parse.grammar.addRule(*lower.target, ruleName);
+	if (ruleId == parse.grammar.invalidRule) {
+		failLower(lower, result, offset, "allocation refused while creating rule");
+		return false;
+	}
+	if (lower.target.startRule == parse.grammar.invalidRule)
+		parse.grammar.setStartRule(*lower.target, ruleId);
+	if (!applyRuleMetadata(lower, ruleId, attributes, entity, actionBlockEntity, result)) return false;
 
 	immutable bodyExpr = lowerChoice(lower, choiceEntity, result, 0);
 	if (lower.failed || bodyExpr == parse.grammar.invalidExpr) return false;
+	if (attributes.hasPratt)
+		return lowerPrattRule(lower, ruleId, ruleName, attributes, entity, bodyExpr, result);
+
 	parse.grammar.setRuleBody(*lower.target, ruleId, bodyExpr);
+	if (attributes.hasExtend) {
+		immutable targetRule = parse.grammar.addRule(*lower.target, attributes.extendTargetRule);
+		if (targetRule == parse.grammar.invalidRule) {
+			failLower(lower, result, offset, "allocation refused while resolving `@extend` target rule");
+			return false;
+		}
+		return registerPrattOpFromExpr(lower, targetRule, ruleId, bodyExpr, attributes.extendFixity, attributes.extendAnchor, uint.max, attributes.extendAnchorName, offset, result);
+	}
 	return true;
 }
 
@@ -1158,7 +1489,7 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 	auto stage1Loaded = parsePegInto(stage1Grammar, pegGrammarText);
 	scope(exit) free(stage1Loaded);
 	assert(stage1Loaded.ok, "Stage 0 parses peg.peg cleanly");
-	assert(stage1Loaded.rulesLoaded == 36, "peg.peg defines all 36 meta-grammar rules");
+	assert(stage1Loaded.rulesLoaded == 44, "peg.peg defines all 44 meta-grammar rules");
 	immutable stage1Ident = parse.grammar.findRule(stage1Grammar, "Ident");
 	assert(stage1Grammar.rules[stage1Ident].semanticKind == parse.grammar.SemanticKind.identifier, "Stage 1 preserves @semantic(identifier) from peg.peg");
 	auto stage1Compiled = parse.grammar.compileGrammar(stage1Grammar);
@@ -1213,7 +1544,7 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 
 @system unittest {
 	// Malformed PEG grammars and invalid annotations report clean errors without crashing.
-	static immutable string[9] badInputs = [
+	static immutable string[14] badInputs = [
 		"rule <- 'unterminated",
 		"rule <- [z-a]",
 		"rule <- ( 'a'",
@@ -1223,6 +1554,11 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 		"@action\nrule <- 'a'\n",
 		"rule <- 'a' { unclosed\n",
 		"@token(extra)\nrule <- 'a'\n",
+		"expr <- 'a'\n| left add <- '+'\n",
+		"@pratt(a, b)\nexpr <- 'a'\n",
+		"@pratt\n@extend(expr, left, top)\nexpr <- 'a'\n",
+		"@extend(expr, sideways, top)\nadd <- '+'\n",
+		"@extend(expr, left, near: mul)\nadd <- '+'\n",
 	];
 	foreach (bad; badInputs) {
 		parse.grammar.Grammar grammar;
@@ -1232,4 +1568,131 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, ecrs.registr
 		assert(!loaded.ok, "malformed PEG source is rejected");
 		assert(fp.string.size(loaded.errorMessage) > 0, "malformed PEG reports an error message");
 	}
+}
+
+@system unittest {
+	// Embedded `@pratt` tiers, cross-file `@extend`, `nonassoc` rejection, keyword word boundaries, longest-literal-first matching, and `@pratt(none)`.
+	static immutable string basePeg =
+		"prog <- ws expr ws !.\n" ~
+		"@pratt\n" ~
+		"expr <- primary\n" ~
+		"  -- power:\n" ~
+		"  | right pow <- '^'\n" ~
+		"  -- unary:\n" ~
+		"  | prefix neg <- '-'\n" ~
+		"  | prefix logicalNot <- 'not'\n" ~
+		"  -- multiplicative:\n" ~
+		"  | left mul <- '*'\n" ~
+		"  -- additive:\n" ~
+		"  | left add <- '+'\n" ~
+		"  -- comparison:\n" ~
+		"  | nonassoc eq <- '=='\n" ~
+		"  | nonassoc lt <- '<'\n" ~
+		"  -- assign:\n" ~
+		"  | right assign <- '='\n" ~
+		"  | right addAssign <- '+='\n" ~
+		"primary <- '(' ws expr ws ')' / num / ident\n" ~
+		"@token\nnum <- [0-9]+\n" ~
+		"@token\nident <- [a-zA-Z_][a-zA-Z0-9_]*\n" ~
+		"@trivia\nws <- [ \\t]*\n";
+
+	static immutable string extPeg =
+		"@extend(expr, postfix, top)\n" ~
+		"bang <- '!'\n" ~
+		"@extend(expr, left, below: multiplicative)\n" ~
+		"pipe <- '|>'\n" ~
+		"@extend(expr, left, above: pipe)\n" ~
+		"backtickOp <- '`' ws ident ws '`'\n" ~
+		"@extend(expr, left, same: add)\n" ~
+		"concat <- '++'\n" ~
+		"@extend(expr, right, bottom)\n" ~
+		"seqAssign <- ':='\n";
+
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto baseLoaded = parsePegInto(grammar, basePeg);
+	scope(exit) free(baseLoaded);
+	assert(baseLoaded.ok, "base Pratt PEG loads cleanly");
+	auto extLoaded = parsePegInto(grammar, extPeg);
+	scope(exit) free(extLoaded);
+	assert(extLoaded.ok, "extension @extend PEG loads cleanly");
+
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "combined @pratt + @extend grammar compiles cleanly");
+
+	const exprRuleId = parse.grammar.findCompiledRule(compiled, "expr");
+	// Longest-literal-first prevents `+` from splitting `+=` inside tighter `==` RHS.
+	auto prefixCase = parse.vm.parseDocument(compiled, "a == b += c");
+	scope(exit) parse.vm.free(prefixCase);
+	assert(prefixCase.ok, "a == b += c parses cleanly without splitting +=");
+	const exprEntity = findChildByRule(prefixCase.tree.store, prefixCase.tree.root, exprRuleId);
+	assert(exprEntity != ecrs.registry.invalidEntity, "located expr CST node");
+	const outerOp = parse.cst.childrenOf(prefixCase.tree.store, exprEntity)[0];
+	assert(parse.cst.syntaxNodeOf(prefixCase.tree.store, outerOp).ruleId == parse.grammar.findCompiledRule(compiled, "addAssign"), "outer node of `a == b += c` is addAssign");
+
+	// Auto word-boundary on `'not'`: `not x` is prefix logicalNot, while `nothing` is a plain identifier.
+	auto wordCase = parse.vm.parseDocument(compiled, "not nothing");
+	scope(exit) parse.vm.free(wordCase);
+	assert(wordCase.ok, "`not nothing` parses cleanly with keyword boundary");
+	const wordExpr = findChildByRule(wordCase.tree.store, wordCase.tree.root, exprRuleId);
+	assert(wordExpr != ecrs.registry.invalidEntity, "located expr CST node for word boundary test");
+	const notNode = parse.cst.childrenOf(wordCase.tree.store, wordExpr)[0];
+	assert(parse.cst.syntaxNodeOf(wordCase.tree.store, notNode).ruleId == parse.grammar.findCompiledRule(compiled, "logicalNot"), "`not` parses as logicalNot prefix");
+
+	// Non-associative comparison allows `1 < 2 + 3` and `(1 < 2) < 3`, rejects `1 < 2 < 3` and `1 < 2 == 3`.
+	auto validCmp = parse.vm.parseDocument(compiled, "1 < 2 + 3");
+	scope(exit) parse.vm.free(validCmp);
+	assert(validCmp.ok, "1 < 2 + 3 parses cleanly");
+	auto parenCmp = parse.vm.parseDocument(compiled, "(1 < 2) < 3");
+	scope(exit) parse.vm.free(parenCmp);
+	assert(parenCmp.ok, "(1 < 2) < 3 parses cleanly");
+	auto badChain = parse.vm.parseDocument(compiled, "1 < 2 < 3");
+	scope(exit) parse.vm.free(badChain);
+	assert(!badChain.ok, "chained nonassoc `1 < 2 < 3` is rejected");
+	auto badMixed = parse.vm.parseDocument(compiled, "1 < 2 == 3");
+	scope(exit) parse.vm.free(badMixed);
+	assert(!badMixed.ok, "same-tier nonassoc `1 < 2 == 3` is rejected");
+
+	// Cross-file extensions (`bang`, `backtickOp`, `pipe`, `concat`, `seqAssign`) round-trip losslessly and nest at their anchored tiers.
+	static immutable string extInput = "x := a! + b `op` c |> f * d ++ e";
+	auto extParsed = parse.vm.parseDocument(compiled, extInput);
+	scope(exit) parse.vm.free(extParsed);
+	assert(extParsed.ok, "cross-file @extend expression parses cleanly");
+	auto printed = parse.cst.printLossless(extParsed.tree.store, extParsed.tree.root);
+	assert(!printed.isNull, "extended Pratt CST prints");
+	scope(exit) fp.string.free(printed.get);
+	assert(fp.string.equal(printed.get, extInput), "extended Pratt CST round-trips verbatim");
+	const extRoot = findChildByRule(extParsed.tree.store, extParsed.tree.root, exprRuleId);
+	assert(extRoot != ecrs.registry.invalidEntity, "located expr CST node for extended input");
+	const extTop = parse.cst.childrenOf(extParsed.tree.store, extRoot)[0];
+	assert(parse.cst.syntaxNodeOf(extParsed.tree.store, extTop).ruleId == parse.grammar.findCompiledRule(compiled, "seqAssign"), "bottom @extend `seqAssign` is outermost node");
+
+	// `@pratt(none)` explicitly disables trivia skipping, and compound atom expression synthesizes an atom rule.
+	parse.grammar.Grammar noTriviaGrammar;
+	scope(exit) parse.grammar.free(noTriviaGrammar);
+	auto noTriviaLoaded = parsePegInto(noTriviaGrammar, "prog <- expr !.\n@pratt(none)\nexpr <- '(' expr ')' / [0-9]+\n  | left add <- '+'\n@trivia\nws <- ' '*\n");
+	scope(exit) free(noTriviaLoaded);
+	assert(noTriviaLoaded.ok, "@pratt(none) with compound atom loads cleanly");
+	auto noTriviaCompiled = parse.grammar.compileGrammar(noTriviaGrammar);
+	scope(exit) parse.grammar.free(noTriviaCompiled);
+	assert(noTriviaCompiled.ok, "@pratt(none) grammar compiles");
+	auto tightOk = parse.vm.parseDocument(noTriviaCompiled, "1+(2+3)");
+	scope(exit) parse.vm.free(tightOk);
+	assert(tightOk.ok, "tight expression without spaces parses under @pratt(none)");
+	auto spacedFail = parse.vm.parseDocument(noTriviaCompiled, "1 + 2");
+	scope(exit) parse.vm.free(spacedFail);
+	assert(!spacedFail.ok, "spaces rejected under @pratt(none)");
+
+	// Invalid @extend target rule or unknown anchor fails cleanly at compileGrammar time with `WarningKind.invalidPratt`.
+	parse.grammar.Grammar badAnchorGrammar;
+	scope(exit) parse.grammar.free(badAnchorGrammar);
+	auto badAnchorLoaded = parsePegInto(badAnchorGrammar, "@pratt\nexpr <- '1'\n  | left add <- '+'\n@extend(expr, left, below: missingTier)\nsub <- '-'\n");
+	scope(exit) free(badAnchorLoaded);
+	assert(badAnchorLoaded.ok, "syntactically valid @extend loads before compile-time anchor check");
+	auto badAnchorCompiled = parse.grammar.compileGrammar(badAnchorGrammar);
+	scope(exit) parse.grammar.free(badAnchorCompiled);
+	assert(!badAnchorCompiled.ok, "unknown @extend anchor fails compileGrammar");
+	assert(fp.dynarray.size(badAnchorCompiled.warnings) > 0, "compileGrammar reports invalidPratt diagnostic");
+	assert(badAnchorCompiled.warnings[0].kind == parse.grammar.WarningKind.invalidPratt, "warning kind is invalidPratt");
 }

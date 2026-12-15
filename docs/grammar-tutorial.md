@@ -84,6 +84,8 @@ You can place `@` annotations immediately above any rule definition in `.peg` te
 | `@braces`, `@parens`, `@brackets` | Marks balanced `{ ... }`, `( ... )`, or `[ ... ]` containers. Enables both folding ranges and O(edited block) incremental reparsing via `parse.vm.parseIncremental`. |
 | `@semantic(kind)` | Sets the rule's `SemanticKind` for `parse.editor.collectSemanticTokens` directly in `.peg` text (`none`, `keyword`, `identifier`, `type`, `function`, `number`, `string`, `comment`, `operator`, `punctuation`, `parameter`, `variable`). |
 | `@action(name)` | Attaches a named semantic action hook resolved at runtime through `parse.action.ActionRegistry` (supports dotted names like `@action(calc.sum)`), or tags the dialect/runtime of a trailing inline `{ ... }` action block. |
+| `@pratt`, `@pratt(ws)`, `@pratt(none)` | Turns a rule into a built-in Pratt precedence-climbing expression with tightest-first `--` tiers and `\| fixity name <- pattern` arms (`@pratt` defaults to the grammar's `@trivia` rule). |
+| `@extend(expr, fixity, anchor)` | Injects a rule as an operator into an existing `@pratt` rule from anywhere (including another `.peg` file), anchored by `top`, `bottom`, `same: target`, `above: target`, or `below: target`. |
 
 You can also override semantic kinds dynamically from D (for example, when loading an unmodified third-party `.peg` file without `@semantic` annotations):
 
@@ -169,42 +171,81 @@ parse.grammar.setStartRule(grammar, parse.grammar.findRule(grammar, "plus_progra
 
 ---
 
-## 6. Built-In Pratt Precedence Climbing
+## 6. Built-In Pratt Precedence Climbing (`@pratt` and `@extend`)
 
-Instead of hand-writing ten cascading precedence rules (`addExpr`, `mulExpr`, `unaryExpr`, ...), build an operator table with `addPrattSpec` and embed it with `exprPratt`:
+Instead of hand-writing ten cascading precedence rules (`addExpr`, `mulExpr`, `unaryExpr`, ...), declare a Pratt expression table directly in `.peg` with `@pratt`.
+Tiers run **tightest-first** (highest precedence at the top, right under the primary atom) separated by `--` or named `-- tierName:`:
 
-```d
-parse.grammar.Grammar grammar;
-scope(exit) parse.grammar.free(grammar);
+```peg
+prog <- ws expr ws !.
 
-auto loaded = parse.peg.parsePegInto(grammar, "@token\nnumber <- [0-9]+\n@trivia\nws <- [ \\t]*\n");
-scope(exit) parse.peg.free(loaded);
+@pratt                           # auto-inherits the grammar's @trivia rule (or @pratt(ws) / @pratt(none))
+expr <- primary
+  -- postfix:
+  @action(evalCall)
+  | postfix  call       <- call_suffix
+  -- power:
+  @action(evalPow)
+  | right    pow        <- '^'
+  -- unary:
+  @action(evalNeg)
+  | prefix   neg        <- '-'
+  | prefix   logicalNot <- 'not'          # alphabetic literals auto-enable word boundaries
+  -- multiplicative:
+  @action(evalMul)
+  | left     mul        <- '*'
+  | left     div        <- '/'
+  -- additive:
+  @action(evalAdd)
+  | left     add        <- '+'
+  | left     sub        <- '-'
+  -- comparison:
+  | nonassoc eq         <- '=='           # rejects unparenthesized chaining like `a == b == c`
+  | nonassoc lt         <- '<'
+  -- assign:
+  | right    assign     <- '='
+  | right    addAssign  <- '+='           # longest literal matches first (`+=` beats `+`)
 
-immutable exprRule = parse.grammar.addRule(grammar, "expr");
-immutable addRule = parse.grammar.addRule(grammar, "add");
-immutable mulRule = parse.grammar.addRule(grammar, "mul");
-immutable negRule = parse.grammar.addRule(grammar, "neg");
-parse.grammar.setRuleBody(grammar, addRule, parse.grammar.exprEmpty(grammar));
-parse.grammar.setRuleBody(grammar, mulRule, parse.grammar.exprEmpty(grammar));
-parse.grammar.setRuleBody(grammar, negRule, parse.grammar.exprEmpty(grammar));
-
-immutable table = parse.grammar.addPrattSpec(
-	grammar,
-	parse.grammar.findRule(grammar, "number"),
-	parse.grammar.findRule(grammar, "ws"),
-);
-// Left-associative: leftPower < rightPower. Right-associative: leftPower > rightPower.
-assert(parse.grammar.addPrattOperator(grammar, table, "+", parse.grammar.OperatorKind.infixLeft, 10, 11, addRule));
-assert(parse.grammar.addPrattOperator(grammar, table, "*", parse.grammar.OperatorKind.infixLeft, 20, 21, mulRule));
-assert(parse.grammar.addPrattOperator(grammar, table, "-", parse.grammar.OperatorKind.prefix, 0, 30, negRule));
-
-parse.grammar.setRuleBody(grammar, exprRule, parse.grammar.exprPratt(grammar, table));
-parse.grammar.setStartRule(grammar, exprRule);
+primary <- '(' ws expr ws ')' / number / ident
+call_suffix <- '(' ws (expr (ws ',' ws expr)*)? ws ')'
+@token
+@semantic(number)
+number <- [0-9]+
+@token
+@semantic(identifier)
+ident <- [a-zA-Z_][a-zA-Z0-9_]*
+@trivia
+ws <- [ \t]*
 ```
 
-- Use `WordBoundaryMode.requireBoundary` for keyword operators (`and`, `or`, `in`) so they never split identifiers.
-- Use `addPrattExprOperator` when an operator itself has internal syntax (for example, DOIR+'s backtick infix `` `ident` ``).
-- All trivia between operands and operators is still recorded verbatim in the ECRS CST.
+Every `| fixity name <- pattern` arm creates a real rule (`name`) in the grammar and wraps its ECRS CST node with that `RuleId` — so `@action(...)`, `@semantic(...)`, and trailing `{ ... }` inline action blocks work on Pratt arms identically to normal rules.
+
+### Extending a `@pratt` Rule from Another `.peg` File
+
+An extension `.peg` file (loaded into the same `Grammar` with a second `parsePegInto` call) can inject new operators at any relative point in the precedence ladder using `@extend(targetRule, fixity, anchor)`:
+
+```peg
+@extend(expr, postfix, top)                    # tightest tier (above everything)
+bang <- '!'
+
+@extend(expr, left, below: multiplicative)     # inserts a new tier between `multiplicative` and `additive`
+pipe <- '|>'
+
+@extend(expr, left, above: pipe)               # anchors against another operator rule name
+backtickOp <- '`' ws ident ws '`'
+
+@extend(expr, left, same: additive)            # joins an existing tier
+concat <- '++'
+
+@extend(expr, right, bottom)                   # loosest tier (below everything)
+seqAssign <- ':='
+```
+
+- Supported fixities: `prefix`, `postfix`, `left`, `right`, `nonassoc`.
+- Alphabetic literal operators (like `'not'`, `'and'`, `'or'`, `'in'`) automatically enforce `WordBoundaryMode.requireBoundary` so `nothing` is never split into `not` + `hing`.
+- Longer literal operators automatically match before shorter prefixes (so `+=` and `==` are never split by `+` or `=`, even across precedence tiers).
+- All trivia between operands and operators is recorded verbatim in the ECRS CST.
+- You can still construct low-level Pratt tables programmatically in D via `parse.grammar.addPrattSpec`, `addPrattOperator`, `addPrattExprOperator`, `addPrattTier`, and `addPrattRuleLiteralOp`.
 
 ---
 
@@ -425,4 +466,6 @@ An upper runtime (such as a JIT compiler or embedded script engine) hooks in wit
 | `^`, `^label` | Cut / commit (anonymous or labeled) |
 | `e~label(rec)`, `e~label` | Labeled recovery handler (`rec` defaults to epsilon) |
 | `@token`, `@trivia`, `@top`, `@symbol`, `@fold`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)` | Rule metadata, semantic token, and named action annotations |
+| `@pratt`, `@pratt(ws)`, `@pratt(none)` | Built-in Pratt expression rule with tightest-first `--` / `-- name:` tiers and `\| fixity name <- pattern` arms |
+| `@extend(expr, fixity, anchor)` | Cross-file Pratt extension (`top`, `bottom`, `same: target`, `above: target`, `below: target`) |
 | `Rule <- expr { ... }` | Verbatim trailing inline action block (for external runtimes / JIT compilers) |

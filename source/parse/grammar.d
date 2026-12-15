@@ -153,7 +153,24 @@ enum OperatorKind : ubyte {
 	prefix, /// Unary prefix operator with `rightPower`.
 	infixLeft, /// Left-associative binary operator.
 	infixRight, /// Right-associative binary operator.
+	infixNonAssoc, /// Non-associative binary operator (rejects unparenthesized chaining at the same precedence level).
 	postfix, /// Unary postfix operator with `leftPower`.
+}
+
+/// How a `PrattSpec` selects the trivia rule skipped around operators.
+enum PrattTriviaMode : ubyte {
+	explicit, /// Use `PrattSpec.triviaRule` verbatim (`invalidRule` disables trivia skipping).
+	useGrammarTrivia, /// Inherit `Grammar.triviaRule` at `compileGrammar` time.
+}
+
+/// How a declarative `PrattRuleOp` positions itself in its target Pratt rule's precedence ladder.
+enum PrattAnchorKind : ubyte {
+	inlineTier, /// Belongs to inline tier `tierIndex` in `Grammar.prattTiers`.
+	top, /// Insert a new tightest tier above all existing tiers.
+	bottom, /// Insert a new loosest tier below all existing tiers.
+	sameAs, /// Join the tier containing `anchorName` (tier name or operator rule name).
+	above, /// Insert a new tier immediately above `anchorName`'s tier (tighter).
+	below, /// Insert a new tier immediately below `anchorName`'s tier (looser).
 }
 
 /// Whether a literal Pratt operator requires a non-identifier boundary after its text.
@@ -169,6 +186,7 @@ enum WarningKind : ubyte {
 	uncommittedKeyword, /// A multi-term choice alternative starts with a keyword literal without a cut.
 	leftRecursion, /// A rule can invoke itself without consuming input.
 	undefinedRule, /// A rule reference targets a rule with no body.
+	invalidPratt, /// A Pratt extension references an unknown target rule or anchor, or exceeds the tier limit.
 }
 
 /// Bytecode opcode executed by `parse.vm`.
@@ -253,10 +271,31 @@ struct PrattOperator {
 
 /// Table describing a built-in Pratt precedence-climbing expression.
 struct PrattSpec {
+	RuleId ownerRule = invalidRule; /// Optional owning grammar rule (for `@extend` lookup), or `invalidRule`.
 	RuleId atomRule = invalidRule; /// Rule parsing primary operands.
 	RuleId triviaRule = invalidRule; /// Optional rule skipped between operands and operators, or `invalidRule`.
 	uint operatorStart = 0; /// First operator index in `prattOperators`.
 	uint operatorCount = 0; /// Number of operators belonging to this table.
+	PrattTriviaMode triviaMode = PrattTriviaMode.explicit; /// Whether `triviaRule` is explicit or inherited from `Grammar.triviaRule`.
+}
+
+/// One inline precedence tier declared on a `PrattSpec` (stored tightest-first).
+struct PrattTier {
+	PrattId prattId = invalidPratt; /// Owning Pratt table id.
+	fp.string.String name; /// Optional tier name for cross-file `@extend` anchoring, or empty.
+}
+
+/// Declarative tiered or `@extend` Pratt operator resolved into binding powers during `compileGrammar`.
+struct PrattRuleOp {
+	RuleId targetRule = invalidRule; /// Owning Pratt rule (for example `expr`).
+	RuleId resultRuleId = invalidRule; /// CST rule wrapping the resulting expression node.
+	uint literalIndex = uint.max; /// Interned literal index, or `uint.max` when `operatorExpr` is used.
+	ExprId operatorExpr = invalidExpr; /// Complex operator PEG expression, or `invalidExpr`.
+	uint tierIndex = uint.max; /// Index into `Grammar.prattTiers` when `anchor == PrattAnchorKind.inlineTier`.
+	fp.string.String anchorName; /// Target tier name or operator rule name for `sameAs`, `above`, or `below`.
+	OperatorKind kind = OperatorKind.infixLeft; /// Fixity and associativity.
+	WordBoundaryMode boundary = WordBoundaryMode.none; /// Keyword boundary policy for literal operators.
+	PrattAnchorKind anchor = PrattAnchorKind.inlineTier; /// Positioning strategy in the target Pratt ladder.
 }
 
 /// One rule declaration inside a mutable `Grammar`.
@@ -292,7 +331,9 @@ struct Grammar {
 	fp.dynarray.DynamicArray!(uint[2]) charRanges; /// Sorted inclusive `[low, high]` Unicode codepoint ranges.
 	fp.dynarray.DynamicArray!CharClassSpan charClasses; /// Character class descriptors.
 	fp.dynarray.DynamicArray!PrattSpec prattSpecs; /// Pratt expression tables.
-	fp.dynarray.DynamicArray!PrattOperator prattOperators; /// Pratt operator entries.
+	fp.dynarray.DynamicArray!PrattOperator prattOperators; /// Explicit-power Pratt operator entries.
+	fp.dynarray.DynamicArray!PrattTier prattTiers; /// Inline precedence tiers declared on Pratt tables (tightest-first).
+	fp.dynarray.DynamicArray!PrattRuleOp prattRuleOps; /// Declarative tiered and `@extend` Pratt operators resolved at compile time.
 	fp.dynarray.DynamicArray!(fp.string.String) labels; /// Interned failure and recovery label names.
 	fp.dynarray.DynamicArray!LexicalHookEntry hooks; /// Registered lexical hook callbacks.
 	RuleId startRule = invalidRule; /// Entry rule id.
@@ -373,6 +414,8 @@ void free(ref Grammar grammar) @trusted {
 	fp.dynarray.free(grammar.charClasses);
 	fp.dynarray.free(grammar.prattSpecs);
 	fp.dynarray.free(grammar.prattOperators);
+	fp.dynarray.free(grammar.prattTiers);
+	fp.dynarray.free(grammar.prattRuleOps);
 	fp.dynarray.free(grammar.labels);
 	fp.dynarray.free(grammar.hooks);
 	grammar = Grammar.init;
@@ -1037,6 +1080,8 @@ bool bindRuleToHook(ref Grammar grammar, const(char)[] ruleName, HookId hookId) 
 ///   grammar = Target grammar.
 ///   atomRule = Rule parsing primary expressions.
 ///   triviaRule = Optional trivia rule skipped around operators, or `invalidRule`.
+///   ownerRule = Optional owning grammar rule id (for cross-file `@extend` lookup), or `invalidRule`.
+///   triviaMode = Whether `triviaRule` is explicit or inherited from `Grammar.triviaRule` at compile time.
 ///
 /// Returns: New `PrattId`, or `invalidPratt` on refusal.
 ///
@@ -1048,18 +1093,145 @@ bool bindRuleToHook(ref Grammar grammar, const(char)[] ruleName, HookId hookId) 
 /// immutable table = addPrattSpec(grammar, atom);
 /// assert(table != invalidPratt);
 /// ---
-PrattId addPrattSpec(ref Grammar grammar, RuleId atomRule, RuleId triviaRule = invalidRule) @trusted {
+PrattId addPrattSpec(ref Grammar grammar, RuleId atomRule, RuleId triviaRule = invalidRule, RuleId ownerRule = invalidRule, PrattTriviaMode triviaMode = PrattTriviaMode.explicit) @trusted {
 	assert(atomRule < fp.dynarray.size(grammar.rules), "atomRule exists in grammar");
 	assert(triviaRule == invalidRule || triviaRule < fp.dynarray.size(grammar.rules), "triviaRule exists or is invalid");
+	assert(ownerRule == invalidRule || ownerRule < fp.dynarray.size(grammar.rules), "ownerRule exists or is invalid");
 
 	if (fp.dynarray.size(grammar.prattSpecs) >= invalidPratt) return invalidPratt;
 	PrattSpec spec;
+	spec.ownerRule = ownerRule;
 	spec.atomRule = atomRule;
 	spec.triviaRule = triviaRule;
 	spec.operatorStart = cast(uint) fp.dynarray.size(grammar.prattOperators);
 	spec.operatorCount = 0;
+	spec.triviaMode = triviaMode;
 	if (!fp.dynarray.pushBack(grammar.prattSpecs, spec)) return invalidPratt;
 	return cast(PrattId)(fp.dynarray.size(grammar.prattSpecs) - 1);
+}
+
+/// Returns the `PrattId` owned by `ownerRule`, or `invalidPratt` if none exists.
+///
+/// Params:
+///   grammar = Grammar to search.
+///   ownerRule = Rule id owning the Pratt table.
+///
+/// Returns: Matching `PrattId`, or `invalidPratt`.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable expr = addRule(grammar, "expr");
+/// immutable atom = addRule(grammar, "atom");
+/// immutable table = addPrattSpec(grammar, atom, invalidRule, expr);
+/// assert(findPrattForRule(grammar, expr) == table);
+/// ---
+PrattId findPrattForRule(ref const Grammar grammar, RuleId ownerRule) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattSpecs))
+		if (grammar.prattSpecs[i].ownerRule == ownerRule) return cast(PrattId) i;
+	return invalidPratt;
+}
+
+/// Appends an inline precedence tier (tightest-first) to `prattId` and returns its tier index, or `uint.max` on refusal.
+///
+/// Params:
+///   grammar = Target grammar.
+///   prattId = Owning Pratt table id.
+///   tierName = Optional tier name for cross-file `@extend` anchoring (may be empty).
+///
+/// Returns: New index in `grammar.prattTiers`, or `uint.max` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable atom = addRule(grammar, "atom");
+/// immutable table = addPrattSpec(grammar, atom);
+/// assert(addPrattTier(grammar, table, "additive") == 0);
+/// ---
+uint addPrattTier(ref Grammar grammar, PrattId prattId, const(char)[] tierName = null) @trusted {
+	assert(prattId < fp.dynarray.size(grammar.prattSpecs), "prattId exists in grammar");
+
+	PrattTier tier;
+	tier.prattId = prattId;
+	if (tierName.length > 0) {
+		std.typecons.Nullable!(fp.string.String) copied;
+		copied = fp.string.clone(tierName);
+		if (copied.isNull) return uint.max;
+		tier.name = copied.get;
+	}
+	if (!fp.dynarray.pushBack(grammar.prattTiers, tier)) return uint.max;
+	return cast(uint)(fp.dynarray.size(grammar.prattTiers) - 1);
+}
+
+/// Appends a declarative literal operator to `targetRule`'s Pratt ladder (either in an inline tier or via an `@extend` anchor).
+///
+/// Params:
+///   grammar = Target grammar.
+///   targetRule = Owning Pratt rule id.
+///   operatorText = Non-empty literal operator text.
+///   kind = Fixity and associativity.
+///   resultRuleId = CST result rule wrapping this operator node.
+///   anchor = Inline tier or relative extension anchor kind.
+///   tierIndex = Inline tier index from `addPrattTier` when `anchor == PrattAnchorKind.inlineTier`.
+///   anchorName = Target tier or operator rule name when `anchor` is `sameAs`, `above`, or `below`.
+///   boundary = Keyword word-boundary policy.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable expr = addRule(grammar, "expr");
+/// immutable atom = addRule(grammar, "atom");
+/// immutable addRuleId = addRule(grammar, "add");
+/// immutable table = addPrattSpec(grammar, atom, invalidRule, expr);
+/// immutable tier = addPrattTier(grammar, table, "additive");
+/// assert(addPrattRuleLiteralOp(grammar, expr, "+", OperatorKind.infixLeft, addRuleId, PrattAnchorKind.inlineTier, tier));
+/// ---
+bool addPrattRuleLiteralOp(ref Grammar grammar, RuleId targetRule, const(char)[] operatorText, OperatorKind kind, RuleId resultRuleId, PrattAnchorKind anchor, uint tierIndex = uint.max, const(char)[] anchorName = null, WordBoundaryMode boundary = WordBoundaryMode.none) @trusted {
+	assert(targetRule < fp.dynarray.size(grammar.rules), "targetRule exists in grammar");
+	assert(operatorText.length > 0, "operatorText must not be empty");
+	assert(resultRuleId < fp.dynarray.size(grammar.rules), "resultRuleId exists in grammar");
+
+	immutable litIndex = internLiteral(grammar, operatorText);
+	if (litIndex == uint.max) return false;
+	return appendPrattRuleOp(grammar, targetRule, resultRuleId, litIndex, invalidExpr, kind, anchor, tierIndex, anchorName, boundary);
+}
+
+/// Appends a declarative expression-matched operator (such as `call_suffix` or `` `ident` ``) to `targetRule`'s Pratt ladder.
+///
+/// Params:
+///   grammar = Target grammar.
+///   targetRule = Owning Pratt rule id.
+///   operatorExpr = PEG expression matching the operator.
+///   kind = Fixity and associativity.
+///   resultRuleId = CST result rule wrapping this operator node.
+///   anchor = Inline tier or relative extension anchor kind.
+///   tierIndex = Inline tier index from `addPrattTier` when `anchor == PrattAnchorKind.inlineTier`.
+///   anchorName = Target tier or operator rule name when `anchor` is `sameAs`, `above`, or `below`.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable expr = addRule(grammar, "expr");
+/// immutable atom = addRule(grammar, "atom");
+/// immutable callRule = addRule(grammar, "call");
+/// immutable table = addPrattSpec(grammar, atom, invalidRule, expr);
+/// immutable tier = addPrattTier(grammar, table, "postfix");
+/// assert(addPrattRuleExprOp(grammar, expr, exprLiteral(grammar, "()"), OperatorKind.postfix, callRule, PrattAnchorKind.inlineTier, tier));
+/// ---
+bool addPrattRuleExprOp(ref Grammar grammar, RuleId targetRule, ExprId operatorExpr, OperatorKind kind, RuleId resultRuleId, PrattAnchorKind anchor, uint tierIndex = uint.max, const(char)[] anchorName = null) @trusted {
+	assert(targetRule < fp.dynarray.size(grammar.rules), "targetRule exists in grammar");
+	assert(operatorExpr < fp.dynarray.size(grammar.expressions), "operatorExpr exists in grammar");
+	assert(resultRuleId < fp.dynarray.size(grammar.rules), "resultRuleId exists in grammar");
+
+	return appendPrattRuleOp(grammar, targetRule, resultRuleId, uint.max, operatorExpr, kind, anchor, tierIndex, anchorName, WordBoundaryMode.none);
 }
 
 /// Appends a literal operator to the most recently added Pratt table `prattId`.
@@ -1598,6 +1770,7 @@ CompiledGrammar compileGrammar(ref const Grammar grammar) @trusted {
 		return CompiledGrammar.init;
 	}
 	if (!verifyRuleBodies(grammar, compiled)) return compiled;
+	if (!compilePrattTables(grammar, compiled)) return compiled;
 	computeFirstSets(grammar, compiled);
 	if (!checkLeftRecursion(grammar, compiled)) return compiled;
 	computeFollowSets(grammar, compiled);
@@ -1643,8 +1816,20 @@ bool validateInvariants(ref const Grammar grammar) @trusted {
 	}
 	foreach (i; 0 .. fp.dynarray.size(grammar.prattSpecs)) {
 		const spec = grammar.prattSpecs[i];
+		if (spec.ownerRule != invalidRule && spec.ownerRule >= ruleCount) return false;
 		if (spec.atomRule >= ruleCount) return false;
+		if (spec.triviaRule != invalidRule && spec.triviaRule >= ruleCount) return false;
 		if (spec.operatorStart + spec.operatorCount > fp.dynarray.size(grammar.prattOperators)) return false;
+	}
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattTiers)) {
+		if (grammar.prattTiers[i].prattId >= fp.dynarray.size(grammar.prattSpecs)) return false;
+	}
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
+		const entry = &grammar.prattRuleOps[i];
+		if (entry.targetRule >= ruleCount || entry.resultRuleId >= ruleCount) return false;
+		if (entry.literalIndex != uint.max && entry.literalIndex >= fp.dynarray.size(grammar.literals)) return false;
+		if (entry.operatorExpr != invalidExpr && entry.operatorExpr >= exprCount) return false;
+		if (entry.anchor == PrattAnchorKind.inlineTier && entry.tierIndex >= fp.dynarray.size(grammar.prattTiers)) return false;
 	}
 	return true;
 }
@@ -1823,8 +2008,6 @@ private bool copyBaseTables(ref const Grammar grammar, ref CompiledGrammar compi
 		if (!fp.dynarray.pushBack(compiled.charClasses, grammar.charClasses[i])) return false;
 	foreach (i; 0 .. fp.dynarray.size(grammar.prattSpecs))
 		if (!fp.dynarray.pushBack(compiled.prattSpecs, grammar.prattSpecs[i])) return false;
-	foreach (i; 0 .. fp.dynarray.size(grammar.prattOperators))
-		if (!fp.dynarray.pushBack(compiled.prattOperators, grammar.prattOperators[i])) return false;
 	foreach (i; 0 .. fp.dynarray.size(grammar.hooks)) {
 		std.typecons.Nullable!(fp.string.String) copied;
 		copied = fp.string.clone(grammar.hooks[i].name);
@@ -1855,6 +2038,241 @@ private bool verifyRuleBodies(ref const Grammar grammar, ref CompiledGrammar com
 	return allDefined;
 }
 
+private bool appendPrattRuleOp(ref Grammar grammar, RuleId targetRule, RuleId resultRuleId, uint literalIndex, ExprId operatorExpr, OperatorKind kind, PrattAnchorKind anchor, uint tierIndex, const(char)[] anchorName, WordBoundaryMode boundary) @trusted {
+	PrattRuleOp entry;
+	entry.targetRule = targetRule;
+	entry.resultRuleId = resultRuleId;
+	entry.literalIndex = literalIndex;
+	entry.operatorExpr = operatorExpr;
+	entry.tierIndex = tierIndex;
+	entry.kind = kind;
+	entry.boundary = boundary;
+	entry.anchor = anchor;
+	if (anchorName.length > 0) {
+		std.typecons.Nullable!(fp.string.String) copied;
+		copied = fp.string.clone(anchorName);
+		if (copied.isNull) return false;
+		entry.anchorName = copied.get;
+	}
+	return fp.dynarray.pushBack(grammar.prattRuleOps, entry);
+}
+
+private struct TierSlot {
+	const(char)[] name;
+	uint id = 0;
+}
+
+private bool insertTierSlot(ref fp.dynarray.DynamicArray!TierSlot tiers, size_t position, TierSlot slot) @trusted {
+	if (!fp.dynarray.pushBack(tiers, slot)) return false;
+	immutable count = fp.dynarray.size(tiers);
+	foreach_reverse (i; position + 1 .. count)
+		tiers[i] = tiers[i - 1];
+	tiers[position] = slot;
+	return true;
+}
+
+private size_t findTierSlotById(ref const fp.dynarray.DynamicArray!TierSlot tiers, uint tierId) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(tiers))
+		if (tiers[i].id == tierId) return i;
+	return fp.pointer.notFound;
+}
+
+private size_t findTierByAnchor(ref const Grammar grammar, ref const fp.dynarray.DynamicArray!TierSlot tiers, ref const fp.dynarray.DynamicArray!uint opTierIds, RuleId ownerRule, const(char)[] anchorName) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(tiers))
+		if (tiers[i].name.length > 0 && tiers[i].name == anchorName) return i;
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
+		const entry = &grammar.prattRuleOps[i];
+		if (entry.targetRule != ownerRule || opTierIds[i] == uint.max) continue;
+		if (fp.string.equal(grammar.rules[entry.resultRuleId].name, anchorName))
+			return findTierSlotById(tiers, opTierIds[i]);
+	}
+	return fp.pointer.notFound;
+}
+
+private bool resolvePrattTiers(ref const Grammar grammar, ref CompiledGrammar compiled, PrattId prattId, ref fp.dynarray.DynamicArray!TierSlot tiers, ref fp.dynarray.DynamicArray!uint opTierIds) @trusted {
+	immutable ownerRule = grammar.prattSpecs[prattId].ownerRule;
+	uint nextTierId = 0;
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattTiers)) {
+		if (grammar.prattTiers[i].prattId != prattId) continue;
+		if (!fp.dynarray.pushBack(tiers, TierSlot(fp.string.slice(grammar.prattTiers[i].name), cast(uint) i))) return false;
+		if (cast(uint) i >= nextTierId) nextTierId = cast(uint) i + 1;
+	}
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
+		const entry = &grammar.prattRuleOps[i];
+		if (entry.targetRule == ownerRule && entry.anchor == PrattAnchorKind.inlineTier)
+			opTierIds[i] = entry.tierIndex;
+	}
+	bool progress = true;
+	while (progress) {
+		progress = false;
+		foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
+			const entry = &grammar.prattRuleOps[i];
+			if (entry.targetRule != ownerRule || opTierIds[i] != uint.max) continue;
+			if (!placeExtensionOp(grammar, tiers, opTierIds, ownerRule, i, nextTierId, progress)) return false;
+		}
+	}
+	bool ok = true;
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
+		const entry = &grammar.prattRuleOps[i];
+		if (entry.targetRule == ownerRule && opTierIds[i] == uint.max) {
+			cast(void) pushWarning(compiled, WarningKind.invalidPratt, entry.resultRuleId, invalidExpr, "Pratt extension references an unknown tier or operator anchor");
+			ok = false;
+		}
+	}
+	return ok;
+}
+
+private bool placeExtensionOp(ref const Grammar grammar, ref fp.dynarray.DynamicArray!TierSlot tiers, ref fp.dynarray.DynamicArray!uint opTierIds, RuleId ownerRule, size_t opIndex, ref uint nextTierId, ref bool progress) @trusted {
+	const entry = &grammar.prattRuleOps[opIndex];
+	final switch (entry.anchor) {
+		case PrattAnchorKind.inlineTier:
+			return true;
+		case PrattAnchorKind.top:
+			immutable newId = nextTierId++;
+			if (!insertTierSlot(tiers, 0, TierSlot(null, newId))) return false;
+			opTierIds[opIndex] = newId;
+			progress = true;
+			return true;
+		case PrattAnchorKind.bottom:
+			immutable newId = nextTierId++;
+			if (!fp.dynarray.pushBack(tiers, TierSlot(null, newId))) return false;
+			opTierIds[opIndex] = newId;
+			progress = true;
+			return true;
+		case PrattAnchorKind.sameAs:
+			immutable pos = findTierByAnchor(grammar, tiers, opTierIds, ownerRule, fp.string.slice(entry.anchorName));
+			if (pos == fp.pointer.notFound) return true;
+			opTierIds[opIndex] = tiers[pos].id;
+			progress = true;
+			return true;
+		case PrattAnchorKind.above:
+			immutable pos = findTierByAnchor(grammar, tiers, opTierIds, ownerRule, fp.string.slice(entry.anchorName));
+			if (pos == fp.pointer.notFound) return true;
+			immutable newId = nextTierId++;
+			if (!insertTierSlot(tiers, pos, TierSlot(null, newId))) return false;
+			opTierIds[opIndex] = newId;
+			progress = true;
+			return true;
+		case PrattAnchorKind.below:
+			immutable pos = findTierByAnchor(grammar, tiers, opTierIds, ownerRule, fp.string.slice(entry.anchorName));
+			if (pos == fp.pointer.notFound) return true;
+			immutable newId = nextTierId++;
+			if (!insertTierSlot(tiers, pos + 1, TierSlot(null, newId))) return false;
+			opTierIds[opIndex] = newId;
+			progress = true;
+			return true;
+	}
+}
+
+private void assignTierPowers(OperatorKind kind, ubyte basePower, ref ubyte leftPower, ref ubyte rightPower) {
+	final switch (kind) {
+		case OperatorKind.prefix:
+			leftPower = 0;
+			rightPower = basePower;
+			return;
+		case OperatorKind.postfix:
+			leftPower = basePower;
+			rightPower = 0;
+			return;
+		case OperatorKind.infixLeft:
+		case OperatorKind.infixNonAssoc:
+			leftPower = basePower;
+			rightPower = cast(ubyte)(basePower + 1);
+			return;
+		case OperatorKind.infixRight:
+			leftPower = basePower;
+			rightPower = basePower;
+			return;
+	}
+}
+
+private bool operatorPrecedes(ref const CompiledGrammar compiled, in PrattOperator first, in PrattOperator second) @trusted {
+	immutable firstLit = first.literalIndex != uint.max;
+	immutable secondLit = second.literalIndex != uint.max;
+	if (firstLit != secondLit) return firstLit;
+	if (!firstLit) return false;
+	return fp.string.size(compiled.literals[first.literalIndex]) > fp.string.size(compiled.literals[second.literalIndex]);
+}
+
+private void sortPrattOperatorsLongestFirst(ref CompiledGrammar compiled, uint start, uint count) @trusted {
+	foreach (offset; 1 .. count) {
+		immutable candidate = compiled.prattOperators[start + offset];
+		size_t pos = offset;
+		while (pos > 0 && operatorPrecedes(compiled, candidate, compiled.prattOperators[start + pos - 1])) {
+			compiled.prattOperators[start + pos] = compiled.prattOperators[start + pos - 1];
+			pos--;
+		}
+		compiled.prattOperators[start + pos] = candidate;
+	}
+}
+
+private bool compileSinglePrattSpec(ref const Grammar grammar, ref CompiledGrammar compiled, PrattId prattId, ref fp.dynarray.DynamicArray!uint opTierIds) @trusted {
+	fp.dynarray.DynamicArray!TierSlot tiers;
+	scope(exit) fp.dynarray.free(tiers);
+	if (!resolvePrattTiers(grammar, compiled, prattId, tiers, opTierIds)) return false;
+
+	immutable tierCount = fp.dynarray.size(tiers);
+	if (tierCount > 120) {
+		cast(void) pushWarning(compiled, WarningKind.invalidPratt, grammar.prattSpecs[prattId].ownerRule, invalidExpr, "Pratt rule exceeds maximum 120 precedence tiers");
+		return false;
+	}
+	immutable outStart = cast(uint) fp.dynarray.size(compiled.prattOperators);
+	const baseSpec = grammar.prattSpecs[prattId];
+	foreach (i; 0 .. baseSpec.operatorCount) {
+		if (!fp.dynarray.pushBack(compiled.prattOperators, grammar.prattOperators[baseSpec.operatorStart + i])) return false;
+	}
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
+		const entry = &grammar.prattRuleOps[i];
+		if (entry.targetRule != baseSpec.ownerRule || opTierIds[i] == uint.max) continue;
+		immutable slotIndex = findTierSlotById(tiers, opTierIds[i]);
+		if (slotIndex == fp.pointer.notFound) continue;
+		immutable basePower = cast(ubyte)((tierCount - slotIndex) * 2);
+		PrattOperator resolved;
+		resolved.literalIndex = entry.literalIndex;
+		resolved.operatorExpr = entry.operatorExpr;
+		resolved.resultRuleId = entry.resultRuleId;
+		resolved.kind = entry.kind;
+		resolved.boundary = entry.boundary;
+		assignTierPowers(entry.kind, basePower, resolved.leftPower, resolved.rightPower);
+		if (!fp.dynarray.pushBack(compiled.prattOperators, resolved)) return false;
+	}
+	immutable outCount = cast(uint) fp.dynarray.size(compiled.prattOperators) - outStart;
+	if (outCount > maxPrattOperators) {
+		cast(void) pushWarning(compiled, WarningKind.invalidPratt, baseSpec.ownerRule, invalidExpr, "Pratt rule exceeds operator limit");
+		return false;
+	}
+	sortPrattOperatorsLongestFirst(compiled, outStart, outCount);
+	compiled.prattSpecs[prattId].operatorStart = outStart;
+	compiled.prattSpecs[prattId].operatorCount = outCount;
+	if (baseSpec.triviaMode == PrattTriviaMode.useGrammarTrivia)
+		compiled.prattSpecs[prattId].triviaRule = grammar.triviaRule;
+	return true;
+}
+
+private bool compilePrattTables(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
+	bool allValid = true;
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
+		const entry = &grammar.prattRuleOps[i];
+		if (findPrattForRule(grammar, entry.targetRule) == invalidPratt) {
+			cast(void) pushWarning(compiled, WarningKind.invalidPratt, entry.resultRuleId, invalidExpr, "Pratt extension targets a rule without @pratt");
+			allValid = false;
+		}
+	}
+	if (!allValid) return false;
+
+	immutable opCount = fp.dynarray.size(grammar.prattRuleOps);
+	fp.dynarray.DynamicArray!uint opTierIds;
+	scope(exit) fp.dynarray.free(opTierIds);
+	if (opCount > 0) {
+		if (fp.dynarray.growToSize(opTierIds, opCount) is null) return false;
+		foreach (i; 0 .. opCount) opTierIds[i] = uint.max;
+	}
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattSpecs)) {
+		if (!compileSinglePrattSpec(grammar, compiled, cast(PrattId) i, opTierIds)) return false;
+	}
+	return true;
+}
+
 private void addUtf8LeadBytes(ref ByteSet set, uint low, uint high) {
 	if (low <= 0x7F) {
 		immutable asciiHigh = high < 0x7F ? high : 0x7F;
@@ -1880,13 +2298,13 @@ private ByteSet charClassFirst(ref const Grammar grammar, uint classIndex) @trus
 }
 
 private ByteSet prattFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, uint prattIndex) @trusted {
-	const spec = grammar.prattSpecs[prattIndex];
+	const spec = compiled.prattSpecs[prattIndex];
 	ByteSet result = compiled.rules[spec.atomRule].firstSet;
 	foreach (i; 0 .. spec.operatorCount) {
-		const entry = grammar.prattOperators[spec.operatorStart + i];
+		const entry = compiled.prattOperators[spec.operatorStart + i];
 		if (entry.kind != OperatorKind.prefix) continue;
 		if (entry.literalIndex != uint.max) {
-			const text = fp.string.slice(grammar.literals[entry.literalIndex]);
+			const text = fp.string.slice(compiled.literals[entry.literalIndex]);
 			if (text.length > 0) byteSetAdd(result, cast(ubyte) text[0]);
 		} else if (entry.operatorExpr != invalidExpr) {
 			immutable opSet = exprFirst(grammar, compiled, entry.operatorExpr, 1);
@@ -2060,13 +2478,13 @@ private bool propagateFollow(ref const Grammar grammar, ref CompiledGrammar comp
 		case ExprKind.ruleRef:
 			return byteSetUnionBytes(compiled.rules[node.first].followSet, afterSet);
 		case ExprKind.pratt:
-			const spec = grammar.prattSpecs[node.first];
+			const spec = compiled.prattSpecs[node.first];
 			ByteSet atomAfter = afterSet;
 			foreach (i; 0 .. spec.operatorCount) {
-				const entry = grammar.prattOperators[spec.operatorStart + i];
+				const entry = compiled.prattOperators[spec.operatorStart + i];
 				if (entry.kind == OperatorKind.prefix) continue;
 				if (entry.literalIndex != uint.max) {
-					const text = fp.string.slice(grammar.literals[entry.literalIndex]);
+					const text = fp.string.slice(compiled.literals[entry.literalIndex]);
 					if (text.length > 0) byteSetAdd(atomAfter, cast(ubyte) text[0]);
 				}
 			}

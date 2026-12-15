@@ -5,11 +5,17 @@ Grammar <- Spacing RuleDef+ !.
 
 @top
 @symbol
-RuleDef <- Attribute* Ident Spacing '<-' Spacing Choice ActionBlock?
+RuleDef <- Attribute* Ident Spacing '<-' Spacing Choice ActionBlock? PrattItem*
 
-Attribute <- '@' AttrName AttrArg? Spacing
+Attribute <- '@' AttrName AttrArgs? Spacing
 @parens
-AttrArg <- '(' Spacing AttrValue Spacing ')'
+AttrArgs <- '(' Spacing AttrItem (',' Spacing AttrItem)* ')'
+AttrItem <- AttrKeyValue / AttrValue Spacing
+AttrKeyValue <- AttrKey Spacing ':' Spacing AttrValue Spacing
+
+PrattItem <- PrattTier / PrattArm
+PrattTier <- '--' '-'* Spacing (TierName Spacing ':' Spacing)?
+PrattArm <- Attribute* '|' Spacing Fixity Spacing Ident Spacing '<-' Spacing Choice ActionBlock?
 
 @braces
 ActionBlock <- '{' ActionBody '}' Spacing
@@ -25,7 +31,7 @@ ActionString <- '"' ('\\' . / !'"' .)* '"' / '\'' ('\\' . / !['\r\n] .) '\''
 
 Choice <- Sequence ('/' Spacing Sequence)*
 Sequence <- (!RuleHeader Prefix)*
-RuleHeader <- '@' / Ident Spacing '<-'
+RuleHeader <- '@' / '--' / '|' / Ident Spacing '<-'
 
 Prefix <- AndPred / NotPred / CutExpr / Postfix
 AndPred <- '&' Spacing Prefix
@@ -57,7 +63,16 @@ Ident <- [A-Za-z_][A-Za-z0-9_]*
 AttrName <- [A-Za-z_][A-Za-z0-9_]*
 @token
 @semantic(identifier)
+AttrKey <- [A-Za-z_][A-Za-z0-9_]*
+@token
+@semantic(identifier)
 AttrValue <- [A-Za-z_][A-Za-z0-9_.]*
+@token
+@semantic(identifier)
+TierName <- [A-Za-z_][A-Za-z0-9_]*
+@token
+@semantic(keyword)
+Fixity <- ('postfix' / 'prefix' / 'nonassoc' / 'right' / 'left') ![A-Za-z0-9_]
 @token
 LabelName <- [A-Za-z_][A-Za-z0-9_]*
 @token

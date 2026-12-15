@@ -1105,6 +1105,19 @@ private bool insertEventAt(ref VmState state, size_t index, parse.cst.ParseEvent
 	return true;
 }
 
+private size_t matchPrattContinuation(ref VmState state, ref const parse.grammar.PrattSpec spec) @trusted {
+	foreach (i; 0 .. spec.operatorCount) {
+		const entry = &state.grammar.prattOperators[spec.operatorStart + i];
+		if (entry.kind == parse.grammar.OperatorKind.prefix) continue;
+		immutable opMarkOffset = state.offset;
+		immutable opMarkEvents = fp.dynarray.size(state.events);
+		if (matchPrattOperator(state, *entry)) return spec.operatorStart + i;
+		state.offset = opMarkOffset;
+		cast(void) fp.dynarray.resize(state.events, opMarkEvents);
+	}
+	return fp.pointer.notFound;
+}
+
 // bounded: depth is capped at `maxCallDepth`
 private bool parsePrattExpr(ref VmState state, uint prattIndex, ubyte minPower, size_t depth) @trusted {
 	if (depth >= maxCallDepth) return false;
@@ -1116,7 +1129,13 @@ private bool parsePrattExpr(ref VmState state, uint prattIndex, ubyte minPower, 
 	foreach (i; 0 .. spec.operatorCount) {
 		const entry = &state.grammar.prattOperators[spec.operatorStart + i];
 		if (entry.kind != parse.grammar.OperatorKind.prefix) continue;
-		if (!matchPrattOperator(state, *entry)) continue;
+		immutable opMarkOffset = state.offset;
+		immutable opMarkEvents = fp.dynarray.size(state.events);
+		if (!matchPrattOperator(state, *entry)) {
+			state.offset = opMarkOffset;
+			cast(void) fp.dynarray.resize(state.events, opMarkEvents);
+			continue;
+		}
 		skipPrattTrivia(state, spec.triviaRule);
 		if (!parsePrattExpr(state, prattIndex, entry.rightPower, depth + 1)) {
 			state.offset = exprStart;
@@ -1132,30 +1151,26 @@ private bool parsePrattExpr(ref VmState state, uint prattIndex, ubyte minPower, 
 		if (!runNestedRule(state, spec.atomRule)) return false;
 	}
 
+	bool lastWasNonAssoc = false;
+	ubyte lastNonAssocPower = 0;
 	while (!state.allocationFailed) {
 		immutable beforeTriviaOffset = state.offset;
 		immutable beforeTriviaEvents = fp.dynarray.size(state.events);
 		skipPrattTrivia(state, spec.triviaRule);
 
-		size_t chosen = fp.pointer.notFound;
-		foreach (i; 0 .. spec.operatorCount) {
-			const entry = &state.grammar.prattOperators[spec.operatorStart + i];
-			if (entry.kind == parse.grammar.OperatorKind.prefix || entry.leftPower < minPower) continue;
-			immutable opMarkOffset = state.offset;
-			immutable opMarkEvents = fp.dynarray.size(state.events);
-			if (matchPrattOperator(state, *entry)) {
-				chosen = spec.operatorStart + i;
-				break;
-			}
-			state.offset = opMarkOffset;
-			cast(void) fp.dynarray.resize(state.events, opMarkEvents);
-		}
-		if (chosen == fp.pointer.notFound) {
+		immutable chosen = matchPrattContinuation(state, spec);
+		if (chosen == fp.pointer.notFound || state.grammar.prattOperators[chosen].leftPower < minPower) {
 			state.offset = beforeTriviaOffset;
 			cast(void) fp.dynarray.resize(state.events, beforeTriviaEvents);
 			break;
 		}
 		const chosenOp = &state.grammar.prattOperators[chosen];
+		if (lastWasNonAssoc && chosenOp.kind == parse.grammar.OperatorKind.infixNonAssoc && chosenOp.leftPower == lastNonAssocPower) {
+			recordFailureSite(state, "parentheses around non-associative operator");
+			state.offset = exprStart;
+			cast(void) fp.dynarray.resize(state.events, eventStart);
+			return false;
+		}
 		if (chosenOp.kind != parse.grammar.OperatorKind.postfix) {
 			skipPrattTrivia(state, spec.triviaRule);
 			if (!parsePrattExpr(state, prattIndex, chosenOp.rightPower, depth + 1)) {
@@ -1166,6 +1181,8 @@ private bool parsePrattExpr(ref VmState state, uint prattIndex, ubyte minPower, 
 		}
 		if (!insertEventAt(state, eventStart, parse.cst.ParseEvent(exprStart, state.offset, chosenOp.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.openNode, 0))) return false;
 		if (!pushEvent(state, parse.cst.ParseEvent(exprStart, state.offset, chosenOp.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.closeNode, 0))) return false;
+		lastWasNonAssoc = chosenOp.kind == parse.grammar.OperatorKind.infixNonAssoc;
+		lastNonAssocPower = chosenOp.leftPower;
 	}
 	return !state.allocationFailed;
 }
