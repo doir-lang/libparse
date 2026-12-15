@@ -2898,24 +2898,31 @@ private bool exprStartsWithSideEffect(ref const Grammar grammar, ExprId exprId, 
 	}
 }
 
-private bool canGuardFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId, ref ByteSet outMask) @trusted {
-	outMask = exprFirst(grammar, compiled, exprId, 0);
-	if (outMask.nullable || outMask.matchesEof) return false;
-	if (byteSetEmpty(outMask) || byteSetIsUniversal(outMask)) return false;
-	return !exprStartsWithSideEffect(grammar, exprId, 0);
+private std.typecons.Nullable!ByteSet canGuardFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId) @trusted {
+	immutable mask = exprFirst(grammar, compiled, exprId, 0);
+	if (mask.nullable || mask.matchesEof) return typeof(return).init;
+	if (byteSetEmpty(mask) || byteSetIsUniversal(mask)) return typeof(return).init;
+	if (exprStartsWithSideEffect(grammar, exprId, 0)) return typeof(return).init;
+	return typeof(return)(mask);
+}
+
+private struct CodepointCollector {
+	fp.dynarray.DynamicArray!(uint[2]) ranges;
+	ushort unicodePosMask = 0;
+	ushort unicodeNegMask = 0;
 }
 
 // bounded: depth is capped at 8 inline-rule hops
-private bool collectSingleCodepointRanges(ref const Grammar grammar, ExprId exprId, bool insideToken, size_t depth, ref fp.dynarray.DynamicArray!(uint[2]) outRanges, ref ushort outPosMask, ref ushort outNegMask) @trusted {
+private bool collectSingleCodepointRanges(ref const Grammar grammar, ExprId exprId, bool insideToken, size_t depth, ref CodepointCollector collector) @trusted {
 	if (exprId == invalidExpr || depth >= 8) return false;
 	const node = grammar.expressions[exprId];
 	if (node.kind == ExprKind.charClass) {
 		const span = grammar.charClasses[node.first];
 		if (span.negation != NegationMode.positive) return false;
-		outPosMask |= span.unicodePosMask;
-		outNegMask |= span.unicodeNegMask;
+		collector.unicodePosMask |= span.unicodePosMask;
+		collector.unicodeNegMask |= span.unicodeNegMask;
 		foreach (i; 0 .. span.count)
-			if (!fp.dynarray.pushBack(outRanges, grammar.charRanges[span.start + i])) return false;
+			if (!fp.dynarray.pushBack(collector.ranges, grammar.charRanges[span.start + i])) return false;
 		return true;
 	}
 	if (node.kind == ExprKind.literal) {
@@ -2925,17 +2932,17 @@ private bool collectSingleCodepointRanges(ref const Grammar grammar, ExprId expr
 		immutable decoded = fp.string.utf.decode(text, next);
 		if (!decoded.valid || next != text.length) return false;
 		uint[2] single = [decoded.codepoint, decoded.codepoint];
-		return fp.dynarray.pushBack(outRanges, single);
+		return fp.dynarray.pushBack(collector.ranges, single);
 	}
 	if (node.kind == ExprKind.ruleRef) {
 		const target = &grammar.rules[node.first];
 		if ((target.role == RuleRole.inlined || insideToken) && target.recoveryExpr == invalidExpr)
-			return collectSingleCodepointRanges(grammar, target.bodyExpr, insideToken, depth + 1, outRanges, outPosMask, outNegMask);
+			return collectSingleCodepointRanges(grammar, target.bodyExpr, insideToken, depth + 1, collector);
 		return false;
 	}
 	if (node.kind == ExprKind.choice) {
 		foreach (i; 0 .. node.second)
-			if (!collectSingleCodepointRanges(grammar, grammar.children[node.first + i], insideToken, depth + 1, outRanges, outPosMask, outNegMask))
+			if (!collectSingleCodepointRanges(grammar, grammar.children[node.first + i], insideToken, depth + 1, collector))
 				return false;
 		return node.second > 0;
 	}
@@ -2944,22 +2951,20 @@ private bool collectSingleCodepointRanges(ref const Grammar grammar, ExprId expr
 
 private uint tryBuildMergedCharClass(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode choiceNode, bool insideToken, size_t depth) @trusted {
 	if (choiceNode.second < 2) return uint.max;
-	fp.dynarray.DynamicArray!(uint[2]) collected;
-	scope(exit) fp.dynarray.free(collected);
-	ushort posMask = 0;
-	ushort negMask = 0;
+	CodepointCollector collector;
+	scope(exit) fp.dynarray.free(collector.ranges);
 	foreach (i; 0 .. choiceNode.second) {
-		if (!collectSingleCodepointRanges(grammar, grammar.children[choiceNode.first + i], insideToken, depth + 1, collected, posMask, negMask))
+		if (!collectSingleCodepointRanges(grammar, grammar.children[choiceNode.first + i], insideToken, depth + 1, collector))
 			return uint.max;
 	}
-	if (fp.dynarray.size(collected) == 0 && (posMask | negMask) == 0) return uint.max;
-	if (fp.dynarray.size(collected) > 1)
-		std.algorithm.sorting.sort!compareCodepointRange(fp.dynarray.slice(collected));
+	if (fp.dynarray.size(collector.ranges) == 0 && (collector.unicodePosMask | collector.unicodeNegMask) == 0) return uint.max;
+	if (fp.dynarray.size(collector.ranges) > 1)
+		std.algorithm.sorting.sort!compareCodepointRange(fp.dynarray.slice(collector.ranges));
 
 	immutable startIndex = cast(uint) fp.dynarray.size(compiled.charRanges);
 	uint mergedCount = 0;
-	foreach (i; 0 .. fp.dynarray.size(collected)) {
-		immutable next = collected[i];
+	foreach (i; 0 .. fp.dynarray.size(collector.ranges)) {
+		immutable next = collector.ranges[i];
 		if (mergedCount > 0 && next[0] <= compiled.charRanges[startIndex + mergedCount - 1][1] + 1) {
 			if (next[1] > compiled.charRanges[startIndex + mergedCount - 1][1])
 				compiled.charRanges[startIndex + mergedCount - 1][1] = next[1];
@@ -2973,7 +2978,7 @@ private uint tryBuildMergedCharClass(ref const Grammar grammar, ref CompiledGram
 	}
 	immutable classIndex = cast(uint) fp.dynarray.size(compiled.charClasses);
 	const merged = fp.dynarray.slice(compiled.charRanges)[startIndex .. startIndex + mergedCount];
-	if (!fp.dynarray.pushBack(compiled.charClasses, makeCharClassSpan(merged, startIndex, NegationMode.positive, posMask, negMask))) {
+	if (!fp.dynarray.pushBack(compiled.charClasses, makeCharClassSpan(merged, startIndex, NegationMode.positive, collector.unicodePosMask, collector.unicodeNegMask))) {
 		cast(void) fp.dynarray.resize(compiled.charRanges, startIndex);
 		return uint.max;
 	}
@@ -3034,14 +3039,14 @@ private struct FirstGuardResult {
 }
 
 private FirstGuardResult emitFirstGuard(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId exprId) @trusted {
-	ByteSet mask;
-	if (!canGuardFirst(grammar, compiled, exprId, mask)) return FirstGuardResult(noTarget, true);
+	immutable mask = canGuardFirst(grammar, compiled, exprId);
+	if (mask.isNull) return FirstGuardResult(noTarget, true);
 	immutable packed = leadingTwoBytes(grammar, exprId, 0);
 	if (packed != uint.max) {
 		immutable guardPc = cast(uint) fp.dynarray.size(compiled.code);
 		return emitInstruction(compiled, OpCode.jumpIfNotTwoBytes, 0, cast(ushort) packed) ? FirstGuardResult(guardPc, true) : FirstGuardResult(noTarget, false);
 	}
-	immutable maskIndex = addFirstMask(compiled, mask);
+	immutable maskIndex = addFirstMask(compiled, mask.get);
 	if (maskIndex == uint.max) return FirstGuardResult(noTarget, false);
 	if (maskIndex >= ushort.max) return FirstGuardResult(noTarget, true);
 	immutable guardPc = cast(uint) fp.dynarray.size(compiled.code);
@@ -3483,35 +3488,36 @@ private bool charClassMatchesNonAscii(ref const CompiledGrammar compiled, uint c
 	return false;
 }
 
-private bool tryBuildFastTriviaSpec(ref const Grammar grammar, ref CompiledGrammar compiled, RuleId ruleId, ref FastTriviaSpec outSpec) @trusted {
+private std.typecons.Nullable!FastTriviaSpec tryBuildFastTriviaSpec(ref const Grammar grammar, ref CompiledGrammar compiled, RuleId ruleId) @trusted {
 	const rule = &grammar.rules[ruleId];
 	if (rule.role != RuleRole.trivia || rule.recoveryExpr != invalidExpr || rule.actionKind != ActionKind.none || rule.bodyExpr == invalidExpr)
-		return false;
+		return typeof(return).init;
 	const bodyNode = grammar.expressions[rule.bodyExpr];
-	if (bodyNode.kind != ExprKind.zeroOrMore) return false;
+	if (bodyNode.kind != ExprKind.zeroOrMore) return typeof(return).init;
 	const innerId = bodyNode.first;
 	const innerNode = grammar.expressions[innerId];
 
 	uint wsClass = resolveDirectCharClass(grammar, compiled, innerId, true, 0);
 	ByteSet bailoutSet;
 	if (wsClass == uint.max) {
-		if (innerNode.kind != ExprKind.choice || innerNode.second < 2) return false;
+		if (innerNode.kind != ExprKind.choice || innerNode.second < 2) return typeof(return).init;
 		wsClass = resolveDirectCharClass(grammar, compiled, grammar.children[innerNode.first], true, 0);
-		if (wsClass == uint.max) return false;
+		if (wsClass == uint.max) return typeof(return).init;
 		foreach (i; 1 .. innerNode.second) {
 			immutable altFirst = exprFirst(grammar, compiled, grammar.children[innerNode.first + i], 0);
-			if (altFirst.nullable) return false;
+			if (altFirst.nullable) return typeof(return).init;
 			cast(void) byteSetUnionBytes(bailoutSet, altFirst);
 		}
 	}
 	const wsSpan = compiled.charClasses[wsClass];
 	if ((wsSpan.asciiBits[0] & bailoutSet.bits[0]) != 0 || (wsSpan.asciiBits[1] & bailoutSet.bits[1]) != 0)
-		return false;
-	outSpec.wsAsciiBits = wsSpan.asciiBits;
-	outSpec.bailoutAsciiBits = [bailoutSet.bits[0], bailoutSet.bits[1]];
-	outSpec.ruleId = ruleId;
-	outSpec.bailOnNonAscii = (bailoutSet.bits[2] | bailoutSet.bits[3]) != 0 || charClassMatchesNonAscii(compiled, wsClass);
-	return true;
+		return typeof(return).init;
+	FastTriviaSpec spec;
+	spec.wsAsciiBits = wsSpan.asciiBits;
+	spec.bailoutAsciiBits = [bailoutSet.bits[0], bailoutSet.bits[1]];
+	spec.ruleId = ruleId;
+	spec.bailOnNonAscii = (bailoutSet.bits[2] | bailoutSet.bits[3]) != 0 || charClassMatchesNonAscii(compiled, wsClass);
+	return typeof(return)(spec);
 }
 
 // bounded: depth is capped at `maxExpressionDepth`
@@ -3558,10 +3564,10 @@ private bool emitAllBytecode(ref const Grammar grammar, ref CompiledGrammar comp
 		const rule = &grammar.rules[i];
 		compiled.rules[i].isLeafTrivia = rule.role == RuleRole.trivia && !exprHasNestedRule(grammar, rule.bodyExpr, 0);
 		compiled.rules[i].isPureTrivia = rule.role == RuleRole.trivia && rule.actionKind == ActionKind.none && rule.recoveryExpr == invalidExpr && !exprHasNonTriviaRule(grammar, rule.bodyExpr, 0);
-		FastTriviaSpec spec;
-		if (tryBuildFastTriviaSpec(grammar, compiled, cast(RuleId) i, spec)) {
+		immutable spec = tryBuildFastTriviaSpec(grammar, compiled, cast(RuleId) i);
+		if (!spec.isNull) {
 			immutable specIndex = cast(uint) fp.dynarray.size(compiled.fastTrivia);
-			if (!fp.dynarray.pushBack(compiled.fastTrivia, spec)) return false;
+			if (!fp.dynarray.pushBack(compiled.fastTrivia, spec.get)) return false;
 			compiled.rules[i].fastTriviaIndex = specIndex;
 		}
 	}

@@ -791,21 +791,36 @@ private void copyFirstDiagnosticError(ref const ecrs.context.Context store, ecrs
 	setLoadError(result, 0, "invalid PEG syntax");
 }
 
-private bool parseSemanticKindName(const(char)[] value, ref parse.grammar.SemanticKind semantic) {
-	if (value == "none") semantic = parse.grammar.SemanticKind.none;
-	else if (value == "keyword") semantic = parse.grammar.SemanticKind.keyword;
-	else if (value == "identifier") semantic = parse.grammar.SemanticKind.identifier;
-	else if (value == "type") semantic = parse.grammar.SemanticKind.type;
-	else if (value == "function") semantic = parse.grammar.SemanticKind.function_;
-	else if (value == "number") semantic = parse.grammar.SemanticKind.number;
-	else if (value == "string") semantic = parse.grammar.SemanticKind.string_;
-	else if (value == "comment") semantic = parse.grammar.SemanticKind.comment;
-	else if (value == "operator") semantic = parse.grammar.SemanticKind.operator_;
-	else if (value == "punctuation") semantic = parse.grammar.SemanticKind.punctuation;
-	else if (value == "parameter") semantic = parse.grammar.SemanticKind.parameter;
-	else if (value == "variable") semantic = parse.grammar.SemanticKind.variable;
-	else return false;
-	return true;
+private struct ParsedValue(T) {
+	T value = T.init;
+	bool ok = false;
+}
+
+private struct CollectedAttrArgs {
+	AttrArgument[4] items;
+	size_t count = 0;
+	bool ok = false;
+}
+
+private struct DirectToken {
+	const(char)[] text = null;
+	size_t startByte = 0;
+}
+
+private ParsedValue!(parse.grammar.SemanticKind) parseSemanticKindName(const(char)[] value) {
+	if (value == "none") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.none, true);
+	if (value == "keyword") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.keyword, true);
+	if (value == "identifier") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.identifier, true);
+	if (value == "type") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.type, true);
+	if (value == "function") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.function_, true);
+	if (value == "number") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.number, true);
+	if (value == "string") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.string_, true);
+	if (value == "comment") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.comment, true);
+	if (value == "operator") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.operator_, true);
+	if (value == "punctuation") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.punctuation, true);
+	if (value == "parameter") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.parameter, true);
+	if (value == "variable") return ParsedValue!(parse.grammar.SemanticKind)(parse.grammar.SemanticKind.variable, true);
+	return ParsedValue!(parse.grammar.SemanticKind).init;
 }
 
 private bool applyZeroArgAttribute(const(char)[] tag, ref RuleAttributes attributes) {
@@ -842,14 +857,13 @@ private bool applyZeroArgAttribute(const(char)[] tag, ref RuleAttributes attribu
 	return true;
 }
 
-private bool parseFixityName(const(char)[] value, ref parse.grammar.OperatorKind fixity) {
-	if (value == "prefix") fixity = parse.grammar.OperatorKind.prefix;
-	else if (value == "postfix") fixity = parse.grammar.OperatorKind.postfix;
-	else if (value == "left") fixity = parse.grammar.OperatorKind.infixLeft;
-	else if (value == "right") fixity = parse.grammar.OperatorKind.infixRight;
-	else if (value == "nonassoc") fixity = parse.grammar.OperatorKind.infixNonAssoc;
-	else return false;
-	return true;
+private ParsedValue!(parse.grammar.OperatorKind) parseFixityName(const(char)[] value) {
+	if (value == "prefix") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.prefix, true);
+	if (value == "postfix") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.postfix, true);
+	if (value == "left") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.infixLeft, true);
+	if (value == "right") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.infixRight, true);
+	if (value == "nonassoc") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.infixNonAssoc, true);
+	return ParsedValue!(parse.grammar.OperatorKind).init;
 }
 
 private bool isAsciiWordLiteral(const(char)[] text) {
@@ -860,22 +874,23 @@ private bool isAsciiWordLiteral(const(char)[] text) {
 	return true;
 }
 
-private bool collectAttrArgs(ref LowerContext lower, ecrs.registry.EntityId argsEntity, ref AttrArgument[4] items, ref size_t count) @trusted {
+private CollectedAttrArgs collectAttrArgs(ref LowerContext lower, ecrs.registry.EntityId argsEntity) @trusted {
+	CollectedAttrArgs collected;
 	foreach (child; parse.cst.childrenOf(*lower.store, argsEntity)) {
 		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.attrItem) continue;
-		if (count >= items.length) return false;
+		if (collected.count >= collected.items.length) return CollectedAttrArgs.init;
 		AttrArgument item;
-		size_t ignoredOffset = 0;
 		immutable pairNode = findChildByRule(*lower.store, child, lower.ids.attrKeyValue);
 		if (pairNode != ecrs.registry.invalidEntity) {
-			item.key = directTokenText(lower, pairNode, lower.ids.attrKey, ignoredOffset);
-			item.value = directTokenText(lower, pairNode, lower.ids.attrValue, ignoredOffset);
+			item.key = directToken(lower, pairNode, lower.ids.attrKey).text;
+			item.value = directToken(lower, pairNode, lower.ids.attrValue).text;
 		} else {
-			item.value = directTokenText(lower, child, lower.ids.attrValue, ignoredOffset);
+			item.value = directToken(lower, child, lower.ids.attrValue).text;
 		}
-		items[count++] = item;
+		collected.items[collected.count++] = item;
 	}
-	return true;
+	collected.ok = true;
+	return collected;
 }
 
 private bool applyPrattAttribute(ref LowerContext lower, size_t offset, const(AttrArgument)[] arguments, ref RuleAttributes attributes, ref PegLoadResult result) {
@@ -900,10 +915,12 @@ private bool applyExtendAttribute(ref LowerContext lower, size_t offset, const(A
 		failLower(lower, result, offset, "expected `@extend(targetRule, fixity, anchor)`");
 		return false;
 	}
-	if (!parseFixityName(arguments[1].value, attributes.extendFixity)) {
+	immutable parsedFixity = parseFixityName(arguments[1].value);
+	if (!parsedFixity.ok) {
 		failLower(lower, result, offset, "expected fixity (`left`, `right`, `nonassoc`, `prefix`, or `postfix`) in `@extend`");
 		return false;
 	}
+	attributes.extendFixity = parsedFixity.value;
 	if (arguments[2].key.length == 0) {
 		if (arguments[2].value == "top") attributes.extendAnchor = parse.grammar.PrattAnchorKind.top;
 		else if (arguments[2].value == "bottom") attributes.extendAnchor = parse.grammar.PrattAnchorKind.bottom;
@@ -928,30 +945,37 @@ private bool applyExtendAttribute(ref LowerContext lower, size_t offset, const(A
 }
 
 private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrEntity, ref RuleAttributes attributes, ref PegLoadResult result) @trusted {
-	size_t ignoredOffset = 0;
-	const(char)[] tag = directTokenText(lower, attrEntity, lower.ids.attrName, ignoredOffset);
-	AttrArgument[4] arguments;
-	size_t argCount = 0;
+	const(char)[] tag = directToken(lower, attrEntity, lower.ids.attrName).text;
+	CollectedAttrArgs collected;
+	collected.ok = true;
 	immutable offset = parse.cst.spanOf(*lower.store, attrEntity).startByte;
 	foreach (child; parse.cst.childrenOf(*lower.store, attrEntity)) {
 		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
 		if (childRule == lower.ids.attrArgs) {
-			if (!collectAttrArgs(lower, child, arguments, argCount)) {
+			collected = collectAttrArgs(lower, child);
+			if (!collected.ok) {
 				failLower(lower, result, offset, "too many arguments in rule annotation");
 				return false;
 			}
 		}
 	}
+	const arguments = collected.items[0 .. collected.count];
 	if (tag == "semantic") {
-		if (argCount != 1 || arguments[0].key.length > 0 || !parseSemanticKindName(arguments[0].value, attributes.semanticKind)) {
+		if (arguments.length != 1 || arguments[0].key.length > 0) {
 			failLower(lower, result, offset, "expected valid `@semantic(kind)` annotation argument");
 			return false;
 		}
+		immutable parsedKind = parseSemanticKindName(arguments[0].value);
+		if (!parsedKind.ok) {
+			failLower(lower, result, offset, "expected valid `@semantic(kind)` annotation argument");
+			return false;
+		}
+		attributes.semanticKind = parsedKind.value;
 		attributes.hasSemantic = true;
 		return true;
 	}
 	if (tag == "action") {
-		if (argCount != 1 || arguments[0].key.length > 0 || arguments[0].value.length == 0) {
+		if (arguments.length != 1 || arguments[0].key.length > 0 || arguments[0].value.length == 0) {
 			failLower(lower, result, offset, "expected `@action(name)` annotation argument");
 			return false;
 		}
@@ -959,13 +983,13 @@ private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrE
 		attributes.hasAction = true;
 		return true;
 	}
-	if (tag == "pratt") return applyPrattAttribute(lower, offset, arguments[0 .. argCount], attributes, result);
-	if (tag == "extend") return applyExtendAttribute(lower, offset, arguments[0 .. argCount], attributes, result);
+	if (tag == "pratt") return applyPrattAttribute(lower, offset, arguments, attributes, result);
+	if (tag == "extend") return applyExtendAttribute(lower, offset, arguments, attributes, result);
 	if (tag == "fixit") {
 		failLower(lower, result, offset, "`@fixit` requires a `{ ... }` body and stands alone rather than annotating a rule");
 		return false;
 	}
-	if (argCount > 0) {
+	if (arguments.length > 0) {
 		failLower(lower, result, offset, "unexpected argument on zero-argument rule annotation");
 		return false;
 	}
@@ -1035,9 +1059,8 @@ private parse.grammar.RuleId resolvePrattAtomRule(ref LowerContext lower, const(
 
 private bool lowerPrattArm(ref LowerContext lower, parse.grammar.RuleId ownerRule, parse.grammar.PrattId prattId, ecrs.registry.EntityId armEntity, ref uint currentTier, ref PegLoadResult result) @trusted {
 	RuleAttributes armAttrs;
-	size_t ignoredOffset = 0;
-	const(char)[] fixityText = directTokenText(lower, armEntity, lower.ids.fixity, ignoredOffset);
-	const(char)[] armName = directTokenText(lower, armEntity, lower.ids.ident, ignoredOffset);
+	const(char)[] fixityText = directToken(lower, armEntity, lower.ids.fixity).text;
+	const(char)[] armName = directToken(lower, armEntity, lower.ids.ident).text;
 	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
 	immutable offset = parse.cst.spanOf(*lower.store, armEntity).startByte;
@@ -1055,8 +1078,8 @@ private bool lowerPrattArm(ref LowerContext lower, parse.grammar.RuleId ownerRul
 		failLower(lower, result, offset, "`@pratt` and `@extend` cannot be applied to an inline Pratt arm");
 		return false;
 	}
-	parse.grammar.OperatorKind fixity = parse.grammar.OperatorKind.infixLeft;
-	if (armName.length == 0 || choiceEntity == ecrs.registry.invalidEntity || !parseFixityName(fixityText, fixity)) {
+	immutable parsedFixity = parseFixityName(fixityText);
+	if (armName.length == 0 || choiceEntity == ecrs.registry.invalidEntity || !parsedFixity.ok) {
 		failLower(lower, result, offset, "malformed Pratt operator arm");
 		return false;
 	}
@@ -1076,7 +1099,7 @@ private bool lowerPrattArm(ref LowerContext lower, parse.grammar.RuleId ownerRul
 	immutable opExpr = lowerChoice(lower, choiceEntity, result, 0);
 	if (lower.failed || opExpr == parse.grammar.invalidExpr) return false;
 	parse.grammar.setRuleBody(*lower.target, armRuleId, opExpr);
-	return registerPrattOpFromExpr(lower, ownerRule, armRuleId, opExpr, fixity, parse.grammar.PrattAnchorKind.inlineTier, currentTier, null, offset, result);
+	return registerPrattOpFromExpr(lower, ownerRule, armRuleId, opExpr, parsedFixity.value, parse.grammar.PrattAnchorKind.inlineTier, currentTier, null, offset, result);
 }
 
 private bool lowerPrattRule(ref LowerContext lower, parse.grammar.RuleId ruleId, const(char)[] ruleName, ref const RuleAttributes attributes, ecrs.registry.EntityId ruleEntity, parse.grammar.ExprId atomExpr, ref PegLoadResult result) @trusted {
@@ -1108,8 +1131,7 @@ private bool lowerPrattRule(ref LowerContext lower, parse.grammar.RuleId ruleId,
 		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.prattItem) continue;
 		immutable tierEntity = findChildByRule(*lower.store, child, lower.ids.prattTier);
 		if (tierEntity != ecrs.registry.invalidEntity) {
-			size_t ignoredOffset = 0;
-			const tierNameText = directTokenText(lower, tierEntity, lower.ids.tierName, ignoredOffset);
+			const tierNameText = directToken(lower, tierEntity, lower.ids.tierName).text;
 			currentTier = parse.grammar.addPrattTier(*lower.target, prattId, tierNameText);
 			if (currentTier == uint.max) {
 				failLower(lower, result, parse.cst.spanOf(*lower.store, tierEntity).startByte, "allocation refused while adding Pratt tier");
@@ -1141,12 +1163,11 @@ private struct PendingFixit {
 	bool hasTier = false;
 }
 
-private bool parseFixitTierName(const(char)[] value, ref parse.grammar.FixitTier tier) {
-	if (value == "auto" || value == "automatic") tier = parse.grammar.FixitTier.automatic;
-	else if (value == "fingerprint") tier = parse.grammar.FixitTier.fingerprint;
-	else if (value == "errorProduction") tier = parse.grammar.FixitTier.errorProduction;
-	else return false;
-	return true;
+private ParsedValue!(parse.grammar.FixitTier) parseFixitTierName(const(char)[] value) {
+	if (value == "auto" || value == "automatic") return ParsedValue!(parse.grammar.FixitTier)(parse.grammar.FixitTier.automatic, true);
+	if (value == "fingerprint") return ParsedValue!(parse.grammar.FixitTier)(parse.grammar.FixitTier.fingerprint, true);
+	if (value == "errorProduction") return ParsedValue!(parse.grammar.FixitTier)(parse.grammar.FixitTier.errorProduction, true);
+	return ParsedValue!(parse.grammar.FixitTier).init;
 }
 
 private struct FixitValueResult {
@@ -1155,19 +1176,18 @@ private struct FixitValueResult {
 }
 
 private FixitValueResult lowerFixitValue(ref LowerContext lower, ecrs.registry.EntityId valueEntity, ref fp.string.String output, ref PegLoadResult result) @trusted {
-	size_t tokenOffset = 0;
-	const rawString = directTokenText(lower, valueEntity, lower.ids.stringLit, tokenOffset);
-	if (rawString.length > 0) {
-		immutable ok = decodeStringLiteral(lower, rawString, tokenOffset, output, result);
+	const rawToken = directToken(lower, valueEntity, lower.ids.stringLit);
+	if (rawToken.text.length > 0) {
+		immutable ok = decodeStringLiteral(lower, rawToken.text, rawToken.startByte, output, result);
 		return FixitValueResult(ok, true);
 	}
-	const bareValue = directTokenText(lower, valueEntity, lower.ids.attrValue, tokenOffset);
-	if (bareValue.length == 0) {
+	const bareToken = directToken(lower, valueEntity, lower.ids.attrValue);
+	if (bareToken.text.length == 0) {
 		failLower(lower, result, parse.cst.spanOf(*lower.store, valueEntity).startByte, "missing value in `@fixit` field");
 		return FixitValueResult.init;
 	}
-	if (!fp.string.append(output, bareValue)) {
-		failLower(lower, result, tokenOffset, "allocation refused");
+	if (!fp.string.append(output, bareToken.text)) {
+		failLower(lower, result, bareToken.startByte, "allocation refused");
 		return FixitValueResult.init;
 	}
 	return FixitValueResult(true, false);
@@ -1195,22 +1215,20 @@ private bool assignFixitStringField(ref LowerContext lower, size_t offset, bool 
 private bool lowerFixitSampleField(ref LowerContext lower, ecrs.registry.EntityId sampleFieldEntity, ref PendingFixit pending, ref PegLoadResult result) @trusted {
 	foreach (child; parse.cst.childrenOf(*lower.store, sampleFieldEntity)) {
 		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.fixitSample) continue;
-		size_t nameOffset = 0;
-		const varName = directTokenText(lower, child, lower.ids.ident, nameOffset);
-		size_t stringOffset = 0;
-		const rawSample = directTokenText(lower, child, lower.ids.stringLit, stringOffset);
-		if (varName.length == 0 || rawSample.length < 2) {
+		const nameToken = directToken(lower, child, lower.ids.ident);
+		const sampleToken = directToken(lower, child, lower.ids.stringLit);
+		if (nameToken.text.length == 0 || sampleToken.text.length < 2) {
 			failLower(lower, result, parse.cst.spanOf(*lower.store, child).startByte, "malformed `sample:` binding in `@fixit`");
 			return false;
 		}
 		parse.grammar.MetaSample entry;
-		if (!fp.string.append(entry.name, varName) || !decodeStringLiteral(lower, rawSample, stringOffset, entry.sampleText, result)) {
+		if (!fp.string.append(entry.name, nameToken.text) || !decodeStringLiteral(lower, sampleToken.text, sampleToken.startByte, entry.sampleText, result)) {
 			fp.lifecycle.endLifetime(entry);
-			if (!lower.failed) failLower(lower, result, nameOffset, "allocation refused while storing `@fixit` sample");
+			if (!lower.failed) failLower(lower, result, nameToken.startByte, "allocation refused while storing `@fixit` sample");
 			return false;
 		}
 		if (!fp.dynarray.pushBack(pending.samples, entry)) {
-			failLower(lower, result, nameOffset, "allocation refused while storing `@fixit` sample");
+			failLower(lower, result, nameToken.startByte, "allocation refused while storing `@fixit` sample");
 			return false;
 		}
 	}
@@ -1218,8 +1236,9 @@ private bool lowerFixitSampleField(ref LowerContext lower, ecrs.registry.EntityI
 }
 
 private bool lowerFixitKeyValue(ref LowerContext lower, ecrs.registry.EntityId pairEntity, ref PendingFixit pending, ref PegLoadResult result) @trusted {
-	size_t keyOffset = 0;
-	const fieldKey = directTokenText(lower, pairEntity, lower.ids.fixitKey, keyOffset);
+	const keyToken = directToken(lower, pairEntity, lower.ids.fixitKey);
+	const fieldKey = keyToken.text;
+	immutable keyOffset = keyToken.startByte;
 	immutable valueEntity = findChildByRule(*lower.store, pairEntity, lower.ids.fixitValue);
 	if (fieldKey.length == 0 || valueEntity == ecrs.registry.invalidEntity) {
 		failLower(lower, result, parse.cst.spanOf(*lower.store, pairEntity).startByte, "malformed field in `@fixit` block");
@@ -1257,10 +1276,12 @@ private bool lowerFixitKeyValue(ref LowerContext lower, ecrs.registry.EntityId p
 			failLower(lower, result, keyOffset, "duplicate `tier` in `@fixit` block");
 			return false;
 		}
-		if (valueResult.wasString || !parseFixitTierName(fp.string.slice(decoded), pending.tier)) {
+		immutable parsedTier = parseFixitTierName(fp.string.slice(decoded));
+		if (valueResult.wasString || !parsedTier.ok) {
 			failLower(lower, result, keyOffset, "expected `auto`, `automatic`, `fingerprint`, or `errorProduction` for `@fixit` tier");
 			return false;
 		}
+		pending.tier = parsedTier.value;
 		pending.hasTier = true;
 		return true;
 	}
@@ -1322,8 +1343,7 @@ private bool lowerFixitDef(ref LowerContext lower, ecrs.registry.EntityId entity
 
 private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
 	RuleAttributes attributes;
-	size_t ignoredOffset = 0;
-	const(char)[] ruleName = directTokenText(lower, entity, lower.ids.ident, ignoredOffset);
+	const(char)[] ruleName = directToken(lower, entity, lower.ids.ident).text;
 	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
 	bool hasPrattItems = false;
@@ -1448,8 +1468,7 @@ private parse.grammar.ExprId lowerPrefix(ref LowerContext lower, ecrs.registry.E
 
 private parse.grammar.ExprId lowerCut(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
 	parse.grammar.LabelId label = parse.grammar.invalidLabel;
-	size_t ignoredOffset = 0;
-	const labelText = directTokenText(lower, entity, lower.ids.labelName, ignoredOffset);
+	const labelText = directToken(lower, entity, lower.ids.labelName).text;
 	if (labelText.length > 0) {
 		label = parse.grammar.internLabel(*lower.target, labelText);
 		if (label == parse.grammar.invalidLabel) {
@@ -1489,8 +1508,7 @@ private parse.grammar.ExprId lowerPostfix(ref LowerContext lower, ecrs.registry.
 // bounded: depth is capped at `maxPegDepth`
 private parse.grammar.ExprId lowerRecover(ref LowerContext lower, ecrs.registry.EntityId entity, parse.grammar.ExprId bodyExpr, ref PegLoadResult result, size_t depth) @trusted {
 	parse.grammar.LabelId label = parse.grammar.invalidLabel;
-	size_t ignoredOffset = 0;
-	const labelText = directTokenText(lower, entity, lower.ids.labelName, ignoredOffset);
+	const labelText = directToken(lower, entity, lower.ids.labelName).text;
 	if (labelText.length > 0) {
 		label = parse.grammar.internLabel(*lower.target, labelText);
 		if (label == parse.grammar.invalidLabel) {
@@ -1524,23 +1542,19 @@ private parse.grammar.ExprId lowerPrimary(ref LowerContext lower, ecrs.registry.
 			return anyId;
 		}
 		if (ruleId == lower.ids.stringTerm) {
-			size_t litOffset = 0;
-			const raw = directTokenText(lower, child, lower.ids.stringLit, litOffset);
-			return lowerStringLiteral(lower, raw, litOffset, result);
+			const raw = directToken(lower, child, lower.ids.stringLit);
+			return lowerStringLiteral(lower, raw.text, raw.startByte, result);
 		}
 		if (ruleId == lower.ids.classTerm) {
-			size_t classOffset = 0;
-			const raw = directTokenText(lower, child, lower.ids.charClass, classOffset);
-			return lowerCharClass(lower, raw, classOffset, result);
+			const raw = directToken(lower, child, lower.ids.charClass);
+			return lowerCharClass(lower, raw.text, raw.startByte, result);
 		}
 		if (ruleId == lower.ids.unicodeTerm) {
-			size_t uniOffset = 0;
-			const raw = directTokenText(lower, child, lower.ids.unicodeClass, uniOffset);
-			return lowerUnicodeClass(lower, raw, uniOffset, result);
+			const raw = directToken(lower, child, lower.ids.unicodeClass);
+			return lowerUnicodeClass(lower, raw.text, raw.startByte, result);
 		}
 		if (ruleId == lower.ids.ruleRef) {
-			size_t ignoredOffset = 0;
-			const ruleName = directTokenText(lower, child, lower.ids.ident, ignoredOffset);
+			const ruleName = directToken(lower, child, lower.ids.ident).text;
 			immutable refRuleId = parse.grammar.addRule(*lower.target, ruleName);
 			if (refRuleId == parse.grammar.invalidRule) {
 				failLower(lower, result, 0, "allocation refused");
@@ -1555,19 +1569,16 @@ private parse.grammar.ExprId lowerPrimary(ref LowerContext lower, ecrs.registry.
 	return parse.grammar.invalidExpr;
 }
 
-private const(char)[] directTokenText(ref const LowerContext lower, ecrs.registry.EntityId parent, parse.grammar.RuleId ruleId, ref size_t outStartByte) @trusted {
+private DirectToken directToken(ref const LowerContext lower, ecrs.registry.EntityId parent, parse.grammar.RuleId ruleId) @trusted {
 	immutable tokenIndex = parse.cst.findDirectTokenByRule(*lower.store, lower.root, parent, ruleId);
 	if (tokenIndex != fp.pointer.notFound) {
 		immutable entry = parse.cst.documentTokensOf(*lower.store, lower.root)[tokenIndex];
-		outStartByte = entry.startByte;
-		return parse.cst.tokenTextOf(*lower.store, lower.root, entry);
+		return DirectToken(parse.cst.tokenTextOf(*lower.store, lower.root, entry), entry.startByte);
 	}
 	immutable child = findChildByRule(*lower.store, parent, ruleId);
-	if (child != ecrs.registry.invalidEntity) {
-		outStartByte = parse.cst.spanOf(*lower.store, child).startByte;
-		return parse.cst.textOf(*lower.store, lower.root, child);
-	}
-	return null;
+	if (child != ecrs.registry.invalidEntity)
+		return DirectToken(parse.cst.textOf(*lower.store, lower.root, child), parse.cst.spanOf(*lower.store, child).startByte);
+	return DirectToken.init;
 }
 
 private ecrs.registry.EntityId findChildByRule(ref const ecrs.context.Context store, ecrs.registry.EntityId parent, parse.grammar.RuleId ruleId) {
@@ -1577,66 +1588,57 @@ private ecrs.registry.EntityId findChildByRule(ref const ecrs.context.Context st
 	return ecrs.registry.invalidEntity;
 }
 
-private uint decodeHexSlice(const(char)[] slice, ref size_t cursor, size_t count, ref bool ok) {
-	if (cursor + count > slice.length) {
-		ok = false;
-		return 0;
-	}
+private ParsedValue!uint decodeHexSlice(const(char)[] slice, ref size_t cursor, size_t count) {
+	if (cursor + count > slice.length) return ParsedValue!uint.init;
 	uint value = 0;
 	foreach (i; 0 .. count) {
 		immutable digit = slice[cursor++];
 		if (digit >= '0' && digit <= '9') value = (value << 4) | cast(uint)(digit - '0');
 		else if (digit >= 'a' && digit <= 'f') value = (value << 4) | cast(uint)(10 + digit - 'a');
 		else if (digit >= 'A' && digit <= 'F') value = (value << 4) | cast(uint)(10 + digit - 'A');
-		else {
-			ok = false;
-			return 0;
-		}
+		else return ParsedValue!uint.init;
 	}
-	return value;
+	return ParsedValue!uint(value, true);
 }
 
-private uint readEscapedUnit(const(char)[] slice, ref size_t cursor, ref bool ok) {
-	if (cursor >= slice.length) {
-		ok = false;
-		return 0;
-	}
+private ParsedValue!uint readEscapedUnit(const(char)[] slice, ref size_t cursor) {
+	if (cursor >= slice.length) return ParsedValue!uint.init;
 	immutable escaped = slice[cursor++];
 	switch (escaped) {
 		case 'n':
-			return '\n';
+			return ParsedValue!uint('\n', true);
 		case 'r':
-			return '\r';
+			return ParsedValue!uint('\r', true);
 		case 't':
-			return '\t';
+			return ParsedValue!uint('\t', true);
 		case 'v':
-			return '\v';
+			return ParsedValue!uint('\v', true);
 		case 'f':
-			return '\f';
+			return ParsedValue!uint('\f', true);
 		case 'a':
-			return '\a';
+			return ParsedValue!uint('\a', true);
 		case 'b':
-			return '\b';
+			return ParsedValue!uint('\b', true);
 		case '\\':
-			return '\\';
+			return ParsedValue!uint('\\', true);
 		case '\'':
-			return '\'';
+			return ParsedValue!uint('\'', true);
 		case '"':
-			return '"';
+			return ParsedValue!uint('"', true);
 		case '-':
-			return '-';
+			return ParsedValue!uint('-', true);
 		case ']':
-			return ']';
+			return ParsedValue!uint(']', true);
 		case '[':
-			return '[';
+			return ParsedValue!uint('[', true);
 		case 'x':
-			return decodeHexSlice(slice, cursor, 2, ok);
+			return decodeHexSlice(slice, cursor, 2);
 		case 'u':
-			return decodeHexSlice(slice, cursor, 4, ok);
+			return decodeHexSlice(slice, cursor, 4);
 		case 'U':
-			return decodeHexSlice(slice, cursor, 8, ok);
+			return decodeHexSlice(slice, cursor, 8);
 		default:
-			return cast(uint) escaped;
+			return ParsedValue!uint(cast(uint) escaped, true);
 	}
 }
 
@@ -1651,13 +1653,12 @@ private bool decodeStringLiteral(ref LowerContext lower, const(char)[] raw, size
 		uint codepoint = 0;
 		if (inner[cursor] == '\\') {
 			++cursor;
-			bool ok;
-			ok = true;
-			codepoint = readEscapedUnit(inner, cursor, ok);
-			if (!ok) {
+			immutable escaped = readEscapedUnit(inner, cursor);
+			if (!escaped.ok) {
 				failLower(lower, result, baseOffset + 1 + cursor, "invalid escape in PEG string literal");
 				return false;
 			}
+			codepoint = escaped.value;
 		} else {
 			immutable decoded = fp.string.utf.decode(inner, cursor);
 			codepoint = decoded.valid ? decoded.codepoint : fp.string.utf.replacementCharacter;
@@ -1680,13 +1681,13 @@ private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, const(ch
 	return created;
 }
 
-private uint readClassUnit(const(char)[] inner, ref size_t cursor, ref bool ok) {
+private ParsedValue!uint readClassUnit(const(char)[] inner, ref size_t cursor) {
 	if (inner[cursor] == '\\') {
 		++cursor;
-		return readEscapedUnit(inner, cursor, ok);
+		return readEscapedUnit(inner, cursor);
 	}
 	immutable decoded = fp.string.utf.decode(inner, cursor);
-	return decoded.valid ? decoded.codepoint : fp.string.utf.replacementCharacter;
+	return ParsedValue!uint(decoded.valid ? decoded.codepoint : fp.string.utf.replacementCharacter, true);
 }
 
 private struct ParsedUnicodeEscape {
@@ -1769,21 +1770,21 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[
 			else unicodePosMask |= parsed.property;
 			continue;
 		}
-		bool ok;
-		ok = true;
-		immutable low = readClassUnit(inner, cursor, ok);
-		if (!ok) {
+		immutable lowUnit = readClassUnit(inner, cursor);
+		if (!lowUnit.ok) {
 			failLower(lower, result, baseOffset + cursor, "invalid escape in PEG character class");
 			return parse.grammar.invalidExpr;
 		}
+		immutable low = lowUnit.value;
 		uint high = low;
 		if (cursor + 1 < inner.length && inner[cursor] == '-') {
 			++cursor;
-			high = readClassUnit(inner, cursor, ok);
-			if (!ok) {
+			immutable highUnit = readClassUnit(inner, cursor);
+			if (!highUnit.ok) {
 				failLower(lower, result, baseOffset + cursor, "invalid range end in PEG character class");
 				return parse.grammar.invalidExpr;
 			}
+			high = highUnit.value;
 			if (high < low) {
 				failLower(lower, result, baseOffset + cursor, "reversed range in PEG character class");
 				return parse.grammar.invalidExpr;

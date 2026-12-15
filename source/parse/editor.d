@@ -310,8 +310,9 @@ fp.dynarray.DynamicArray!DocumentSymbol collectDocumentSymbols(ref const parse.g
 		if (node.ruleId < fp.dynarray.size(grammar.rules) && node.byteLength > 0) {
 			const rule = &grammar.rules[node.ruleId];
 			if (rule.role == parse.grammar.RuleRole.symbol || rule.topLevel == parse.grammar.TopLevelPolicy.topLevelItem) {
-				parse.cst.ByteSpan nameSpan;
-				if (findFirstIdentifierSpan(grammar, store, root, frame.entity, nameSpan, 0)) {
+				immutable foundSpan = findFirstIdentifierSpan(grammar, store, root, frame.entity, 0);
+				if (!foundSpan.isNull) {
+					immutable nameSpan = foundSpan.get;
 					const source = parse.cst.sourceOf(store, root);
 					if (nameSpan.endByte <= source.length && nameSpan.startByte < nameSpan.endByte) {
 						const nameText = source[nameSpan.startByte .. nameSpan.endByte];
@@ -645,48 +646,44 @@ private bool collectFoldsRecursive(ref const parse.grammar.CompiledGrammar gramm
 	return emitCommentFoldsInRange(grammar, source, lineStarts, docTokens, tokenCursor, tokenEnd, ranges);
 }
 
-private bool findIdentifierInTokenRange(ref const parse.grammar.CompiledGrammar grammar, const(parse.cst.TokenEntry)[] docTokens, size_t startIndex, size_t endIndex, ref parse.cst.ByteSpan outSpan) @trusted {
-	if (docTokens.length == 0 || startIndex >= endIndex || endIndex > docTokens.length) return false;
+private std.typecons.Nullable!(parse.cst.ByteSpan) findIdentifierInTokenRange(ref const parse.grammar.CompiledGrammar grammar, const(parse.cst.TokenEntry)[] docTokens, size_t startIndex, size_t endIndex) @trusted {
+	if (docTokens.length == 0 || startIndex >= endIndex || endIndex > docTokens.length) return typeof(return).init;
 	immutable ruleCount = fp.dynarray.size(grammar.rules);
 	const rulesPtr = grammar.rules.ptr;
 	foreach (index; startIndex .. endIndex) {
 		immutable entry = docTokens[index];
 		if (entry.ruleId >= ruleCount || entry.byteLength == 0) continue;
-		if (rulesPtr[entry.ruleId].semanticKind == parse.grammar.SemanticKind.identifier) {
-			outSpan = parse.cst.ByteSpan(entry.startByte, cast(size_t) entry.startByte + entry.byteLength);
-			return true;
-		}
+		if (rulesPtr[entry.ruleId].semanticKind == parse.grammar.SemanticKind.identifier)
+			return typeof(return)(parse.cst.ByteSpan(entry.startByte, cast(size_t) entry.startByte + entry.byteLength));
 	}
-	return false;
+	return typeof(return).init;
 }
 
 // bounded: depth is capped at `parse.cst.maxCstDepth`
-private bool findFirstIdentifierSpan(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root, ecrs.registry.EntityId entity, ref parse.cst.ByteSpan outSpan, size_t depth) @trusted {
-	if (depth >= parse.cst.maxCstDepth) return false;
+private std.typecons.Nullable!(parse.cst.ByteSpan) findFirstIdentifierSpan(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root, ecrs.registry.EntityId entity, size_t depth) @trusted {
+	if (depth >= parse.cst.maxCstDepth) return typeof(return).init;
 	immutable node = parse.cst.syntaxNodeOf(store, entity);
 	if (depth > 0 && node.ruleId < fp.dynarray.size(grammar.rules)) {
 		const rule = &grammar.rules[node.ruleId];
-		if (rule.semanticKind == parse.grammar.SemanticKind.identifier) {
-			outSpan = parse.cst.ByteSpan(node.startByte, node.startByte + node.byteLength);
-			return true;
-		}
+		if (rule.semanticKind == parse.grammar.SemanticKind.identifier)
+			return typeof(return)(parse.cst.ByteSpan(node.startByte, node.startByte + node.byteLength));
 		// Do not steal an identifier from a nested symbol declaration.
 		if (rule.role == parse.grammar.RuleRole.symbol || rule.topLevel == parse.grammar.TopLevelPolicy.topLevelItem)
-			return false;
+			return typeof(return).init;
 	}
 	const docTokens = parse.cst.documentTokensOf(store, root);
 	size_t tokenCursor = node.firstToken;
 	immutable tokenEnd = cast(size_t) node.firstToken + node.tokenCount;
 	foreach (child; parse.cst.childrenOf(store, entity)) {
 		immutable childNode = parse.cst.syntaxNodeOf(store, child);
-		if (findIdentifierInTokenRange(grammar, docTokens, tokenCursor, childNode.firstToken, outSpan))
-			return true;
-		if (findFirstIdentifierSpan(grammar, store, root, child, outSpan, depth + 1))
-			return true;
+		immutable beforeChild = findIdentifierInTokenRange(grammar, docTokens, tokenCursor, childNode.firstToken);
+		if (!beforeChild.isNull) return beforeChild;
+		immutable insideChild = findFirstIdentifierSpan(grammar, store, root, child, depth + 1);
+		if (!insideChild.isNull) return insideChild;
 		immutable childEnd = cast(size_t) childNode.firstToken + childNode.tokenCount;
 		if (childEnd > tokenCursor) tokenCursor = childEnd;
 	}
-	return findIdentifierInTokenRange(grammar, docTokens, tokenCursor, tokenEnd, outSpan);
+	return findIdentifierInTokenRange(grammar, docTokens, tokenCursor, tokenEnd);
 }
 
 

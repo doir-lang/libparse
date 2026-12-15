@@ -422,8 +422,23 @@ size_t boundedEditDistance(const(char)[] first, const(char)[] second, size_t max
 
 // --- package helpers ---------------------------------------------------------
 
+/// Result of probing the base grammar without recovery (`captureBaseFailure`).
+package(parse) struct BaseFailureResult {
+	FailureContext failure; /// Furthest failure snapshot when `matched` is false.
+	bool matched = false; /// True if the base grammar accepted the entire input cleanly.
+}
+
+/// Result of running a failure-only bytecode subprogram (`executeSubprogram`).
+/// Release `events` with `scope(exit) fp.dynarray.free(result.events)`.
+package(parse) struct SubprogramResult {
+	size_t endOffset = 0; /// Exclusive byte offset reached when `matched` is true.
+	fp.dynarray.DynamicArray!(parse.cst.ParseEvent) events; /// Parse events emitted during subprogram execution.
+	MetaCapture[maxMetaCaptures] captures; /// Captured metavariable byte spans.
+	bool matched = false; /// True if the subprogram halted cleanly.
+}
+
 /// Runs `grammar` on `source` with recovery disabled and returns whether it succeeded cleanly along with the furthest `FailureContext` on failure.
-package(parse) bool captureBaseFailure(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, ref FailureContext failure) @trusted {
+package(parse) BaseFailureResult captureBaseFailure(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source) @trusted {
 	VmState state;
 	scope(exit) freeVmState(state);
 	ParseOptions probeOptions;
@@ -431,16 +446,20 @@ package(parse) bool captureBaseFailure(ref const parse.grammar.CompiledGrammar g
 	probeOptions.maxSteps = defaultMaxSteps;
 	initVmState(state, &grammar, source, probeOptions, true);
 
+	BaseFailureResult result;
 	immutable matched = executeSingleRule(state, grammar.startRule);
-	if (matched && state.offset == source.length && !state.allocationFailed) return true;
+	if (matched && state.offset == source.length && !state.allocationFailed) {
+		result.matched = true;
+		return result;
+	}
 	state.offset = state.furthestOffset;
 	state.callStack.count = 0;
-	failure = buildFailureContext(state);
-	return false;
+	result.failure = buildFailureContext(state);
+	return result;
 }
 
-/// Executes an arbitrary bytecode entry point (such as a Tier-2 error production) at `startOffset`, populating `events` and metavariable `captures`.
-package(parse) bool executeSubprogram(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, uint entryPc, size_t startOffset, ref size_t endOffset, ref fp.dynarray.DynamicArray!(parse.cst.ParseEvent) events, ref MetaCapture[maxMetaCaptures] captures) @trusted {
+/// Executes an arbitrary bytecode entry point (such as a Tier-2 error production) at `startOffset`, returning matched offset, events, and metavariable captures.
+package(parse) SubprogramResult executeSubprogram(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, uint entryPc, size_t startOffset) @trusted {
 	VmState state;
 	scope(exit) freeVmState(state);
 	ParseOptions probeOptions;
@@ -450,13 +469,18 @@ package(parse) bool executeSubprogram(ref const parse.grammar.CompiledGrammar gr
 	state.offset = startOffset;
 	state.instructionIndex = entryPc;
 
-	if (!runVmLoop(state)) return false;
-	endOffset = state.offset;
-	captures = state.captures;
+	SubprogramResult result;
+	if (!runVmLoop(state)) return result;
 	foreach (i; 0 .. state.events.count) {
-		if (!fp.dynarray.pushBack(events, state.events.items[i])) return false;
+		if (!fp.dynarray.pushBack(result.events, state.events.items[i])) {
+			fp.dynarray.free(result.events);
+			return SubprogramResult.init;
+		}
 	}
-	return true;
+	result.endOffset = state.offset;
+	result.captures = state.captures;
+	result.matched = true;
+	return result;
 }
 
 

@@ -633,8 +633,8 @@ private bool parseGoodTemplate(const(char)[] text, const(const(char)[])[] metaNa
 private bool compileFingerprint(ref const parse.grammar.CompiledGrammar grammar, ref FixitTable table, size_t exampleIndex, ref const FixitExample example) @trusted {
 	const badText = fp.string.slice(example.badTemplate);
 	const goodText = fp.string.slice(example.goodTemplate);
-	parse.vm.FailureContext failure;
-	if (parse.vm.captureBaseFailure(grammar, badText, failure)) {
+	const probe = parse.vm.captureBaseFailure(grammar, badText);
+	if (probe.matched) {
 		cast(void) pushCompileFailure(table, exampleIndex, fp.pointer.notFound, VerifyFailureKind.badExampleAccepted, "bad example parsed cleanly under base grammar");
 		return false;
 	}
@@ -648,11 +648,11 @@ private bool compileFingerprint(ref const parse.grammar.CompiledGrammar grammar,
 
 	FingerprintEntry entry;
 	entry.exampleIndex = exampleIndex;
-	entry.relativeStart = cast(ptrdiff_t) prefix - cast(ptrdiff_t) failure.failureOffset;
+	entry.relativeStart = cast(ptrdiff_t) prefix - cast(ptrdiff_t) probe.failure.failureOffset;
 	entry.deleteLength = badText.length - prefix - suffix;
-	entry.ruleStack = failure.ruleStack;
-	entry.ruleStackLength = failure.ruleStackLength;
-	if (!cloneIntoField(entry.expectedText, failure.expectedText) || !cloneIntoField(entry.unexpectedText, failure.unexpectedText) || !cloneIntoField(entry.replacement, goodText[prefix .. goodText.length - suffix]) || !cloneIntoField(entry.code, fp.string.slice(example.code)) || !cloneIntoField(entry.message, fp.string.slice(example.message)) || !cloneIntoField(entry.fixTitle, fp.string.slice(example.fixTitle))) {
+	entry.ruleStack = probe.failure.ruleStack;
+	entry.ruleStackLength = probe.failure.ruleStackLength;
+	if (!cloneIntoField(entry.expectedText, probe.failure.expectedText) || !cloneIntoField(entry.unexpectedText, probe.failure.unexpectedText) || !cloneIntoField(entry.replacement, goodText[prefix .. goodText.length - suffix]) || !cloneIntoField(entry.code, fp.string.slice(example.code)) || !cloneIntoField(entry.message, fp.string.slice(example.message)) || !cloneIntoField(entry.fixTitle, fp.string.slice(example.fixTitle))) {
 		fp.lifecycle.endLifetime(entry);
 		return false;
 	}
@@ -677,8 +677,14 @@ private void checkFingerprintCollisions(ref const FixitTable table, ref VerifyRe
 	}
 }
 
-private std.typecons.Nullable!(fp.string.String) instantiateTemplate(const(char)[] templateText, ref const fp.dynarray.DynamicArray!MetaSample samples, ref bool missingBinding) @trusted {
-	fp.string.String output;
+private struct InstantiatedTemplate {
+	fp.string.String text;
+	bool ok = false;
+	bool missingBinding = false;
+}
+
+private InstantiatedTemplate instantiateTemplate(const(char)[] templateText, ref const fp.dynarray.DynamicArray!MetaSample samples) @trusted {
+	InstantiatedTemplate result;
 	size_t cursor = 0;
 	while (cursor < templateText.length) {
 		if (templateText[cursor] == '$' && cursor + 1 < templateText.length && fp.string.ascii.isLetter(templateText[cursor + 1])) {
@@ -700,45 +706,41 @@ private std.typecons.Nullable!(fp.string.String) instantiateTemplate(const(char)
 				}
 			}
 			if (!found) {
-				missingBinding = true;
-				fp.string.free(output);
-				return typeof(return).init;
+				fp.string.free(result.text);
+				result.missingBinding = true;
+				return result;
 			}
-			if (!fp.string.append(output, value)) {
-				fp.string.free(output);
-				return typeof(return).init;
+			if (!fp.string.append(result.text, value)) {
+				fp.string.free(result.text);
+				return result;
 			}
 			continue;
 		}
-		if (!fp.string.append(output, templateText[cursor .. cursor + 1])) {
-			fp.string.free(output);
-			return typeof(return).init;
+		if (!fp.string.append(result.text, templateText[cursor .. cursor + 1])) {
+			fp.string.free(result.text);
+			return result;
 		}
 		++cursor;
 	}
-	return typeof(return)(output);
+	result.ok = true;
+	return result;
 }
 
 private void verifySingleExample(ref const parse.grammar.CompiledGrammar grammar, ref const FixitSet set, ref const FixitTable table, size_t exampleIndex, ref VerifyReport report) @trusted {
 	const example = &set.examples[exampleIndex];
-	bool missingBinding;
-	missingBinding = false;
-	std.typecons.Nullable!(fp.string.String) badSample;
-	badSample = instantiateTemplate(fp.string.slice(example.badTemplate), example.samples, missingBinding);
-	std.typecons.Nullable!(fp.string.String) goodSample;
-	goodSample = instantiateTemplate(fp.string.slice(example.goodTemplate), example.samples, missingBinding);
-	scope(exit) if (!badSample.isNull) fp.string.free(badSample.get);
-	scope(exit) if (!goodSample.isNull) fp.string.free(goodSample.get);
-	if (missingBinding || badSample.isNull || goodSample.isNull) {
+	auto badSample = instantiateTemplate(fp.string.slice(example.badTemplate), example.samples);
+	scope(exit) fp.string.free(badSample.text);
+	auto goodSample = instantiateTemplate(fp.string.slice(example.goodTemplate), example.samples);
+	scope(exit) fp.string.free(goodSample.text);
+	if (!badSample.ok || !goodSample.ok || badSample.missingBinding || goodSample.missingBinding) {
 		cast(void) pushVerifyFailure(report, exampleIndex, fp.pointer.notFound, VerifyFailureKind.missingSampleBinding, "metavariable lacks a sample binding for verification");
 		return;
 	}
-	const badSlice = fp.string.slice(badSample.get);
-	const goodSlice = fp.string.slice(goodSample.get);
+	const badSlice = fp.string.slice(badSample.text);
+	const goodSlice = fp.string.slice(goodSample.text);
 
 	// 1. Base grammar must reject bad sample.
-	parse.vm.FailureContext baseFailure;
-	if (parse.vm.captureBaseFailure(grammar, badSlice, baseFailure)) {
+	if (parse.vm.captureBaseFailure(grammar, badSlice).matched) {
 		cast(void) pushVerifyFailure(report, exampleIndex, fp.pointer.notFound, VerifyFailureKind.badExampleAccepted, "bad sample parsed cleanly under base grammar");
 		return;
 	}
@@ -780,11 +782,9 @@ private void verifyTier2Uniqueness(ref const parse.grammar.CompiledGrammar gramm
 	foreach (i; 0 .. fp.dynarray.size(table.productions)) {
 		const production = &table.productions[i];
 		if (production.exampleIndex == exampleIndex) continue;
-		size_t endOffset = 0;
-		fp.dynarray.DynamicArray!(parse.cst.ParseEvent) probeEvents;
-		scope(exit) fp.dynarray.free(probeEvents);
-		parse.vm.MetaCapture[parse.vm.maxMetaCaptures] captures;
-		if (parse.vm.executeSubprogram(grammar, badSlice, production.entryPc, 0, endOffset, probeEvents, captures) && endOffset == badSlice.length) {
+		auto subprogram = parse.vm.executeSubprogram(grammar, badSlice, production.entryPc, 0);
+		scope(exit) fp.dynarray.free(subprogram.events);
+		if (subprogram.matched && subprogram.endOffset == badSlice.length) {
 			cast(void) pushVerifyFailure(report, exampleIndex, production.exampleIndex, VerifyFailureKind.fingerprintCollision, "two Tier-2 error productions match the same bad sample");
 		}
 	}
@@ -801,23 +801,19 @@ private parse.vm.ErrorProductionMatch tryTableErrorProduction(void* userData, re
 
 	foreach (i; 0 .. fp.dynarray.size(table.productions)) {
 		const production = &table.productions[i];
-		fp.dynarray.DynamicArray!(parse.cst.ParseEvent) trialEvents;
-		scope(exit) fp.dynarray.free(trialEvents);
-		size_t endOffset = matchStart;
-		parse.vm.MetaCapture[parse.vm.maxMetaCaptures] captures;
-		if (!parse.vm.executeSubprogram(grammar, source, production.entryPc, matchStart, endOffset, trialEvents, captures))
-			continue;
-		if (endOffset <= matchStart) continue;
+		auto subprogram = parse.vm.executeSubprogram(grammar, source, production.entryPc, matchStart);
+		scope(exit) fp.dynarray.free(subprogram.events);
+		if (!subprogram.matched || subprogram.endOffset <= matchStart) continue;
 
 		// Preserve leading whitespace before matchStart losslessly as trivia.
 		if (matchStart > context.ruleStartOffset)
 			cast(void) fp.dynarray.pushBack(events, parse.cst.ParseEvent(cast(uint) context.ruleStartOffset, cast(uint) matchStart, parse.grammar.invalidRule, parse.grammar.invalidToken, parse.cst.EventKind.leafTrivia, parse.cst.NodeFlag.hasTrivia));
-		foreach (j; 0 .. fp.dynarray.size(trialEvents))
-			cast(void) fp.dynarray.pushBack(events, trialEvents[j]);
+		foreach (j; 0 .. fp.dynarray.size(subprogram.events))
+			cast(void) fp.dynarray.pushBack(events, subprogram.events[j]);
 
 		result.matched = true;
-		result.endOffset = endOffset;
-		result.diagnostic = buildTier2Diagnostic(*production, source, matchStart, endOffset, captures);
+		result.endOffset = subprogram.endOffset;
+		result.diagnostic = buildTier2Diagnostic(*production, source, matchStart, subprogram.endOffset, subprogram.captures);
 		return result;
 	}
 	return result;
