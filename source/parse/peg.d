@@ -27,6 +27,9 @@ enum size_t maxPegDepth = 96;
 /// Maximum input byte length accepted by `parsePegInto`.
 enum size_t maxPegSourceSize = 4 * 1024 * 1024;
 
+/// Canonical self-hosted PEG meta-grammar source (`tests/fixtures/peg.peg`), including `@symbol`, `@braces`, `@parens`, `@semantic(...)`, and `@fixit(PEG001)`.
+enum string canonicalPegGrammarSource = import("peg.peg");
+
 /// Result of parsing a PEG grammar text into a `parse.grammar.Grammar`.
 /// Release `errorMessage` with `free`.
 struct PegLoadResult {
