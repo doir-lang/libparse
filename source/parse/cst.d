@@ -38,6 +38,7 @@ enum NodeFlag : ubyte {
 	hasTrivia = 1 << 1, /// Node or one of its descendants contains trivia.
 	delimited = 1 << 2, /// Node represents a balanced delimiter container.
 	recovered = 1 << 3, /// Node was produced through error recovery or an error production.
+	hasChildren = 1 << 4, /// Node owns at least one child CST entity in `Children`.
 }
 
 /// Kind of a CST node entity or `TokenEntry`.
@@ -245,6 +246,12 @@ void free(ref SyntaxTree tree) {
 
 // --- materialization and ECRS mutations --------------------------------------
 
+/// Controls whether `populateCompactFast` may trust precomputed `NodeFlag` bits on VM-emitted `ParseEvent`s.
+package(parse) enum EventFlagsMode : ubyte {
+	compute,
+	precomputed,
+}
+
 /// Result returned by `materializeEventsCounted` pairing the created root entity with the exact count of materialized CST entities.
 package(parse) struct MaterializedRoot {
 	ecrs.registry.EntityId root = ecrs.registry.invalidEntity;
@@ -281,18 +288,45 @@ ecrs.registry.EntityId materializeEvents(ref ecrs.context.Context store, const(P
 	return materializeEventsCounted(store, events, baseOffset, mode).root;
 }
 
-/// Materializes a balanced `ParseEvent` stream into ECRS entities and `DocumentTokens` inside `store`, returning both the root `EntityId` and exact materialized entity count.
-package(parse) MaterializedRoot materializeEventsCounted(ref ecrs.context.Context store, const(ParseEvent)[] events, size_t baseOffset = 0, CstStorageMode mode = CstStorageMode.compact) @trusted {
+/// Materializes a balanced `ParseEvent` stream stored inside `tokenBuffer` in place, compacting leaf events directly into `TokenEntry` records and transferring `tokenBuffer` into `DocumentTokens` without allocating a second token buffer.
+package(parse) MaterializedRoot materializeEventsInPlaceCounted(ref ecrs.context.Context store, ref fp.dynarray.DynamicArray!TokenEntry tokenBuffer, size_t eventCount, size_t baseOffset = 0, CstStorageMode mode = CstStorageMode.compact, EventFlagsMode flagsMode = EventFlagsMode.compute) @trusted {
+	static assert(ParseEvent.sizeof == TokenEntry.sizeof, "ParseEvent and TokenEntry share 16-byte size for in-place compaction");
+	static assert(ParseEvent.alignof == TokenEntry.alignof, "ParseEvent and TokenEntry share alignment for in-place compaction");
 	MaterializedRoot empty;
-	if (events.length == 0) return empty;
+	if (eventCount == 0) {
+		fp.dynarray.free(tokenBuffer);
+		return empty;
+	}
+	assert(!tokenBuffer.isNull, "in-place tokenBuffer is allocated");
+	assert(fp.dynarray.capacity(tokenBuffer) >= eventCount, "in-place tokenBuffer holds all events");
 
+	ScratchInlineBuffers inlineBuffers = void;
 	MaterializeScratch scratch;
+	initMaterializeScratch(scratch, inlineBuffers);
 	scope(exit) freeMaterializeScratch(scratch);
-	if (!buildMaterializeScratch(events, baseOffset, mode, scratch)) return empty;
+	fp.lifecycle.moveInto(scratch.docTokens.tokens, tokenBuffer);
+	if (!populateMaterializeScratch(cast(const(ParseEvent)*) scratch.docTokens.tokens.ptr, eventCount, scratch.docTokens.tokens.ptr, baseOffset, mode, flagsMode, scratch))
+		return empty;
 
 	immutable firstEntity = commitMaterializeBatch(store, scratch);
 	if (firstEntity == ecrs.registry.invalidEntity) return empty;
-	return MaterializedRoot(firstEntity, fp.dynarray.size(scratch.nodes));
+	return MaterializedRoot(firstEntity, scratch.nodeCount);
+}
+
+/// Materializes a balanced `ParseEvent` stream into ECRS entities and `DocumentTokens` inside `store`, returning both the root `EntityId` and exact materialized entity count.
+package(parse) MaterializedRoot materializeEventsCounted(ref ecrs.context.Context store, const(ParseEvent)[] events, size_t baseOffset = 0, CstStorageMode mode = CstStorageMode.compact, EventFlagsMode flagsMode = EventFlagsMode.compute) @trusted {
+	MaterializedRoot empty;
+	if (events.length == 0) return empty;
+
+	ScratchInlineBuffers inlineBuffers = void;
+	MaterializeScratch scratch;
+	initMaterializeScratch(scratch, inlineBuffers);
+	scope(exit) freeMaterializeScratch(scratch);
+	if (!buildMaterializeScratch(events, baseOffset, mode, flagsMode, scratch)) return empty;
+
+	immutable firstEntity = commitMaterializeBatch(store, scratch);
+	if (firstEntity == ecrs.registry.invalidEntity) return empty;
+	return MaterializedRoot(firstEntity, scratch.nodeCount);
 }
 
 /// Stores an owned copy of `source` in `DocumentSource` on `root`.
@@ -1234,11 +1268,36 @@ bool validateInvariants(ref const ecrs.context.Context store, ecrs.registry.Enti
 
 // --- helpers: materialization ------------------------------------------------
 
+version (WebAssembly)
+	private enum size_t inlineScratchNodes = 32;
+else
+	private enum size_t inlineScratchNodes = 128;
+
+private struct ScratchInlineBuffers {
+	SyntaxNode[inlineScratchNodes] nodes = void;
+	Parent[inlineScratchNodes] parents = void;
+	uint[inlineScratchNodes] counts = void;
+}
+
 private struct MaterializeScratch {
 	fp.dynarray.DynamicArray!SyntaxNode nodes;
 	fp.dynarray.DynamicArray!Parent parents;
 	fp.dynarray.DynamicArray!uint childCounts;
 	DocumentTokens docTokens;
+	size_t nodeCount = 0;
+	size_t parentCount = 0;
+	SyntaxNode* nodesPtr = null;
+	Parent* parentsPtr = null;
+	uint* countsPtr = null;
+	SyntaxNode* inlineNodesPtr = null;
+	Parent* inlineParentsPtr = null;
+	uint* inlineCountsPtr = null;
+}
+
+private void initMaterializeScratch(ref MaterializeScratch scratch, ref ScratchInlineBuffers inlineBuffers) @trusted {
+	scratch.inlineNodesPtr = inlineBuffers.nodes.ptr;
+	scratch.inlineParentsPtr = inlineBuffers.parents.ptr;
+	scratch.inlineCountsPtr = inlineBuffers.counts.ptr;
 }
 
 private void freeMaterializeScratch(ref MaterializeScratch scratch) {
@@ -1259,6 +1318,7 @@ private struct ScratchWriters {
 	size_t nodeCount;
 	size_t parentCount;
 	size_t capacity;
+	bool usingInline;
 }
 
 pragma(inline, false)
@@ -1267,6 +1327,15 @@ private bool growScratchWriters(ref MaterializeScratch scratch, ref ScratchWrite
 	if (fp.dynarray.growToSize(scratch.nodes, nextCap) is null) return false;
 	if (fp.dynarray.growToSize(scratch.parents, nextCap) is null) return false;
 	if (fp.dynarray.growToSize(scratch.childCounts, nextCap) is null) return false;
+	if (writers.usingInline) {
+		foreach (i; 0 .. writers.nodeCount) {
+			scratch.nodes.ptr[i] = writers.nodesPtr[i];
+			scratch.childCounts.ptr[i] = writers.countsPtr[i];
+		}
+		foreach (i; 0 .. writers.parentCount)
+			scratch.parents.ptr[i] = writers.parentsPtr[i];
+		writers.usingInline = false;
+	}
 	writers.nodesPtr = scratch.nodes.ptr;
 	writers.parentsPtr = scratch.parents.ptr;
 	writers.countsPtr = scratch.childCounts.ptr;
@@ -1283,6 +1352,7 @@ private uint allocScratchEntity(ref MaterializeScratch scratch, ref ScratchWrite
 	if (hasParent) {
 		writers.parentsPtr[writers.parentCount++].related[0] = cast(ecrs.registry.EntityId) parentOffset;
 		writers.countsPtr[parentOffset]++;
+		writers.nodesPtr[parentOffset].flags |= NodeFlag.hasChildren;
 	}
 	return entityOffset;
 }
@@ -1306,27 +1376,44 @@ private bool finishMaterializeScratch(ref MaterializeScratch scratch, ref Scratc
 		synth.kind = NodeKind.rule;
 		synth.flags = mergedFlags;
 	}
-	cast(void) fp.dynarray.resize(scratch.nodes, writers.nodeCount);
-	cast(void) fp.dynarray.resize(scratch.parents, writers.parentCount);
-	cast(void) fp.dynarray.resize(scratch.childCounts, writers.nodeCount);
+	scratch.nodeCount = writers.nodeCount;
+	scratch.parentCount = writers.parentCount;
+	scratch.nodesPtr = writers.nodesPtr;
+	scratch.parentsPtr = writers.parentsPtr;
+	scratch.countsPtr = writers.countsPtr;
+	if (!writers.usingInline) {
+		cast(void) fp.dynarray.resize(scratch.nodes, writers.nodeCount);
+		cast(void) fp.dynarray.resize(scratch.parents, writers.parentCount);
+		cast(void) fp.dynarray.resize(scratch.childCounts, writers.nodeCount);
+	}
 	return true;
 }
 
+private static immutable NodeKind[EventKind.max + 1] eventToNodeKind = [
+	EventKind.openNode: NodeKind.rule,
+	EventKind.closeNode: NodeKind.rule,
+	EventKind.leafToken: NodeKind.token,
+	EventKind.leafTrivia: NodeKind.trivia,
+	EventKind.leafError: NodeKind.error,
+	EventKind.leafMissing: NodeKind.missing,
+	EventKind.entityToken: NodeKind.token,
+];
+
+private static immutable ubyte[EventKind.max + 1] eventExtraFlags = [
+	EventKind.openNode: NodeFlag.none,
+	EventKind.closeNode: NodeFlag.none,
+	EventKind.leafToken: NodeFlag.none,
+	EventKind.leafTrivia: NodeFlag.hasTrivia,
+	EventKind.leafError: NodeFlag.hasError,
+	EventKind.leafMissing: NodeFlag.hasError,
+	EventKind.entityToken: NodeFlag.none,
+];
+
 pragma(inline, true)
-private bool appendScratchLeaf(ref MaterializeScratch scratch, ref ScratchWriters writers, TokenEntry* tokensPtr, ref uint nextTokenIndex, ref const ParseEvent event, size_t baseOffset, CstStorageMode mode, bool hasParent, uint parentOffset) @trusted {
+private bool appendScratchLeaf(ref MaterializeScratch scratch, ref ScratchWriters writers, TokenEntry* tokensPtr, ref uint nextTokenIndex, ref const ParseEvent event, size_t baseOffset, CstStorageMode mode, bool hasParent, uint parentOffset, ref ubyte parentFlags) @trusted {
 	immutable tokenIndex = nextTokenIndex++;
-	NodeKind tokenNodeKind = NodeKind.token;
-	ubyte tokenFlags = event.flags;
-	if (event.kind == EventKind.leafTrivia) {
-		tokenNodeKind = NodeKind.trivia;
-		tokenFlags |= NodeFlag.hasTrivia;
-	} else if (event.kind == EventKind.leafError) {
-		tokenNodeKind = NodeKind.error;
-		tokenFlags |= NodeFlag.hasError;
-	} else if (event.kind == EventKind.leafMissing) {
-		tokenNodeKind = NodeKind.missing;
-		tokenFlags |= NodeFlag.hasError;
-	}
+	immutable tokenNodeKind = eventToNodeKind[event.kind];
+	immutable tokenFlags = cast(ubyte)(event.flags | eventExtraFlags[event.kind]);
 	immutable tokenStart = cast(uint)(baseOffset + event.startByte);
 	immutable tokenLen = event.endByte - event.startByte;
 	auto tokenSlot = &tokensPtr[tokenIndex];
@@ -1336,8 +1423,7 @@ private bool appendScratchLeaf(ref MaterializeScratch scratch, ref ScratchWriter
 	tokenSlot.tokenKind = event.tokenKind;
 	tokenSlot.kind = tokenNodeKind;
 	tokenSlot.flags = tokenFlags;
-	if (hasParent)
-		writers.nodesPtr[parentOffset].flags |= cast(ubyte)(tokenFlags & (NodeFlag.hasError | NodeFlag.hasTrivia));
+	parentFlags |= cast(ubyte)(tokenFlags & (NodeFlag.hasError | NodeFlag.hasTrivia));
 	if (!isLeafEntity(event.kind, mode)) return true;
 	immutable leafOffset = allocScratchEntity(scratch, writers, hasParent, parentOffset);
 	if (leafOffset == uint.max) return false;
@@ -1353,24 +1439,290 @@ private bool appendScratchLeaf(ref MaterializeScratch scratch, ref ScratchWriter
 	return true;
 }
 
-private bool buildMaterializeScratch(const(ParseEvent)[] events, size_t baseOffset, CstStorageMode mode, ref MaterializeScratch scratch) @trusted {
+private bool buildMaterializeScratch(const(ParseEvent)[] events, size_t baseOffset, CstStorageMode mode, EventFlagsMode flagsMode, ref MaterializeScratch scratch) @trusted {
 	if (fp.dynarray.growToSize(scratch.docTokens.tokens, events.length) is null) return false;
-	immutable hint = mode == CstStorageMode.expanded ? (events.length + 16) : (events.length >= 64 ? events.length / 4 + 16 : 16);
+	return populateMaterializeScratch(events.ptr, events.length, scratch.docTokens.tokens.ptr, baseOffset, mode, flagsMode, scratch);
+}
+
+private bool initScratchWriters(ref MaterializeScratch scratch, size_t hint, ref ScratchWriters writers) @trusted {
+	if (hint <= inlineScratchNodes) {
+		writers = ScratchWriters(scratch.inlineNodesPtr, scratch.inlineParentsPtr, scratch.inlineCountsPtr, 0, 0, inlineScratchNodes, true);
+		return true;
+	}
 	if (fp.dynarray.growToSize(scratch.nodes, hint) is null) return false;
 	if (fp.dynarray.growToSize(scratch.parents, hint) is null) return false;
 	if (fp.dynarray.growToSize(scratch.childCounts, hint) is null) return false;
+	writers = ScratchWriters(scratch.nodes.ptr, scratch.parents.ptr, scratch.childCounts.ptr, 0, 0, hint, false);
+	return true;
+}
 
-	ScratchWriters writers = ScratchWriters(scratch.nodes.ptr, scratch.parents.ptr, scratch.childCounts.ptr, 0, 0, hint);
+private struct CompactOpenStack {
+	fp.dynarray.DynamicArray!uint heapFrames;
+	fp.dynarray.DynamicArray!ubyte heapFlags;
+	uint* framesPtr;
+	ubyte* flagsPtr;
+	size_t capacity;
+	size_t depth;
+}
+
+private struct StructuralStep {
+	uint nextTokenIndex;
+	ubyte topFlags;
+	bool ok;
+}
+
+pragma(inline, false)
+private bool growCompactOpenStack(ref CompactOpenStack stack) @trusted {
+	immutable nextCap = stack.capacity * 2 > maxCstDepth ? maxCstDepth : stack.capacity * 2;
+	if (nextCap <= stack.capacity) return false;
+	immutable wasInline = stack.heapFrames.isNull;
+	const oldFrames = stack.framesPtr;
+	const oldFlags = stack.flagsPtr;
+	if (fp.dynarray.growToSize(stack.heapFrames, nextCap) is null) return false;
+	if (fp.dynarray.growToSize(stack.heapFlags, nextCap) is null) return false;
+	if (wasInline) {
+		foreach (i; 0 .. stack.depth) {
+			stack.heapFrames.ptr[i] = oldFrames[i];
+			stack.heapFlags.ptr[i] = oldFlags[i];
+		}
+	}
+	stack.framesPtr = stack.heapFrames.ptr;
+	stack.flagsPtr = stack.heapFlags.ptr;
+	stack.capacity = nextCap;
+	return true;
+}
+
+pragma(inline, false)
+private StructuralStep handleCompactStructural(ref MaterializeScratch scratch, ref ScratchWriters writers, ref CompactOpenStack stack, const(ParseEvent)* eventPtr, TokenEntry* tokensPtr, uint nextTokenIndex, size_t baseOffset, ubyte topFlags) @trusted {
+	immutable event = *eventPtr;
+	if (event.kind == EventKind.openNode) {
+		if (stack.depth >= maxCstDepth) return StructuralStep(nextTokenIndex, topFlags, false);
+		if (stack.depth >= stack.capacity && !growCompactOpenStack(stack)) return StructuralStep(nextTokenIndex, topFlags, false);
+		immutable hasParent = stack.depth > 0;
+		immutable parentOffset = hasParent ? stack.framesPtr[stack.depth - 1] : 0;
+		if (hasParent) stack.flagsPtr[stack.depth - 1] = topFlags;
+		immutable entityOffset = allocScratchEntity(scratch, writers, hasParent, parentOffset);
+		if (entityOffset == uint.max) return StructuralStep(nextTokenIndex, topFlags, false);
+		auto slot = &writers.nodesPtr[entityOffset];
+		slot.startByte = baseOffset + event.startByte;
+		slot.byteLength = event.endByte - event.startByte;
+		slot.firstToken = nextTokenIndex;
+		slot.tokenCount = 0;
+		slot.ruleId = event.ruleId;
+		slot.tokenKind = event.tokenKind;
+		slot.kind = NodeKind.rule;
+		slot.flags = event.flags;
+		stack.framesPtr[stack.depth++] = entityOffset;
+		return StructuralStep(nextTokenIndex, event.flags, true);
+	}
+	if (event.kind == EventKind.closeNode) {
+		if (stack.depth == 0) return StructuralStep(nextTokenIndex, topFlags, false);
+		immutable closedOffset = stack.framesPtr[--stack.depth];
+		auto closed = &writers.nodesPtr[closedOffset];
+		closed.byteLength = event.endByte - event.startByte;
+		closed.tokenCount = nextTokenIndex - closed.firstToken;
+		immutable mergedFlags = cast(ubyte)(closed.flags | topFlags | event.flags);
+		closed.flags = mergedFlags;
+		immutable nextFlags = stack.depth > 0
+			? cast(ubyte)(stack.flagsPtr[stack.depth - 1] | (mergedFlags & (NodeFlag.hasError | NodeFlag.hasTrivia)))
+			: topFlags;
+		return StructuralStep(nextTokenIndex, nextFlags, true);
+	}
+	immutable hasParent = stack.depth > 0;
+	immutable parentOffset = hasParent ? stack.framesPtr[stack.depth - 1] : 0;
+	if (!appendScratchLeaf(scratch, writers, tokensPtr, nextTokenIndex, event, baseOffset, CstStorageMode.compact, hasParent, parentOffset, topFlags))
+		return StructuralStep(nextTokenIndex, topFlags, false);
+	return StructuralStep(nextTokenIndex, topFlags, true);
+}
+
+pragma(inline, true)
+private ulong loadU64Raw(const(void)* ptr) @trusted {
+	ulong word = void;
+	(cast(ubyte*) &word)[0 .. 8] = (cast(const(ubyte)*) ptr)[0 .. 8];
+	return word;
+}
+
+pragma(inline, true)
+private void storeU64Raw(void* ptr, ulong word) @trusted {
+	(cast(ubyte*) ptr)[0 .. 8] = (cast(const(ubyte)*) &word)[0 .. 8];
+}
+
+static assert(ParseEvent.sizeof == 16, "ParseEvent is 16 bytes");
+static assert(TokenEntry.sizeof == 16, "TokenEntry is 16 bytes");
+static assert(ParseEvent.startByte.offsetof == 0, "ParseEvent.startByte at offset 0");
+static assert(TokenEntry.startByte.offsetof == 0, "TokenEntry.startByte at offset 0");
+static assert(ParseEvent.endByte.offsetof == 4, "ParseEvent.endByte at offset 4");
+static assert(TokenEntry.byteLength.offsetof == 4, "TokenEntry.byteLength at offset 4");
+static assert(ParseEvent.ruleId.offsetof == 8, "ParseEvent.ruleId at offset 8");
+static assert(TokenEntry.ruleId.offsetof == 8, "TokenEntry.ruleId at offset 8");
+static assert(ParseEvent.tokenKind.offsetof == 12, "ParseEvent.tokenKind at offset 12");
+static assert(TokenEntry.tokenKind.offsetof == 12, "TokenEntry.tokenKind at offset 12");
+static assert(ParseEvent.kind.offsetof == 14, "ParseEvent.kind at offset 14");
+static assert(TokenEntry.kind.offsetof == 14, "TokenEntry.kind at offset 14");
+static assert(ParseEvent.flags.offsetof == 15, "ParseEvent.flags at offset 15");
+static assert(TokenEntry.flags.offsetof == 15, "TokenEntry.flags at offset 15");
+
+private bool populateCompactPrecomputed(const(ParseEvent)* eventsPtr, size_t eventCount, TokenEntry* tokensPtr, ref MaterializeScratch scratch, ref ScratchWriters writers, ref CompactOpenStack stack) @trusted {
+	const(ParseEvent)* eventCursor = eventsPtr;
+	const(ParseEvent)* eventEnd = eventsPtr + eventCount;
+	TokenEntry* tokenCursor = tokensPtr;
+	ubyte topFlags = NodeFlag.none;
+	ulong accHigh = 0;
+
+	while (eventCursor < eventEnd) {
+		immutable highWord = loadU64Raw((cast(const(ubyte)*) eventCursor) + 8);
+		immutable kind = cast(ubyte)(highWord >> 48);
+		if (cast(uint)(kind - EventKind.leafToken) <= cast(uint)(EventKind.leafMissing - EventKind.leafToken)) {
+			immutable lowWord = loadU64Raw(eventCursor);
+			storeU64Raw(tokenCursor, lowWord - (lowWord << 32));
+			storeU64Raw((cast(ubyte*) tokenCursor) + 8, highWord - (1UL << 48));
+			accHigh |= highWord;
+			++tokenCursor;
+			++eventCursor;
+			continue;
+		}
+		topFlags = cast(ubyte)(topFlags | ((accHigh >> 56) & (NodeFlag.hasError | NodeFlag.hasTrivia)));
+		accHigh = 0;
+		if (kind == EventKind.openNode && stack.depth < stack.capacity && writers.nodeCount < writers.capacity) {
+			immutable depth = stack.depth;
+			immutable entityOffset = cast(uint) writers.nodeCount++;
+			writers.countsPtr[entityOffset] = 0;
+			if (depth > 0) {
+				immutable parentOffset = stack.framesPtr[depth - 1];
+				stack.flagsPtr[depth - 1] = topFlags;
+				writers.parentsPtr[writers.parentCount++].related[0] = cast(ecrs.registry.EntityId) parentOffset;
+				writers.countsPtr[parentOffset]++;
+				writers.nodesPtr[parentOffset].flags |= NodeFlag.hasChildren;
+			}
+			immutable eventFlags = cast(ubyte)(highWord >> 56);
+			auto slot = &writers.nodesPtr[entityOffset];
+			slot.startByte = eventCursor.startByte;
+			slot.byteLength = eventCursor.endByte - eventCursor.startByte;
+			slot.firstToken = cast(uint)(tokenCursor - tokensPtr);
+			slot.tokenCount = 0;
+			slot.ruleId = eventCursor.ruleId;
+			slot.tokenKind = eventCursor.tokenKind;
+			slot.kind = NodeKind.rule;
+			slot.flags = eventFlags;
+			stack.framesPtr[depth] = entityOffset;
+			stack.depth = depth + 1;
+			topFlags = eventFlags;
+			++eventCursor;
+			continue;
+		}
+		if (kind == EventKind.closeNode && stack.depth > 0) {
+			immutable depth = stack.depth - 1;
+			stack.depth = depth;
+			auto closed = &writers.nodesPtr[stack.framesPtr[depth]];
+			closed.byteLength = eventCursor.endByte - eventCursor.startByte;
+			closed.tokenCount = cast(uint)(tokenCursor - tokensPtr) - closed.firstToken;
+			immutable mergedFlags = cast(ubyte)(closed.flags | topFlags | cast(ubyte)(highWord >> 56));
+			closed.flags = mergedFlags;
+			if (depth > 0)
+				topFlags = cast(ubyte)(stack.flagsPtr[depth - 1] | (mergedFlags & (NodeFlag.hasError | NodeFlag.hasTrivia)));
+			++eventCursor;
+			continue;
+		}
+		immutable step = handleCompactStructural(scratch, writers, stack, eventCursor, tokensPtr, cast(uint)(tokenCursor - tokensPtr), 0, topFlags);
+		if (!step.ok) return false;
+		tokenCursor = tokensPtr + step.nextTokenIndex;
+		topFlags = step.topFlags;
+		++eventCursor;
+	}
+	if (stack.depth != 0) return false;
+	return finishMaterializeScratch(scratch, writers, tokensPtr, cast(uint)(tokenCursor - tokensPtr));
+}
+
+private bool populateCompactFast(const(ParseEvent)* eventsPtr, size_t eventCount, TokenEntry* tokensPtr, size_t baseOffset, EventFlagsMode flagsMode, ref MaterializeScratch scratch) @trusted {
+	static assert(EventKind.leafToken - 1 == NodeKind.token, "EventKind.leafToken maps directly to NodeKind.token");
+	static assert(EventKind.leafTrivia - 1 == NodeKind.trivia, "EventKind.leafTrivia maps directly to NodeKind.trivia");
+	static assert(EventKind.leafError - 1 == NodeKind.error, "EventKind.leafError maps directly to NodeKind.error");
+	static assert(EventKind.leafMissing - 1 == NodeKind.missing, "EventKind.leafMissing maps directly to NodeKind.missing");
+
+	immutable hint = eventCount >= 64 ? eventCount / 15 + 32 : 16;
+	ScratchWriters writers;
+	if (!initScratchWriters(scratch, hint, writers)) return false;
+
+	uint[64] inlineFrames = void;
+	ubyte[64] inlineFlags = void;
+	inlineFrames[0] = 0;
+	inlineFlags[0] = 0;
+	CompactOpenStack stack;
+	stack.framesPtr = inlineFrames.ptr;
+	stack.flagsPtr = inlineFlags.ptr;
+	stack.capacity = inlineFrames.length;
+	scope(exit) {
+		fp.dynarray.free(stack.heapFrames);
+		fp.dynarray.free(stack.heapFlags);
+	}
+
+	version (LittleEndian) {
+		if (baseOffset == 0 && flagsMode == EventFlagsMode.precomputed)
+			return populateCompactPrecomputed(eventsPtr, eventCount, tokensPtr, scratch, writers, stack);
+	}
+
+	immutable baseOff = cast(uint) baseOffset;
+	const(ParseEvent)* eventCursor = eventsPtr;
+	const(ParseEvent)* eventEnd = eventsPtr + eventCount;
+	TokenEntry* tokenCursor = tokensPtr;
+	ubyte topFlags = NodeFlag.none;
+
+	while (eventCursor < eventEnd) {
+		immutable kind = eventCursor.kind;
+		if (kind >= EventKind.leafToken && kind != EventKind.entityToken) {
+			immutable start = eventCursor.startByte;
+			immutable end = eventCursor.endByte;
+			immutable ruleId = eventCursor.ruleId;
+			immutable tokKind = eventCursor.tokenKind;
+			immutable extra = kind == EventKind.leafToken ? NodeFlag.none : (kind == EventKind.leafTrivia ? NodeFlag.hasTrivia : NodeFlag.hasError);
+			immutable flags = cast(ubyte)(eventCursor.flags | extra);
+			tokenCursor.startByte = baseOff + start;
+			tokenCursor.byteLength = end - start;
+			tokenCursor.ruleId = ruleId;
+			tokenCursor.tokenKind = tokKind;
+			tokenCursor.kind = cast(NodeKind)(kind - 1);
+			tokenCursor.flags = flags;
+			++tokenCursor;
+			++eventCursor;
+			topFlags |= cast(ubyte)(flags & (NodeFlag.hasError | NodeFlag.hasTrivia));
+			continue;
+		}
+		immutable step = handleCompactStructural(scratch, writers, stack, eventCursor, tokensPtr, cast(uint)(tokenCursor - tokensPtr), baseOffset, topFlags);
+		if (!step.ok) return false;
+		tokenCursor = tokensPtr + step.nextTokenIndex;
+		topFlags = step.topFlags;
+		++eventCursor;
+	}
+	if (stack.depth != 0) return false;
+	return finishMaterializeScratch(scratch, writers, tokensPtr, cast(uint)(tokenCursor - tokensPtr));
+}
+
+private bool populateMaterializeScratch(const(ParseEvent)* eventsPtr, size_t eventCount, TokenEntry* tokensPtr, size_t baseOffset, CstStorageMode mode, EventFlagsMode flagsMode, ref MaterializeScratch scratch) @trusted {
+	if (mode == CstStorageMode.compact)
+		return populateCompactFast(eventsPtr, eventCount, tokensPtr, baseOffset, flagsMode, scratch);
+	immutable hint = eventCount + 16;
+	ScratchWriters writers;
+	if (!initScratchWriters(scratch, hint, writers)) return false;
+
 	uint[maxCstDepth] openFrames = void;
+	ubyte[maxCstDepth] openFlags = void;
 	size_t stackDepth = 0;
 	uint nextTokenIndex = 0;
-	auto tokensPtr = scratch.docTokens.tokens.ptr;
+	ubyte topFlags = NodeFlag.none;
 
-	foreach (ref event; events) {
-		if (event.kind == EventKind.openNode) {
+	foreach (eventIndex; 0 .. eventCount) {
+		immutable event = eventsPtr[eventIndex];
+		immutable kind = event.kind;
+		if (kind >= EventKind.leafToken) {
+			immutable hasParent = stackDepth > 0;
+			immutable parentOffset = hasParent ? openFrames[stackDepth - 1] : 0;
+			if (!appendScratchLeaf(scratch, writers, tokensPtr, nextTokenIndex, event, baseOffset, mode, hasParent, parentOffset, topFlags))
+				return false;
+		} else if (kind == EventKind.openNode) {
 			if (stackDepth >= maxCstDepth) return false;
 			immutable hasParent = stackDepth > 0;
 			immutable parentOffset = hasParent ? openFrames[stackDepth - 1] : 0;
+			if (hasParent) openFlags[stackDepth - 1] = topFlags;
 			immutable entityOffset = allocScratchEntity(scratch, writers, hasParent, parentOffset);
 			if (entityOffset == uint.max) return false;
 			auto slot = &writers.nodesPtr[entityOffset];
@@ -1383,20 +1735,17 @@ private bool buildMaterializeScratch(const(ParseEvent)[] events, size_t baseOffs
 			slot.kind = NodeKind.rule;
 			slot.flags = event.flags;
 			openFrames[stackDepth++] = entityOffset;
-		} else if (event.kind == EventKind.closeNode) {
+			topFlags = event.flags;
+		} else {
 			if (stackDepth == 0) return false;
 			immutable closedOffset = openFrames[--stackDepth];
 			auto closed = &writers.nodesPtr[closedOffset];
 			closed.byteLength = event.endByte - event.startByte;
 			closed.tokenCount = nextTokenIndex - closed.firstToken;
-			closed.flags |= event.flags;
+			immutable mergedFlags = cast(ubyte)(closed.flags | topFlags | event.flags);
+			closed.flags = mergedFlags;
 			if (stackDepth > 0)
-				writers.nodesPtr[openFrames[stackDepth - 1]].flags |= cast(ubyte)(closed.flags & (NodeFlag.hasError | NodeFlag.hasTrivia));
-		} else {
-			immutable hasParent = stackDepth > 0;
-			immutable parentOffset = hasParent ? openFrames[stackDepth - 1] : 0;
-			if (!appendScratchLeaf(scratch, writers, tokensPtr, nextTokenIndex, event, baseOffset, mode, hasParent, parentOffset))
-				return false;
+				topFlags = cast(ubyte)(openFlags[stackDepth - 1] | (mergedFlags & (NodeFlag.hasError | NodeFlag.hasTrivia)));
 		}
 	}
 	if (stackDepth != 0) return false;
@@ -1404,14 +1753,19 @@ private bool buildMaterializeScratch(const(ParseEvent)[] events, size_t baseOffs
 }
 
 private bool attachAllChildren(ref ecrs.context.Context store, ecrs.registry.EntityId firstEntity, ecrs.registry.ComponentId childrenId, ref const MaterializeScratch scratch) @trusted {
-	immutable totalEntities = fp.dynarray.size(scratch.nodes);
+	immutable totalEntities = scratch.nodeCount;
 	if (totalEntities <= 1) return true;
-	fp.dynarray.DynamicArray!(ecrs.registry.EntityId*) cursors;
-	scope(exit) fp.dynarray.free(cursors);
-	if (fp.dynarray.growToSize(cursors, totalEntities) is null) return false;
+	ecrs.registry.EntityId*[128] inlineCursors = void;
+	inlineCursors[0] = null;
+	fp.dynarray.DynamicArray!(ecrs.registry.EntityId*) heapCursors;
+	scope(exit) fp.dynarray.free(heapCursors);
+	ecrs.registry.EntityId** cursorsPtr = inlineCursors.ptr;
+	if (totalEntities > inlineCursors.length) {
+		if (fp.dynarray.growToSize(heapCursors, totalEntities) is null) return false;
+		cursorsPtr = heapCursors.ptr;
+	}
 
-	const countsPtr = scratch.childCounts.ptr;
-	auto cursorsPtr = cursors.ptr;
+	const countsPtr = scratch.countsPtr;
 	foreach (entityOffset; 0 .. totalEntities) {
 		immutable count = countsPtr[entityOffset];
 		if (count == 0) continue;
@@ -1420,7 +1774,7 @@ private bool attachAllChildren(ref ecrs.context.Context store, ecrs.registry.Ent
 		if (kidsPtr is null || fp.dynarray.growToSize(kidsPtr.related, count) is null) return false;
 		cursorsPtr[entityOffset] = kidsPtr.related.ptr;
 	}
-	const parentsPtr = scratch.parents.ptr;
+	const parentsPtr = scratch.parentsPtr;
 	foreach (i; 0 .. totalEntities - 1) {
 		immutable parentOffset = parentsPtr[i].related[0] - firstEntity;
 		*cursorsPtr[parentOffset]++ = cast(ecrs.registry.EntityId)(firstEntity + 1 + i);
@@ -1435,17 +1789,19 @@ private ecrs.registry.EntityId commitMaterializeBatch(ref ecrs.context.Context s
 	if (syntaxId == fp.pointer.notFound || parentId == fp.pointer.notFound || childrenId == fp.pointer.notFound)
 		return ecrs.registry.invalidEntity;
 
-	immutable totalEntities = fp.dynarray.size(scratch.nodes);
+	immutable totalEntities = scratch.nodeCount;
 	immutable firstEntity = ecrs.context.addEntities(store, totalEntities);
 	if (firstEntity == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
 
 	// Convert relative parent offsets to absolute EntityIds before bulk addComponents.
 	if (totalEntities > 1) {
-		auto parentsPtr = scratch.parents.ptr;
+		auto parentsPtr = scratch.parentsPtr;
 		foreach (i; 0 .. totalEntities - 1)
 			parentsPtr[i].related[0] = cast(ecrs.registry.EntityId)(firstEntity + parentsPtr[i].related[0]);
 	}
 
+	const nodesSlice = scratch.nodesPtr[0 .. totalEntities];
+	const parentsSlice = scratch.parentsPtr[0 .. scratch.parentCount];
 	immutable childrenFirst = childrenId > syntaxId && childrenId > parentId;
 	if (childrenFirst && !attachAllChildren(store, firstEntity, childrenId, scratch)) {
 		rollbackEntities(store, firstEntity, totalEntities);
@@ -1453,11 +1809,11 @@ private ecrs.registry.EntityId commitMaterializeBatch(ref ecrs.context.Context s
 	}
 	bool wroteBulk = false;
 	if (parentId > syntaxId) {
-		wroteBulk = (totalEntities <= 1 || ecrs.context.addComponents!Parent(store, cast(ecrs.registry.EntityId)(firstEntity + 1), fp.dynarray.slice(scratch.parents)))
-			&& ecrs.context.addComponents!SyntaxNode(store, firstEntity, fp.dynarray.slice(scratch.nodes));
+		wroteBulk = (totalEntities <= 1 || ecrs.context.addComponents!Parent(store, cast(ecrs.registry.EntityId)(firstEntity + 1), parentsSlice))
+			&& ecrs.context.addComponents!SyntaxNode(store, firstEntity, nodesSlice);
 	} else {
-		wroteBulk = ecrs.context.addComponents!SyntaxNode(store, firstEntity, fp.dynarray.slice(scratch.nodes))
-			&& (totalEntities <= 1 || ecrs.context.addComponents!Parent(store, cast(ecrs.registry.EntityId)(firstEntity + 1), fp.dynarray.slice(scratch.parents)));
+		wroteBulk = ecrs.context.addComponents!SyntaxNode(store, firstEntity, nodesSlice)
+			&& (totalEntities <= 1 || ecrs.context.addComponents!Parent(store, cast(ecrs.registry.EntityId)(firstEntity + 1), parentsSlice));
 	}
 	if (!wroteBulk || (!childrenFirst && !attachAllChildren(store, firstEntity, childrenId, scratch))) {
 		rollbackEntities(store, firstEntity, totalEntities);

@@ -237,14 +237,23 @@ enum OpCode : ubyte {
 	matchCharClassOrJump, /// Matches one UTF-8 codepoint against `charClasses[aux]`, or jumps to `operand` without failing.
 	matchCharClassStar, /// Greedily matches zero or more UTF-8 codepoints against `charClasses[operand]`.
 	matchCharClassPlus, /// Greedily matches one or more UTF-8 codepoints against `charClasses[operand]`.
+	matchCharClassPair, /// Matches one codepoint in `charClasses[aux]` followed by zero or more codepoints in `charClasses[operand]`.
 	notCharClass, /// Negative lookahead failing if the next codepoint matches `charClasses[operand]`.
 	notLiteral, /// Negative lookahead failing if the input starts with `literals[operand]`.
+	notKeywordSet, /// Negative lookahead failing if the input matches any keyword in `keywordSets[operand]` at a word boundary.
+	peekByte, /// Positive zero-width lookahead succeeding if the next byte equals `cast(char) aux` (`operand` indexes `literals` for diagnostics).
 	matchEof, /// Matches end-of-input without consuming bytes (`!.`).
 	scanUntilByte, /// Greedily scans bytes until ASCII byte `cast(char) operand` or EOF (`(!'x' .)*`).
 	scanUntilTwoBytes, /// Greedily scans bytes until ASCII byte pair packed in `operand` or EOF (`(!'*/' .)*`).
 	skipTriviaFast, /// Scans ASCII trivia inlined via `fastTrivia[operand]`, falling back to `call` on comments or non-ASCII.
+	matchByteToken, /// Matches single byte `cast(char) flags` (`operand` indexes `literals`) and emits a `leafToken` for rule `aux`.
+	matchByteTrivia, /// Matches single ASCII byte `cast(char) aux` (`operand` indexes `literals`) and inline-scans trailing ASCII trivia specified by the immediately following `skipTriviaFast` instruction, jumping over it on fast-path completion.
+	matchTokenPair, /// Scans an identifier-like `@token` rule (`tokenPairs[operand]`) inline without a call frame, falling back to `call` on non-ASCII or bailout prefix.
+	matchTokenPairTrivia, /// Scans an identifier-like `@token` rule (`tokenPairs[operand]`) followed by the trailing ASCII trivia specified by the immediately following `skipTriviaFast` instruction, jumping over it on fast-path completion.
 	matchAny, /// Matches any single UTF-8 codepoint.
 	call, /// Invokes rule `operand`.
+	callToken, /// Invokes simple leaf `@token` rule `aux` directly at entry PC `operand` (with optional fast single-byte shortcut in `flags`).
+	callTokenTrivia, /// Invokes simple leaf `@token` rule `aux` at `operand`, matching `flags` plus the trailing ASCII trivia specified by the immediately following `skipTriviaFast` instruction inline on the fast path.
 	ret, /// Returns from the current rule frame.
 	choice, /// Pushes a backtrack frame jumping to `operand` on failure (`flags == 1` marks a negative lookahead frame).
 	commit, /// Pops the top backtrack frame and jumps to `operand`.
@@ -257,7 +266,10 @@ enum OpCode : ubyte {
 	popRecover, /// Pops the active recovery frame on normal completion.
 	predict, /// Dispatches via `predictTables[operand]` on the next input byte.
 	jumpIfNotFirst, /// Jumps to `operand` when the next input byte (or EOF) is outside `firstMasks[aux]`.
+	jumpIfNotByte, /// Jumps to `operand` when at EOF or the next byte does not equal `cast(char) aux`.
 	jumpIfNotTwoBytes, /// Jumps to `operand` when the next two bytes do not match packed `aux`.
+	guardTriviaByte, /// Conservatively scans ASCII whitespace of `fastTrivia[aux]` without mutating state and jumps to `operand` when the following byte is not `cast(char) flags`.
+	matchTriviaByteOrJump, /// Scans ASCII whitespace of `fastTrivia[aux]` and matches `cast(char) flags` (advancing to `pc + 2`), jumps to `operand` on mismatch, or falls through to `pc + 1` on comment/non-ASCII bailout.
 	jump, /// Unconditional jump to `operand`.
 	pratt, /// Runs Pratt precedence climbing for `prattSpecs[operand]`.
 	lexicalHook, /// Invokes `hooks[operand]`.
@@ -415,6 +427,28 @@ struct FastTriviaSpec {
 	ulong[2] bailoutAsciiBits = [0, 0]; /// 128-bit ASCII bitmap for comment/secondary branch starters requiring full rule execution.
 	RuleId ruleId = invalidRule; /// Target trivia rule invoked on bailout and recorded on the emitted `leafTrivia` token.
 	bool bailOnNonAscii = false; /// Whether a non-ASCII byte (`>= 128`) must bail out to full rule execution.
+	bool hasHighAscii = false; /// Whether `wsAsciiBits[1]` or `bailoutAsciiBits[1]` has any bits set (`64 .. 127`).
+}
+
+/// Precomputed ASCII-indexed keyword rejection descriptor (`OpCode.notKeywordSet`).
+struct KeywordSetSpec {
+	ulong[2] firstAsciiBits = [0, 0]; /// 128-bit ASCII bitmap of keyword lead bytes.
+	uint literalStart = 0; /// First index in `CompiledGrammar.keywordLiterals`.
+	uint literalCount = 0; /// Number of keyword literal indices in this set.
+	uint boundaryClass = noTarget; /// Optional `charClasses` index that must not immediately follow a matched keyword, or `noTarget`.
+}
+
+/// Precomputed inline ASCII scanner descriptor for simple identifier-like `@token` rules (`OpCode.matchTokenPair`).
+struct TokenPairSpec {
+	ulong[2] firstAsciiBits = [0, 0]; /// 128-bit ASCII bitmap for the mandatory leading byte.
+	ulong[2] contAsciiBits = [0, 0]; /// 128-bit ASCII bitmap for zero-or-more continuation bytes.
+	ulong[2] kwPairHashBits = [0, 0]; /// 128-bit hash bitmap of negative keyword first-two-byte pairs (`0` when unused).
+	uint keywordSetIndex = noTarget; /// Optional `CompiledGrammar.keywordSets` index checked before `firstAsciiBits`, or `noTarget`.
+	RuleId ruleId = invalidRule; /// Target `@token` rule invoked on fallback and recorded on the emitted `leafToken`.
+	ubyte bailFirstByte = 0; /// Leading byte of optional 2-byte prefix alternative that forces fallback.
+	ubyte bailSecondByte = 0; /// Second byte of optional 2-byte prefix alternative that forces fallback.
+	bool hasBailTwoBytes = false; /// Whether `bailFirstByte`/`bailSecondByte` guards an earlier prefix alternative.
+	ubyte kwMinLen = 0; /// Minimum byte length of any keyword in `keywordSetIndex` (`0` when unused).
 }
 
 /// Compiled rule metadata, entry point, and computed `FIRST`/`FOLLOW` sets.
@@ -427,14 +461,18 @@ struct CompiledRule {
 	uint entryPc = noTarget; /// Bytecode entry point PC.
 	uint recoveryPc = noTarget; /// Optional rule-level recovery handler PC.
 	uint fastTriviaIndex = noTarget; /// Index into `CompiledGrammar.fastTrivia`, or `noTarget`.
+	uint singleByteTokenLit = noTarget; /// Literal index when this simple `@token` rule matches a single literal byte, or `noTarget`.
+	uint tokenPairIndex = noTarget; /// Index into `CompiledGrammar.tokenPairs`, or `noTarget`.
 	LabelId recoveryLabel = invalidLabel; /// Optional rule-level recovery label.
 	RuleRole role = RuleRole.syntax; /// Structural role.
 	SemanticKind semanticKind = SemanticKind.none; /// Semantic token classification.
 	DelimiterKind delimiterKind = DelimiterKind.none; /// Balanced delimiter pair, if any.
 	TopLevelPolicy topLevel = TopLevelPolicy.normal; /// Whether this rule is a top-level item.
 	ActionKind actionKind = ActionKind.none; /// Attached semantic action kind.
+	ubyte fastFirstByte = 0; /// Optional non-zero ASCII byte when this simple `@token` rule's first choice arm is a single literal byte.
 	bool isLeafTrivia = false; /// True when this trivia rule contains no non-inlined nested rule references.
 	bool isPureTrivia = false; /// True when this trivia rule only references other `@trivia` or `@inline` rules and needs no wrapper CST entity.
+	bool isSimpleToken = false; /// True when this `@token` rule has no action or rule-level recovery and emits a single `leafToken`.
 }
 
 /// Self-contained compiled grammar ready for bytecode execution by `parse.vm`.
@@ -448,6 +486,11 @@ struct CompiledGrammar {
 	fp.dynarray.DynamicArray!PredictTable predictTables; /// Predictive dispatch tables for disjoint choices.
 	fp.dynarray.DynamicArray!ByteSet firstMasks; /// Precomputed FIRST-byte guard masks for fast branch rejection.
 	fp.dynarray.DynamicArray!FastTriviaSpec fastTrivia; /// Precomputed inline ASCII trivia scanner specs.
+	fp.dynarray.DynamicArray!(ubyte[256]) fastTriviaTables; /// 256-byte trivia-class tables (`0`=stop, `1`=whitespace, `2`=bailout) parallel to `fastTrivia`.
+	fp.dynarray.DynamicArray!KeywordSetSpec keywordSets; /// Precomputed negative keyword-set descriptors.
+	fp.dynarray.DynamicArray!uint keywordLiterals; /// Literal indices referenced by `keywordSets`.
+	fp.dynarray.DynamicArray!TokenPairSpec tokenPairs; /// Precomputed inline identifier-like `@token` scanners.
+	fp.dynarray.DynamicArray!(ubyte[256]) tokenPairContTables; /// 256-byte continuation-class tables (`0`=stop, `1`=continue, `2`=non-ASCII) parallel to `tokenPairs`.
 	fp.dynarray.DynamicArray!PrattSpec prattSpecs; /// Copied Pratt tables.
 	fp.dynarray.DynamicArray!PrattOperator prattOperators; /// Copied Pratt operators with compiled entry PCs.
 	fp.dynarray.DynamicArray!(fp.string.String) labels; /// Copied failure label names.
@@ -536,6 +579,11 @@ void free(ref CompiledGrammar compiled) @trusted {
 	fp.dynarray.free(compiled.predictTables);
 	fp.dynarray.free(compiled.firstMasks);
 	fp.dynarray.free(compiled.fastTrivia);
+	fp.dynarray.free(compiled.fastTriviaTables);
+	fp.dynarray.free(compiled.keywordSets);
+	fp.dynarray.free(compiled.keywordLiterals);
+	fp.dynarray.free(compiled.tokenPairs);
+	fp.dynarray.free(compiled.tokenPairContTables);
 	fp.dynarray.free(compiled.prattSpecs);
 	fp.dynarray.free(compiled.prattOperators);
 	fp.dynarray.free(compiled.labels);
@@ -2059,6 +2107,18 @@ bool validateInvariants(ref const CompiledGrammar compiled) @trusted {
 		foreach (slot; compiled.predictTables[i].targets)
 			if (slot != noTarget && slot >= codeCount) return false;
 	}
+	foreach (i; 0 .. fp.dynarray.size(compiled.keywordSets)) {
+		const kw = compiled.keywordSets[i];
+		if (kw.literalStart + kw.literalCount > fp.dynarray.size(compiled.keywordLiterals)) return false;
+		if (kw.boundaryClass != noTarget && kw.boundaryClass >= fp.dynarray.size(compiled.charClasses)) return false;
+	}
+	foreach (i; 0 .. fp.dynarray.size(compiled.tokenPairs)) {
+		const pair = compiled.tokenPairs[i];
+		if (pair.ruleId >= ruleCount) return false;
+		if (pair.keywordSetIndex != noTarget && pair.keywordSetIndex >= fp.dynarray.size(compiled.keywordSets)) return false;
+	}
+	if (fp.dynarray.size(compiled.fastTriviaTables) != fp.dynarray.size(compiled.fastTrivia)) return false;
+	if (fp.dynarray.size(compiled.tokenPairContTables) != fp.dynarray.size(compiled.tokenPairs)) return false;
 	return true;
 }
 
@@ -2523,6 +2583,53 @@ private ByteSet prattFirst(ref const Grammar grammar, ref const CompiledGrammar 
 	return result;
 }
 
+private ByteSet exprSequenceFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, const ExprNode node, size_t depth) @trusted {
+	ByteSet result;
+	result.nullable = true;
+	ulong[4] excludedBits = [0, 0, 0, 0];
+	ulong[4] requiredBits = [ulong.max, ulong.max, ulong.max, ulong.max];
+	bool hasRequired = false;
+	bool excludeEof = false;
+	foreach (i; 0 .. node.second) {
+		immutable childId = grammar.children[node.first + i];
+		const childNode = grammar.expressions[childId];
+		if (result.nullable && childNode.kind == ExprKind.notPredicate) {
+			immutable litByte = singleByteLiteral(grammar, childNode.first);
+			if (litByte >= 0) {
+				excludedBits[litByte >> 6] |= 1UL << (litByte & 63);
+			} else {
+				const negTarget = grammar.expressions[childNode.first];
+				if (negTarget.kind == ExprKind.charClass) {
+					const span = grammar.charClasses[negTarget.first];
+					if (span.negation == NegationMode.positive) {
+						excludedBits[0] |= span.asciiBits[0];
+						excludedBits[1] |= span.asciiBits[1];
+					}
+				}
+			}
+		} else if (result.nullable && childNode.kind == ExprKind.andPredicate) {
+			immutable predSet = exprFirst(grammar, compiled, childNode.first, depth + 1);
+			if (!predSet.nullable) {
+				hasRequired = true;
+				foreach (wordIndex; 0 .. 4) requiredBits[wordIndex] &= predSet.bits[wordIndex];
+				if (!predSet.matchesEof) excludeEof = true;
+			}
+		}
+		immutable childSet = exprFirst(grammar, compiled, childId, depth + 1);
+		cast(void) byteSetUnionBytes(result, childSet);
+		if (!childSet.nullable) {
+			result.nullable = false;
+			break;
+		}
+	}
+	foreach (wordIndex; 0 .. 4) {
+		result.bits[wordIndex] &= ~excludedBits[wordIndex];
+		if (hasRequired) result.bits[wordIndex] &= requiredBits[wordIndex];
+	}
+	if (excludeEof) result.matchesEof = false;
+	return result;
+}
+
 // bounded: depth is capped at `maxExpressionDepth`
 private ByteSet exprFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId, size_t depth) @trusted {
 	ByteSet result;
@@ -2571,16 +2678,7 @@ private ByteSet exprFirst(ref const Grammar grammar, ref const CompiledGrammar c
 			result.nullable = result.nullable || recoverySet.nullable;
 			return result;
 		case ExprKind.sequence:
-			result.nullable = true;
-			foreach (i; 0 .. node.second) {
-				immutable childSet = exprFirst(grammar, compiled, grammar.children[node.first + i], depth + 1);
-				cast(void) byteSetUnionBytes(result, childSet);
-				if (!childSet.nullable) {
-					result.nullable = false;
-					break;
-				}
-			}
-			return result;
+			return exprSequenceFirst(grammar, compiled, node, depth);
 		case ExprKind.choice:
 			foreach (i; 0 .. node.second) {
 				immutable childSet = exprFirst(grammar, compiled, grammar.children[node.first + i], depth + 1);
@@ -2827,19 +2925,6 @@ private bool emitInstruction(ref CompiledGrammar compiled, OpCode opcode, uint o
 	return fp.dynarray.pushBack(compiled.code, Instruction(operand, aux, opcode, flags));
 }
 
-private bool canUsePredict(ref const Grammar grammar, ref const CompiledGrammar compiled, const ExprNode choiceNode) @trusted {
-	if (choiceNode.second < 2) return false;
-	ByteSet combined;
-	foreach (i; 0 .. choiceNode.second) {
-		immutable childId = grammar.children[choiceNode.first + i];
-		immutable childFirst = exprFirst(grammar, compiled, childId, 0);
-		if (childFirst.nullable || byteSetEmpty(childFirst)) return false;
-		if (byteSetIntersects(combined, childFirst)) return false;
-		cast(void) byteSetUnionBytes(combined, childFirst);
-	}
-	return true;
-}
-
 private bool byteSetIsUniversal(ByteSet set) {
 	return set.bits[0] == ulong.max && set.bits[1] == ulong.max && set.bits[2] == ulong.max && set.bits[3] == ulong.max;
 }
@@ -2856,7 +2941,7 @@ private uint addFirstMask(ref CompiledGrammar compiled, ByteSet mask) @trusted {
 }
 
 // bounded: depth is capped at `maxExpressionDepth`
-private bool exprStartsWithSideEffect(ref const Grammar grammar, ExprId exprId, size_t depth) @trusted {
+private bool exprStartsWithSideEffect(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId, size_t depth) @trusted {
 	if (exprId == invalidExpr || depth >= maxExpressionDepth) return true;
 	const node = grammar.expressions[exprId];
 	final switch (node.kind) {
@@ -2876,24 +2961,22 @@ private bool exprStartsWithSideEffect(ref const Grammar grammar, ExprId exprId, 
 		case ExprKind.ruleRef:
 			const target = &grammar.rules[node.first];
 			if (target.recoveryExpr != invalidExpr) return true;
-			return exprStartsWithSideEffect(grammar, target.bodyExpr, depth + 1);
+			return exprStartsWithSideEffect(grammar, compiled, target.bodyExpr, depth + 1);
 		case ExprKind.token:
 		case ExprKind.oneOrMore:
 		case ExprKind.zeroOrMore:
 		case ExprKind.optional:
-			return exprStartsWithSideEffect(grammar, node.first, depth + 1);
+			return exprStartsWithSideEffect(grammar, compiled, node.first, depth + 1);
 		case ExprKind.sequence:
 			foreach (i; 0 .. node.second) {
 				immutable childId = grammar.children[node.first + i];
-				if (exprStartsWithSideEffect(grammar, childId, depth + 1)) return true;
-				const child = grammar.expressions[childId];
-				if (child.kind == ExprKind.literal || child.kind == ExprKind.charClass || child.kind == ExprKind.anyChar)
-					return false;
+				if (exprStartsWithSideEffect(grammar, compiled, childId, depth + 1)) return true;
+				if (!exprFirst(grammar, compiled, childId, 0).nullable) return false;
 			}
 			return false;
 		case ExprKind.choice:
 			foreach (i; 0 .. node.second)
-				if (exprStartsWithSideEffect(grammar, grammar.children[node.first + i], depth + 1)) return true;
+				if (exprStartsWithSideEffect(grammar, compiled, grammar.children[node.first + i], depth + 1)) return true;
 			return false;
 	}
 }
@@ -2902,7 +2985,7 @@ private std.typecons.Nullable!ByteSet canGuardFirst(ref const Grammar grammar, r
 	immutable mask = exprFirst(grammar, compiled, exprId, 0);
 	if (mask.nullable || mask.matchesEof) return typeof(return).init;
 	if (byteSetEmpty(mask) || byteSetIsUniversal(mask)) return typeof(return).init;
-	if (exprStartsWithSideEffect(grammar, exprId, 0)) return typeof(return).init;
+	if (exprStartsWithSideEffect(grammar, compiled, exprId, 0)) return typeof(return).init;
 	return typeof(return)(mask);
 }
 
@@ -2985,16 +3068,142 @@ private uint tryBuildMergedCharClass(ref const Grammar grammar, ref CompiledGram
 	return classIndex;
 }
 
+// bounded: depth is capped at 8 hops
+private bool collectFlattenedChoiceAlts(ref const Grammar grammar, ExprId exprId, bool insideToken, ref fp.dynarray.DynamicArray!ExprId alts, size_t depth) @trusted {
+	if (exprId == invalidExpr) return true;
+	const node = grammar.expressions[exprId];
+	if (node.kind == ExprKind.choice && depth < 8) {
+		foreach (i; 0 .. node.second) {
+			if (!collectFlattenedChoiceAlts(grammar, grammar.children[node.first + i], insideToken, alts, depth + 1))
+				return false;
+		}
+		return true;
+	}
+	if (node.kind == ExprKind.ruleRef && depth < 8) {
+		const target = &grammar.rules[node.first];
+		if ((target.role == RuleRole.inlined || insideToken) && target.recoveryExpr == invalidExpr && target.actionKind == ActionKind.none && target.bodyExpr != invalidExpr) {
+			if (grammar.expressions[target.bodyExpr].kind == ExprKind.choice)
+				return collectFlattenedChoiceAlts(grammar, target.bodyExpr, insideToken, alts, depth + 1);
+		}
+	}
+	return fp.dynarray.pushBack(alts, exprId);
+}
+
+private bool canUsePredictAlts(ref const Grammar grammar, ref const CompiledGrammar compiled, const(ExprId)[] alts) @trusted {
+	if (alts.length < 2) return false;
+	ByteSet combined;
+	foreach (childId; alts) {
+		immutable childFirst = exprFirst(grammar, compiled, childId, 0);
+		if (childFirst.nullable || byteSetEmpty(childFirst)) return false;
+		if (byteSetIntersects(combined, childFirst)) return false;
+		cast(void) byteSetUnionBytes(combined, childFirst);
+	}
+	return true;
+}
+
+private struct PartialPredictPlan {
+	uint[257] slotMask;
+	uint[16] uniqueMasks;
+	size_t uniqueCount = 0;
+	bool valid = false;
+}
+
+private size_t countMaskBits(uint mask) {
+	size_t count = 0;
+	while (mask != 0) {
+		mask &= mask - 1;
+		++count;
+	}
+	return count;
+}
+
+private PartialPredictPlan planPartialPredictAlts(ref const Grammar grammar, ref const CompiledGrammar compiled, const(ExprId)[] alts) @trusted {
+	PartialPredictPlan plan;
+	if (alts.length < 2 || alts.length > 32) return plan;
+	if (alts.length == 2 && leadingTwoBytes(grammar, alts[0], 0) != uint.max) return plan;
+
+	ByteSet[32] firsts;
+	foreach (i, childId; alts) {
+		firsts[i] = exprFirst(grammar, compiled, childId, 0);
+		if (firsts[i].nullable || byteSetEmpty(firsts[i]) || exprStartsWithSideEffect(grammar, compiled, childId, 0))
+			return plan;
+	}
+	size_t totalArmInstances = 0;
+	bool hasSingleArmMask = false;
+	foreach (slot; 0 .. 257) {
+		uint mask = 0;
+		foreach (i; 0 .. alts.length) {
+			immutable matches = slot < 256 ? byteSetContains(firsts[i], cast(ubyte) slot) : firsts[i].matchesEof;
+			if (matches) mask |= 1u << i;
+		}
+		plan.slotMask[slot] = mask;
+		if (mask == 0) continue;
+		bool seen = false;
+		foreach (maskIndex; 0 .. plan.uniqueCount) {
+			if (plan.uniqueMasks[maskIndex] == mask) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen) {
+			if (plan.uniqueCount >= plan.uniqueMasks.length) return PartialPredictPlan.init;
+			plan.uniqueMasks[plan.uniqueCount++] = mask;
+			immutable armCount = countMaskBits(mask);
+			if (armCount == 1) hasSingleArmMask = true;
+			totalArmInstances += armCount;
+		}
+	}
+	plan.valid = plan.uniqueCount >= 2 && hasSingleArmMask && totalArmInstances <= alts.length * 2;
+	return plan;
+}
+
 // bounded: depth is capped at `maxExpressionDepth`
-private bool emitPredictiveChoice(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node, size_t depth, bool insideToken) @trusted {
+private bool emitPartialPredictAlts(ref const Grammar grammar, ref CompiledGrammar compiled, const(ExprId)[] alts, ref const PartialPredictPlan plan, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel = invalidLabel) @trusted {
 	immutable tableIndex = cast(uint) fp.dynarray.size(compiled.predictTables);
 	if (!fp.dynarray.pushBack(compiled.predictTables, PredictTable.init)) return false;
 	if (!emitInstruction(compiled, OpCode.predict, tableIndex)) return false;
 
 	fp.dynarray.DynamicArray!uint endJumps;
 	scope(exit) fp.dynarray.free(endJumps);
-	foreach (i; 0 .. node.second) {
-		immutable childId = grammar.children[node.first + i];
+	foreach (maskIndex; 0 .. plan.uniqueCount) {
+		immutable mask = plan.uniqueMasks[maskIndex];
+		immutable branchPc = cast(uint) fp.dynarray.size(compiled.code);
+		foreach (byteValue; 0 .. 256) {
+			if (plan.slotMask[byteValue] == mask)
+				compiled.predictTables[tableIndex].targets[byteValue] = branchPc;
+		}
+		if (plan.slotMask[256] == mask) compiled.predictTables[tableIndex].eofTarget = branchPc;
+
+		ExprId[32] groupAlts;
+		size_t groupCount = 0;
+		foreach (i, childId; alts) {
+			if ((mask & (1u << i)) != 0) groupAlts[groupCount++] = childId;
+		}
+		if (groupCount == 1) {
+			if (!emitExpr(grammar, compiled, groupAlts[0], depth + 1, insideToken, inChoice, committedLabel)) return false;
+		} else {
+			if (!emitOrderedChoiceAlts(grammar, compiled, groupAlts[0 .. groupCount], depth + 1, insideToken, inChoice, uint.max, committedLabel)) return false;
+		}
+		if (maskIndex + 1 < plan.uniqueCount) {
+			if (!fp.dynarray.pushBack(endJumps, cast(uint) fp.dynarray.size(compiled.code))) return false;
+			if (!emitInstruction(compiled, OpCode.jump, 0)) return false;
+		}
+	}
+	immutable endPc = cast(uint) fp.dynarray.size(compiled.code);
+	foreach (i; 0 .. fp.dynarray.size(endJumps))
+		compiled.code[endJumps[i]].operand = endPc;
+	return true;
+}
+
+// bounded: depth is capped at `maxExpressionDepth`
+private bool emitPredictiveChoiceAlts(ref const Grammar grammar, ref CompiledGrammar compiled, const(ExprId)[] alts, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel = invalidLabel) @trusted {
+	immutable tableIndex = cast(uint) fp.dynarray.size(compiled.predictTables);
+	if (!fp.dynarray.pushBack(compiled.predictTables, PredictTable.init)) return false;
+	if (!emitInstruction(compiled, OpCode.predict, tableIndex)) return false;
+
+	fp.dynarray.DynamicArray!uint endJumps;
+	scope(exit) fp.dynarray.free(endJumps);
+	foreach (i, childId; alts) {
 		immutable branchPc = cast(uint) fp.dynarray.size(compiled.code);
 		immutable childFirst = exprFirst(grammar, compiled, childId, 0);
 		foreach (byteValue; 0 .. 256) {
@@ -3002,8 +3211,8 @@ private bool emitPredictiveChoice(ref const Grammar grammar, ref CompiledGrammar
 				compiled.predictTables[tableIndex].targets[byteValue] = branchPc;
 		}
 		if (childFirst.matchesEof) compiled.predictTables[tableIndex].eofTarget = branchPc;
-		if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken)) return false;
-		if (i + 1 < node.second) {
+		if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken, inChoice, committedLabel)) return false;
+		if (i + 1 < alts.length) {
 			if (!fp.dynarray.pushBack(endJumps, cast(uint) fp.dynarray.size(compiled.code))) return false;
 			if (!emitInstruction(compiled, OpCode.jump, 0)) return false;
 		}
@@ -3015,6 +3224,24 @@ private bool emitPredictiveChoice(ref const Grammar grammar, ref CompiledGrammar
 }
 
 // bounded: depth is capped at 8 hops
+private int leadingOneByte(ref const Grammar grammar, ExprId exprId, size_t depth) @trusted {
+	if (exprId == invalidExpr || depth >= 8) return -1;
+	const node = grammar.expressions[exprId];
+	if (node.kind == ExprKind.literal) {
+		const text = fp.string.slice(grammar.literals[node.first]);
+		return text.length > 0 ? cast(int)(cast(ubyte) text[0]) : -1;
+	}
+	if (node.kind == ExprKind.sequence && node.second > 0)
+		return leadingOneByte(grammar, grammar.children[node.first], depth + 1);
+	if (node.kind == ExprKind.ruleRef) {
+		const target = &grammar.rules[node.first];
+		if (target.recoveryExpr == invalidExpr)
+			return leadingOneByte(grammar, target.bodyExpr, depth + 1);
+	}
+	return -1;
+}
+
+// bounded: depth is capped at 8 hops
 private uint leadingTwoBytes(ref const Grammar grammar, ExprId exprId, size_t depth) @trusted {
 	if (exprId == invalidExpr || depth >= 8) return uint.max;
 	const node = grammar.expressions[exprId];
@@ -3023,8 +3250,21 @@ private uint leadingTwoBytes(ref const Grammar grammar, ExprId exprId, size_t de
 		if (text.length < 2) return uint.max;
 		return cast(uint)(cast(ubyte) text[0]) | (cast(uint)(cast(ubyte) text[1]) << 8);
 	}
-	if (node.kind == ExprKind.sequence && node.second > 0)
-		return leadingTwoBytes(grammar, grammar.children[node.first], depth + 1);
+	if (node.kind == ExprKind.andPredicate)
+		return leadingTwoBytes(grammar, node.first, depth + 1);
+	if (node.kind == ExprKind.sequence && node.second > 0) {
+		immutable firstId = grammar.children[node.first];
+		immutable fromFirst = leadingTwoBytes(grammar, firstId, depth + 1);
+		if (fromFirst != uint.max) return fromFirst;
+		if (node.second >= 2) {
+			immutable firstByte = singleByteLiteral(grammar, firstId);
+			if (firstByte >= 0) {
+				immutable secondByte = leadingOneByte(grammar, grammar.children[node.first + 1], depth + 1);
+				if (secondByte >= 0) return cast(uint) firstByte | (cast(uint) secondByte << 8);
+			}
+		}
+		return uint.max;
+	}
 	if (node.kind == ExprKind.ruleRef) {
 		const target = &grammar.rules[node.first];
 		if (target.recoveryExpr == invalidExpr)
@@ -3038,13 +3278,66 @@ private struct FirstGuardResult {
 	bool ok = true;
 }
 
+private int singleByteFromSet(const ByteSet set) {
+	if (set.matchesEof) return -1;
+	int found = -1;
+	foreach (wordIndex; 0 .. 4) {
+		ulong word = set.bits[wordIndex];
+		if (word == 0) continue;
+		if (found >= 0 || (word & (word - 1)) != 0) return -1;
+		uint bit = 0;
+		while ((word & 1UL) == 0) {
+			word >>= 1;
+			++bit;
+		}
+		found = cast(int)(wordIndex * 64 + bit);
+	}
+	return found;
+}
+
+private FirstGuardResult tryEmitTriviaByteGuard(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId exprId) @trusted {
+	ExprId current = exprId;
+	foreach (_; 0 .. 6) {
+		const node = grammar.expressions[current];
+		if (node.kind != ExprKind.ruleRef) break;
+		const target = &grammar.rules[node.first];
+		if (target.role != RuleRole.inlined || target.recoveryExpr != invalidExpr || target.actionKind != ActionKind.none || target.bodyExpr == invalidExpr)
+			break;
+		current = target.bodyExpr;
+	}
+	const sequenceNode = grammar.expressions[current];
+	if (sequenceNode.kind != ExprKind.sequence || sequenceNode.second < 2) return FirstGuardResult(noTarget, true);
+	const firstItem = grammar.expressions[grammar.children[sequenceNode.first]];
+	if (firstItem.kind != ExprKind.ruleRef) return FirstGuardResult(noTarget, true);
+	immutable triviaIndex = compiled.rules[firstItem.first].fastTriviaIndex;
+	if (triviaIndex == noTarget || triviaIndex >= ushort.max) return FirstGuardResult(noTarget, true);
+	immutable secondId = grammar.children[sequenceNode.first + 1];
+	immutable leadByte = leadingOneByte(grammar, secondId, 0);
+	if (leadByte < 0 || leadByte >= 128) return FirstGuardResult(noTarget, true);
+	if (exprFirst(grammar, compiled, secondId, 0).nullable || exprStartsWithSideEffect(grammar, compiled, secondId, 0))
+		return FirstGuardResult(noTarget, true);
+	const spec = compiled.fastTrivia[triviaIndex];
+	if ((spec.wsAsciiBits[leadByte >> 6] & (1UL << (leadByte & 63))) != 0)
+		return FirstGuardResult(noTarget, true);
+	immutable guardPc = cast(uint) fp.dynarray.size(compiled.code);
+	return emitInstruction(compiled, OpCode.guardTriviaByte, 0, cast(ushort) triviaIndex, cast(ubyte) leadByte)
+		? FirstGuardResult(guardPc, true) : FirstGuardResult(noTarget, false);
+}
+
 private FirstGuardResult emitFirstGuard(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId exprId) @trusted {
+	immutable triviaGuard = tryEmitTriviaByteGuard(grammar, compiled, exprId);
+	if (!triviaGuard.ok || triviaGuard.guardPc != noTarget) return triviaGuard;
 	immutable mask = canGuardFirst(grammar, compiled, exprId);
 	if (mask.isNull) return FirstGuardResult(noTarget, true);
 	immutable packed = leadingTwoBytes(grammar, exprId, 0);
 	if (packed != uint.max) {
 		immutable guardPc = cast(uint) fp.dynarray.size(compiled.code);
 		return emitInstruction(compiled, OpCode.jumpIfNotTwoBytes, 0, cast(ushort) packed) ? FirstGuardResult(guardPc, true) : FirstGuardResult(noTarget, false);
+	}
+	immutable oneByte = singleByteFromSet(mask.get);
+	if (oneByte >= 0) {
+		immutable guardPc = cast(uint) fp.dynarray.size(compiled.code);
+		return emitInstruction(compiled, OpCode.jumpIfNotByte, 0, cast(ushort) oneByte) ? FirstGuardResult(guardPc, true) : FirstGuardResult(noTarget, false);
 	}
 	immutable maskIndex = addFirstMask(compiled, mask.get);
 	if (maskIndex == uint.max) return FirstGuardResult(noTarget, false);
@@ -3107,13 +3400,12 @@ private EmitOutcome tryEmitSimpleArmOrJump(ref const Grammar grammar, ref Compil
 }
 
 // bounded: depth is capped at `maxExpressionDepth`
-private bool emitOrderedChoice(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node, size_t depth, bool insideToken, uint leadingPlusClass = uint.max) @trusted {
+private bool emitOrderedChoiceAlts(ref const Grammar grammar, ref CompiledGrammar compiled, const(ExprId)[] alts, size_t depth, bool insideToken, bool inChoice, uint leadingPlusClass = uint.max, LabelId committedLabel = invalidLabel) @trusted {
 	fp.dynarray.DynamicArray!uint commitJumps;
 	scope(exit) fp.dynarray.free(commitJumps);
-	foreach (i; 0 .. node.second) {
-		immutable childId = grammar.children[node.first + i];
+	foreach (i, childId; alts) {
 		immutable useLeadingPlus = i == 0 && leadingPlusClass != uint.max;
-		if (i + 1 < node.second) {
+		if (i + 1 < alts.length) {
 			if (!useLeadingPlus) {
 				immutable armOutcome = tryEmitSimpleArmOrJump(grammar, compiled, childId, insideToken, commitJumps);
 				if (armOutcome == EmitOutcome.failed) return false;
@@ -3125,7 +3417,7 @@ private bool emitOrderedChoice(ref const Grammar grammar, ref CompiledGrammar co
 			if (!emitInstruction(compiled, OpCode.choice, 0)) return false;
 			if (useLeadingPlus) {
 				if (!emitInstruction(compiled, OpCode.matchCharClassPlus, leadingPlusClass)) return false;
-			} else if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken)) {
+			} else if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken, true, invalidLabel)) {
 				return false;
 			}
 			if (!fp.dynarray.pushBack(commitJumps, cast(uint) fp.dynarray.size(compiled.code))) return false;
@@ -3134,13 +3426,24 @@ private bool emitOrderedChoice(ref const Grammar grammar, ref CompiledGrammar co
 			compiled.code[choicePc].operand = nextArmPc;
 			if (guard.guardPc != noTarget) compiled.code[guard.guardPc].operand = nextArmPc;
 		} else {
-			if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken)) return false;
+			if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken, inChoice, committedLabel)) return false;
 		}
 	}
 	immutable endPc = cast(uint) fp.dynarray.size(compiled.code);
 	foreach (i; 0 .. fp.dynarray.size(commitJumps))
 		compiled.code[commitJumps[i]].operand = endPc;
 	return true;
+}
+
+// bounded: depth is capped at `maxExpressionDepth`
+private bool emitOrderedChoice(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node, size_t depth, bool insideToken, bool inChoice, uint leadingPlusClass = uint.max, LabelId committedLabel = invalidLabel) @trusted {
+	fp.dynarray.DynamicArray!ExprId alts;
+	scope(exit) fp.dynarray.free(alts);
+	foreach (i; 0 .. node.second) {
+		if (!collectFlattenedChoiceAlts(grammar, grammar.children[node.first + i], insideToken, alts, 0))
+			return false;
+	}
+	return emitOrderedChoiceAlts(grammar, compiled, fp.dynarray.slice(alts), depth, insideToken, inChoice, leadingPlusClass, committedLabel);
 }
 
 private bool emitAtomExpr(ref CompiledGrammar compiled, const ExprNode node) @trusted {
@@ -3175,8 +3478,59 @@ private bool emitAtomExpr(ref CompiledGrammar compiled, const ExprNode node) @tr
 	}
 }
 
+private EmitOutcome tryEmitOptionalTriviaByteCut(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel = invalidLabel) @trusted {
+	if (inChoice || insideToken) return EmitOutcome.none;
+	ExprId current = childId;
+	foreach (_; 0 .. 6) {
+		const node = grammar.expressions[current];
+		if (node.kind != ExprKind.ruleRef) break;
+		const target = &grammar.rules[node.first];
+		if (target.role != RuleRole.inlined || target.recoveryExpr != invalidExpr || target.actionKind != ActionKind.none || target.bodyExpr == invalidExpr)
+			break;
+		current = target.bodyExpr;
+	}
+	const sequenceNode = grammar.expressions[current];
+	if (sequenceNode.kind != ExprKind.sequence || sequenceNode.second < 3) return EmitOutcome.none;
+	const item0 = grammar.expressions[grammar.children[sequenceNode.first]];
+	if (item0.kind != ExprKind.ruleRef) return EmitOutcome.none;
+	immutable triviaIndex = compiled.rules[item0.first].fastTriviaIndex;
+	if (triviaIndex == noTarget || triviaIndex >= ushort.max) return EmitOutcome.none;
+	immutable item1Id = grammar.children[sequenceNode.first + 1];
+	immutable leadByte = singleByteLiteral(grammar, item1Id);
+	if (leadByte < 0 || leadByte >= 128) return EmitOutcome.none;
+	const spec = compiled.fastTrivia[triviaIndex];
+	if ((spec.wsAsciiBits[leadByte >> 6] & (1UL << (leadByte & 63))) != 0) return EmitOutcome.none;
+	const item2 = grammar.expressions[grammar.children[sequenceNode.first + 2]];
+	bool hasImmediateCut = item2.kind == ExprKind.cut;
+	if (!hasImmediateCut && item2.kind == ExprKind.ruleRef && compiled.rules[item2.first].fastTriviaIndex != noTarget && sequenceNode.second >= 4)
+		hasImmediateCut = grammar.expressions[grammar.children[sequenceNode.first + 3]].kind == ExprKind.cut;
+	if (!hasImmediateCut) return EmitOutcome.none;
+
+	immutable matchPc = cast(uint) fp.dynarray.size(compiled.code);
+	if (!emitInstruction(compiled, OpCode.matchTriviaByteOrJump, 0, cast(ushort) triviaIndex, cast(ubyte) leadByte)) return EmitOutcome.failed;
+	immutable jumpSlowPc = cast(uint) fp.dynarray.size(compiled.code);
+	if (!emitInstruction(compiled, OpCode.jump, 0)) return EmitOutcome.failed;
+	immutable fastPc = cast(uint) fp.dynarray.size(compiled.code);
+	const tailNode = ExprNode(sequenceNode.first + 2, sequenceNode.second - 2, 0, ExprKind.sequence);
+	if (!emitSequenceExpr(grammar, compiled, tailNode, depth + 1, insideToken, false, committedLabel)) return EmitOutcome.failed;
+	immutable doneJumpPc = cast(uint) fp.dynarray.size(compiled.code);
+	if (!emitInstruction(compiled, OpCode.jump, 0)) return EmitOutcome.failed;
+	immutable slowPc = cast(uint) fp.dynarray.size(compiled.code);
+	immutable slowChoicePc = slowPc;
+	if (!emitInstruction(compiled, OpCode.choice, 0)) return EmitOutcome.failed;
+	if (!emitExpr(grammar, compiled, grammar.children[sequenceNode.first], depth + 1, insideToken, true, invalidLabel)) return EmitOutcome.failed;
+	if (!emitExpr(grammar, compiled, item1Id, depth + 1, insideToken, true, invalidLabel)) return EmitOutcome.failed;
+	if (!emitInstruction(compiled, OpCode.commit, fastPc)) return EmitOutcome.failed;
+	immutable optEnd = cast(uint) fp.dynarray.size(compiled.code);
+	compiled.code[matchPc].operand = optEnd;
+	compiled.code[jumpSlowPc].operand = slowPc;
+	compiled.code[doneJumpPc].operand = optEnd;
+	compiled.code[slowChoicePc].operand = optEnd;
+	return EmitOutcome.emitted;
+}
+
 // bounded: depth is capped at `maxExpressionDepth`
-private bool emitOptionalExpr(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, size_t depth, bool insideToken) @trusted {
+private bool emitOptionalExpr(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel = invalidLabel) @trusted {
 	immutable singleByte = singleByteLiteral(grammar, childId);
 	if (singleByte >= 0) {
 		immutable nextPc = cast(uint) fp.dynarray.size(compiled.code) + 1;
@@ -3192,11 +3546,14 @@ private bool emitOptionalExpr(ref const Grammar grammar, ref CompiledGrammar com
 		immutable nextPc = cast(uint) fp.dynarray.size(compiled.code) + 1;
 		return emitInstruction(compiled, OpCode.matchCharClassOrJump, nextPc, cast(ushort) directClass);
 	}
+	immutable fused = tryEmitOptionalTriviaByteCut(grammar, compiled, childId, depth, insideToken, inChoice, committedLabel);
+	if (fused == EmitOutcome.failed) return false;
+	if (fused == EmitOutcome.emitted) return true;
 	immutable guard = emitFirstGuard(grammar, compiled, childId);
 	if (!guard.ok) return false;
 	immutable optChoice = cast(uint) fp.dynarray.size(compiled.code);
 	if (!emitInstruction(compiled, OpCode.choice, 0)) return false;
-	if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken)) return false;
+	if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken, true, invalidLabel)) return false;
 	immutable optCommit = cast(uint) fp.dynarray.size(compiled.code);
 	if (!emitInstruction(compiled, OpCode.commit, 0)) return false;
 	immutable optEnd = cast(uint) fp.dynarray.size(compiled.code);
@@ -3253,14 +3610,55 @@ private uint resolveDirectCharClass(ref const Grammar grammar, ref CompiledGramm
 		if ((target.role == RuleRole.inlined || insideToken) && target.recoveryExpr == invalidExpr)
 			return resolveDirectCharClass(grammar, compiled, target.bodyExpr, insideToken, depth + 1);
 	}
+	if (node.kind == ExprKind.sequence && node.second == 2) {
+		const first = grammar.expressions[grammar.children[node.first]];
+		const second = grammar.expressions[grammar.children[node.first + 1]];
+		if (first.kind == ExprKind.notPredicate && second.kind == ExprKind.anyChar) {
+			immutable stopClass = resolveDirectCharClass(grammar, compiled, first.first, insideToken, depth + 1);
+			if (stopClass != uint.max && compiled.charClasses[stopClass].negation == NegationMode.positive && !charClassMatchesNonAscii(compiled, stopClass)) {
+				const stopSpan = compiled.charClasses[stopClass];
+				CharClassSpan negated = stopSpan;
+				negated.asciiBits = [~stopSpan.asciiBits[0], ~stopSpan.asciiBits[1]];
+				negated.negation = NegationMode.negated;
+				immutable negIndex = cast(uint) fp.dynarray.size(compiled.charClasses);
+				if (!fp.dynarray.pushBack(compiled.charClasses, negated)) return uint.max;
+				return negIndex;
+			}
+		}
+	}
 	if (node.kind == ExprKind.choice)
 		return tryBuildMergedCharClass(grammar, compiled, node, insideToken, depth);
 	return uint.max;
 }
 
-// bounded: depth is capped at 6 inline-rule hops and total node budget at 48
-private bool exprCanInlineInToken(ref const Grammar grammar, ExprId exprId, ref RuleId[6] activeRules, size_t activeDepth, ref size_t remainingNodes) @trusted {
-	if (exprId == invalidExpr || remainingNodes == 0) return false;
+private enum InlineCheck : ubyte {
+	inlineable,
+	callOnly,
+	cyclic,
+}
+
+private InlineCheck checkRuleRefInline(ref const Grammar grammar, RuleId ruleId, ref RuleId[6] activeRules, size_t activeDepth, ref size_t remainingNodes, bool allowNestedCalls, LabelId allowCutLabel) @trusted {
+	const target = &grammar.rules[ruleId];
+	if (allowNestedCalls && target.role != RuleRole.inlined) return InlineCheck.inlineable;
+	if (activeRules[0] == ruleId) return InlineCheck.cyclic;
+	foreach (i; 1 .. activeDepth)
+		if (activeRules[i] == ruleId) return allowNestedCalls ? InlineCheck.callOnly : InlineCheck.cyclic;
+	if (activeDepth >= activeRules.length || target.recoveryExpr != invalidExpr || target.actionKind != ActionKind.none || target.bodyExpr == invalidExpr)
+		return allowNestedCalls ? InlineCheck.inlineable : InlineCheck.callOnly;
+	immutable savedBudget = remainingNodes;
+	activeRules[activeDepth] = ruleId;
+	immutable nested = exprCanInlineRule(grammar, target.bodyExpr, activeRules, activeDepth + 1, remainingNodes, allowNestedCalls, allowCutLabel);
+	if (nested == InlineCheck.cyclic) return InlineCheck.cyclic;
+	if (nested == InlineCheck.callOnly && allowNestedCalls) {
+		remainingNodes = savedBudget;
+		return InlineCheck.inlineable;
+	}
+	return nested;
+}
+
+// bounded: depth is capped at 6 inline-rule hops and total node budget at 96
+private InlineCheck exprCanInlineRule(ref const Grammar grammar, ExprId exprId, ref RuleId[6] activeRules, size_t activeDepth, ref size_t remainingNodes, bool allowNestedCalls, LabelId allowCutLabel) @trusted {
+	if (exprId == invalidExpr || remainingNodes == 0) return InlineCheck.callOnly;
 	--remainingNodes;
 	const node = grammar.expressions[exprId];
 	final switch (node.kind) {
@@ -3269,93 +3667,187 @@ private bool exprCanInlineInToken(ref const Grammar grammar, ExprId exprId, ref 
 		case ExprKind.literal:
 		case ExprKind.charClass:
 		case ExprKind.lexicalHook:
-			return true;
+			return InlineCheck.inlineable;
 		case ExprKind.cut:
+			return (allowCutLabel != invalidLabel && node.first == allowCutLabel) ? InlineCheck.inlineable : InlineCheck.callOnly;
 		case ExprKind.labeledFail:
-		case ExprKind.recover:
 		case ExprKind.pratt:
-			return false;
+			return InlineCheck.callOnly;
+		case ExprKind.recover:
+			if (!allowNestedCalls) return InlineCheck.callOnly;
+			immutable firstCheck = exprCanInlineRule(grammar, node.first, activeRules, activeDepth, remainingNodes, allowNestedCalls, invalidLabel);
+			if (firstCheck != InlineCheck.inlineable) return firstCheck;
+			return exprCanInlineRule(grammar, node.third, activeRules, activeDepth, remainingNodes, allowNestedCalls, invalidLabel);
 		case ExprKind.ruleRef:
-			if (activeDepth >= activeRules.length) return false;
-			foreach (i; 0 .. activeDepth)
-				if (activeRules[i] == node.first) return false;
-			const target = &grammar.rules[node.first];
-			if (target.recoveryExpr != invalidExpr || target.actionKind != ActionKind.none || target.bodyExpr == invalidExpr)
-				return false;
-			activeRules[activeDepth] = node.first;
-			return exprCanInlineInToken(grammar, target.bodyExpr, activeRules, activeDepth + 1, remainingNodes);
+			return checkRuleRefInline(grammar, node.first, activeRules, activeDepth, remainingNodes, allowNestedCalls, allowCutLabel);
 		case ExprKind.optional:
 		case ExprKind.zeroOrMore:
 		case ExprKind.oneOrMore:
 		case ExprKind.andPredicate:
 		case ExprKind.notPredicate:
 		case ExprKind.token:
-			return exprCanInlineInToken(grammar, node.first, activeRules, activeDepth, remainingNodes);
+			return exprCanInlineRule(grammar, node.first, activeRules, activeDepth, remainingNodes, allowNestedCalls, allowCutLabel);
 		case ExprKind.sequence:
 		case ExprKind.choice:
-			foreach (i; 0 .. node.second)
-				if (!exprCanInlineInToken(grammar, grammar.children[node.first + i], activeRules, activeDepth, remainingNodes))
-					return false;
-			return true;
+			foreach (i; 0 .. node.second) {
+				immutable childCheck = exprCanInlineRule(grammar, grammar.children[node.first + i], activeRules, activeDepth, remainingNodes, allowNestedCalls, allowCutLabel);
+				if (childCheck != InlineCheck.inlineable) return childCheck;
+			}
+			return InlineCheck.inlineable;
 	}
 }
 
-private bool canBytecodeInlineRule(ref const Grammar grammar, RuleId ruleId, bool insideToken) @trusted {
+private bool canBytecodeInlineRule(ref const Grammar grammar, RuleId ruleId, bool insideToken, LabelId allowCutLabel = invalidLabel) @trusted {
 	const target = &grammar.rules[ruleId];
 	if (target.recoveryExpr != invalidExpr || target.bodyExpr == invalidExpr || target.actionKind != ActionKind.none)
 		return false;
-	if (target.role == RuleRole.inlined)
-		return !exprHasNestedRule(grammar, target.bodyExpr, 0);
+	if (target.role == RuleRole.inlined) {
+		RuleId[6] activeRules = invalidRule;
+		activeRules[0] = ruleId;
+		size_t budget = 256;
+		return exprCanInlineRule(grammar, target.bodyExpr, activeRules, 1, budget, true, allowCutLabel) == InlineCheck.inlineable;
+	}
 	if (insideToken) {
 		RuleId[6] activeRules = invalidRule;
 		activeRules[0] = ruleId;
 		size_t budget = 48;
-		return exprCanInlineInToken(grammar, target.bodyExpr, activeRules, 1, budget);
+		return exprCanInlineRule(grammar, target.bodyExpr, activeRules, 1, budget, false, invalidLabel) == InlineCheck.inlineable;
 	}
 	return false;
 }
 
+private EmitOutcome tryEmitFusedWithTrivia(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId firstId, uint triviaIndex, bool insideToken) @trusted {
+	if (insideToken) return EmitOutcome.none;
+	immutable singleByte = singleByteLiteral(grammar, firstId);
+	if (singleByte >= 0 && singleByte < 128) {
+		immutable litIndex = grammar.expressions[firstId].first;
+		if (!emitInstruction(compiled, OpCode.matchByteTrivia, litIndex, cast(ushort) singleByte)) return EmitOutcome.failed;
+		return emitInstruction(compiled, OpCode.skipTriviaFast, triviaIndex) ? EmitOutcome.emitted : EmitOutcome.failed;
+	}
+	const firstNode = grammar.expressions[firstId];
+	if (firstNode.kind != ExprKind.ruleRef) return EmitOutcome.none;
+	const ruleMeta = &compiled.rules[firstNode.first];
+	if (ruleMeta.tokenPairIndex != noTarget) {
+		if (!emitInstruction(compiled, OpCode.matchTokenPairTrivia, ruleMeta.tokenPairIndex)) return EmitOutcome.failed;
+		return emitInstruction(compiled, OpCode.skipTriviaFast, triviaIndex) ? EmitOutcome.emitted : EmitOutcome.failed;
+	}
+	if (ruleMeta.isSimpleToken && ruleMeta.fastFirstByte != 0 && firstNode.first < ushort.max) {
+		if (!emitInstruction(compiled, OpCode.callTokenTrivia, firstNode.first, cast(ushort) firstNode.first, ruleMeta.fastFirstByte)) return EmitOutcome.failed;
+		return emitInstruction(compiled, OpCode.skipTriviaFast, triviaIndex) ? EmitOutcome.emitted : EmitOutcome.failed;
+	}
+	return EmitOutcome.none;
+}
+
 // bounded: depth is capped at `maxExpressionDepth`
-private bool emitExpr(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId exprId, size_t depth, bool insideToken) @trusted {
+private bool emitSequenceExpr(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel = invalidLabel) @trusted {
+	LabelId activeCommit = inChoice ? invalidLabel : committedLabel;
+	size_t i = 0;
+	while (i < node.second) {
+		immutable firstId = grammar.children[node.first + i];
+		if (i + 1 < node.second) {
+			immutable secondId = grammar.children[node.first + i + 1];
+			const secondNode = grammar.expressions[secondId];
+			if (secondNode.kind == ExprKind.zeroOrMore) {
+				immutable firstClass = resolveDirectCharClass(grammar, compiled, firstId, insideToken, 0);
+				if (firstClass < ushort.max) {
+					immutable starClass = resolveDirectCharClass(grammar, compiled, secondNode.first, insideToken, 0);
+					if (starClass != uint.max) {
+						if (!emitInstruction(compiled, OpCode.matchCharClassPair, starClass, cast(ushort) firstClass))
+							return false;
+						i += 2;
+						continue;
+					}
+				}
+			} else if (secondNode.kind == ExprKind.ruleRef && compiled.rules[secondNode.first].fastTriviaIndex != noTarget) {
+				immutable fused = tryEmitFusedWithTrivia(grammar, compiled, firstId, compiled.rules[secondNode.first].fastTriviaIndex, insideToken);
+				if (fused == EmitOutcome.failed) return false;
+				if (fused == EmitOutcome.emitted) {
+					i += 2;
+					continue;
+				}
+			}
+		}
+		if (!emitExpr(grammar, compiled, firstId, depth + 1, insideToken, inChoice, activeCommit)) return false;
+		const firstNode = grammar.expressions[firstId];
+		if (!inChoice && firstNode.kind == ExprKind.cut && firstNode.first != invalidLabel)
+			activeCommit = firstNode.first;
+		++i;
+	}
+	return true;
+}
+
+// bounded: depth is capped at `maxExpressionDepth`
+private bool emitChoiceExpr(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel = invalidLabel) @trusted {
+	immutable mergedClass = tryBuildMergedCharClass(grammar, compiled, node, insideToken, 0);
+	if (mergedClass != uint.max)
+		return emitInstruction(compiled, OpCode.matchCharClass, mergedClass);
+	fp.dynarray.DynamicArray!ExprId alts;
+	scope(exit) fp.dynarray.free(alts);
+	foreach (i; 0 .. node.second) {
+		if (!collectFlattenedChoiceAlts(grammar, grammar.children[node.first + i], insideToken, alts, 0))
+			return false;
+	}
+	const flatAlts = fp.dynarray.slice(alts);
+	if (canUsePredictAlts(grammar, compiled, flatAlts))
+		return emitPredictiveChoiceAlts(grammar, compiled, flatAlts, depth, insideToken, inChoice, committedLabel);
+	immutable partialPlan = planPartialPredictAlts(grammar, compiled, flatAlts);
+	if (partialPlan.valid)
+		return emitPartialPredictAlts(grammar, compiled, flatAlts, partialPlan, depth, insideToken, inChoice, committedLabel);
+	return emitOrderedChoiceAlts(grammar, compiled, flatAlts, depth, insideToken, inChoice, uint.max, committedLabel);
+}
+
+private bool emitRuleRefExpr(ref const Grammar grammar, ref CompiledGrammar compiled, RuleId ruleId, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel) @trusted {
+	const ruleMeta = &compiled.rules[ruleId];
+	if (ruleMeta.fastTriviaIndex != noTarget)
+		return emitInstruction(compiled, OpCode.skipTriviaFast, ruleMeta.fastTriviaIndex);
+	if (canBytecodeInlineRule(grammar, ruleId, insideToken, inChoice ? invalidLabel : committedLabel))
+		return emitExpr(grammar, compiled, grammar.rules[ruleId].bodyExpr, depth + 1, insideToken, inChoice, committedLabel);
+	if (!insideToken && ruleMeta.singleByteTokenLit != noTarget && ruleId < ushort.max) {
+		immutable byteVal = cast(ubyte) fp.string.slice(compiled.literals[ruleMeta.singleByteTokenLit])[0];
+		return emitInstruction(compiled, OpCode.matchByteToken, ruleMeta.singleByteTokenLit, cast(ushort) ruleId, byteVal);
+	}
+	if (!insideToken && ruleMeta.tokenPairIndex != noTarget)
+		return emitInstruction(compiled, OpCode.matchTokenPair, ruleMeta.tokenPairIndex);
+	if (!insideToken && ruleMeta.isSimpleToken && ruleId < ushort.max)
+		return emitInstruction(compiled, OpCode.callToken, ruleId, cast(ushort) ruleId, ruleMeta.fastFirstByte);
+	return emitInstruction(compiled, OpCode.call, ruleId);
+}
+
+// bounded: depth is capped at `maxExpressionDepth`
+private bool emitExpr(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId exprId, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel = invalidLabel) @trusted {
 	if (depth >= maxExpressionDepth) return false;
 	const node = grammar.expressions[exprId];
 	switch (node.kind) {
 		case ExprKind.ruleRef:
-			if (compiled.rules[node.first].fastTriviaIndex != noTarget)
-				return emitInstruction(compiled, OpCode.skipTriviaFast, compiled.rules[node.first].fastTriviaIndex);
-			if (canBytecodeInlineRule(grammar, node.first, insideToken))
-				return emitExpr(grammar, compiled, grammar.rules[node.first].bodyExpr, depth + 1, insideToken);
-			return emitInstruction(compiled, OpCode.call, node.first);
+			return emitRuleRefExpr(grammar, compiled, node.first, depth, insideToken, inChoice, committedLabel);
 		case ExprKind.token:
 			if (!emitInstruction(compiled, OpCode.openToken, node.second)) return false;
-			if (!emitExpr(grammar, compiled, node.first, depth + 1, true)) return false;
+			if (!emitExpr(grammar, compiled, node.first, depth + 1, true, inChoice, committedLabel)) return false;
 			return emitInstruction(compiled, OpCode.closeToken);
 		case ExprKind.sequence:
-			foreach (i; 0 .. node.second)
-				if (!emitExpr(grammar, compiled, grammar.children[node.first + i], depth + 1, insideToken)) return false;
-			return true;
+			return emitSequenceExpr(grammar, compiled, node, depth, insideToken, inChoice, committedLabel);
 		case ExprKind.choice:
-			immutable mergedClass = tryBuildMergedCharClass(grammar, compiled, node, insideToken, 0);
-			if (mergedClass != uint.max)
-				return emitInstruction(compiled, OpCode.matchCharClass, mergedClass);
-			if (canUsePredict(grammar, compiled, node)) return emitPredictiveChoice(grammar, compiled, node, depth, insideToken);
-			return emitOrderedChoice(grammar, compiled, node, depth, insideToken);
+			return emitChoiceExpr(grammar, compiled, node, depth, insideToken, inChoice, committedLabel);
 		case ExprKind.zeroOrMore:
-			return emitZeroOrMore(grammar, compiled, node.first, depth, insideToken);
+			return emitZeroOrMore(grammar, compiled, node.first, depth, insideToken, inChoice, committedLabel);
 		case ExprKind.oneOrMore:
 			immutable plusClass = resolveDirectCharClass(grammar, compiled, node.first, insideToken, 0);
 			if (plusClass != uint.max)
 				return emitInstruction(compiled, OpCode.matchCharClassPlus, plusClass);
-			if (!emitExpr(grammar, compiled, node.first, depth + 1, insideToken)) return false;
-			return emitZeroOrMore(grammar, compiled, node.first, depth, insideToken);
+			if (!emitExpr(grammar, compiled, node.first, depth + 1, insideToken, inChoice, committedLabel)) return false;
+			return emitZeroOrMore(grammar, compiled, node.first, depth, insideToken, inChoice, committedLabel);
 		case ExprKind.optional:
-			return emitOptionalExpr(grammar, compiled, node.first, depth, insideToken);
+			return emitOptionalExpr(grammar, compiled, node.first, depth, insideToken, inChoice, committedLabel);
 		case ExprKind.andPredicate:
 			return emitLookahead(grammar, compiled, node.first, depth, true, insideToken);
 		case ExprKind.notPredicate:
 			return emitLookahead(grammar, compiled, node.first, depth, false, insideToken);
 		case ExprKind.recover:
-			return emitRecoverExpr(grammar, compiled, node, depth, insideToken);
+			return emitRecoverExpr(grammar, compiled, node, depth, insideToken, inChoice);
+		case ExprKind.cut:
+			if (!inChoice && committedLabel != invalidLabel && node.first == committedLabel)
+				return true;
+			return emitInstruction(compiled, OpCode.cut, node.first);
 		default:
 			return emitAtomExpr(compiled, node);
 	}
@@ -3393,41 +3885,174 @@ private EmitOutcome tryEmitScanUntil(ref const Grammar grammar, ref CompiledGram
 	return EmitOutcome.none;
 }
 
+private EmitOutcome tryEmitCommittedByteLoop(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel) @trusted {
+	if (insideToken) return EmitOutcome.none;
+	const seqNode = grammar.expressions[childId];
+	if (seqNode.kind != ExprKind.sequence || seqNode.second < 2) return EmitOutcome.none;
+	immutable leadByte = singleByteLiteral(grammar, grammar.children[seqNode.first]);
+	if (leadByte < 0 || leadByte >= 128) return EmitOutcome.none;
+	const item1 = grammar.expressions[grammar.children[seqNode.first + 1]];
+	bool hasImmediateCut = item1.kind == ExprKind.cut;
+	if (!hasImmediateCut && item1.kind == ExprKind.ruleRef && compiled.rules[item1.first].fastTriviaIndex != noTarget && seqNode.second >= 3)
+		hasImmediateCut = grammar.expressions[grammar.children[seqNode.first + 2]].kind == ExprKind.cut;
+	if (!hasImmediateCut) return EmitOutcome.none;
+
+	immutable loopPc = cast(uint) fp.dynarray.size(compiled.code);
+	if (!emitInstruction(compiled, OpCode.matchByteOrJump, 0, cast(ushort) leadByte)) return EmitOutcome.failed;
+	const tailNode = ExprNode(seqNode.first + 1, seqNode.second - 1, 0, ExprKind.sequence);
+	if (!emitSequenceExpr(grammar, compiled, tailNode, depth + 1, insideToken, inChoice, committedLabel)) return EmitOutcome.failed;
+	if (!emitInstruction(compiled, OpCode.jump, loopPc)) return EmitOutcome.failed;
+	compiled.code[loopPc].operand = cast(uint) fp.dynarray.size(compiled.code);
+	return EmitOutcome.emitted;
+}
+
 // bounded: depth is capped at `maxExpressionDepth`
-private bool emitZeroOrMore(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, size_t depth, bool insideToken) @trusted {
+private bool emitZeroOrMore(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel) @trusted {
 	immutable starClass = resolveDirectCharClass(grammar, compiled, childId, insideToken, 0);
 	if (starClass != uint.max)
 		return emitInstruction(compiled, OpCode.matchCharClassStar, starClass);
 	immutable scanOutcome = tryEmitScanUntil(grammar, compiled, childId, insideToken);
 	if (scanOutcome == EmitOutcome.failed) return false;
 	if (scanOutcome == EmitOutcome.emitted) return true;
+	immutable byteLoopOutcome = tryEmitCommittedByteLoop(grammar, compiled, childId, depth, insideToken, inChoice, committedLabel);
+	if (byteLoopOutcome == EmitOutcome.failed) return false;
+	if (byteLoopOutcome == EmitOutcome.emitted) return true;
 
 	immutable guard = emitFirstGuard(grammar, compiled, childId);
 	if (!guard.ok) return false;
 	immutable choicePc = cast(uint) fp.dynarray.size(compiled.code);
 	if (!emitInstruction(compiled, OpCode.choice, 0)) return false;
 	immutable loopPc = cast(uint) fp.dynarray.size(compiled.code);
-	const childNode = grammar.expressions[childId];
+	ExprId unwrappedChild = childId;
+	foreach (_; 0 .. 6) {
+		const currentNode = grammar.expressions[unwrappedChild];
+		if (currentNode.kind != ExprKind.ruleRef) break;
+		const target = &grammar.rules[currentNode.first];
+		if ((target.role != RuleRole.inlined && !insideToken) || target.recoveryExpr != invalidExpr || target.actionKind != ActionKind.none || target.bodyExpr == invalidExpr)
+			break;
+		unwrappedChild = target.bodyExpr;
+	}
+	const childNode = grammar.expressions[unwrappedChild];
 	if (childNode.kind == ExprKind.choice && childNode.second >= 2) {
 		immutable arm0Class = resolveDirectCharClass(grammar, compiled, grammar.children[childNode.first], insideToken, 0);
 		if (arm0Class != uint.max) {
-			if (!emitOrderedChoice(grammar, compiled, childNode, depth + 1, insideToken, arm0Class)) return false;
-		} else if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken)) {
+			if (!emitOrderedChoice(grammar, compiled, childNode, depth + 1, insideToken, true, arm0Class)) return false;
+		} else if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken, true)) {
 			return false;
 		}
-	} else if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken)) {
+	} else if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken, true)) {
 		return false;
 	}
+	uint loopGuardPc = noTarget;
+	if (guard.guardPc != noTarget) {
+		loopGuardPc = cast(uint) fp.dynarray.size(compiled.code);
+		immutable guardIns = compiled.code[guard.guardPc];
+		if (!emitInstruction(compiled, guardIns.opcode, 0, guardIns.aux, guardIns.flags)) return false;
+	}
 	if (!emitInstruction(compiled, OpCode.partialCommit, loopPc)) return false;
+	if (loopGuardPc != noTarget) {
+		immutable commitPc = cast(uint) fp.dynarray.size(compiled.code);
+		compiled.code[loopGuardPc].operand = commitPc;
+		if (!emitInstruction(compiled, OpCode.commit, commitPc + 1)) return false;
+	}
 	immutable afterLoop = cast(uint) fp.dynarray.size(compiled.code);
 	compiled.code[choicePc].operand = afterLoop;
 	if (guard.guardPc != noTarget) compiled.code[guard.guardPc].operand = afterLoop;
 	return true;
 }
 
+// bounded: depth is capped at 6 hops
+private bool collectAsciiLiteralChoice(ref const Grammar grammar, ExprId exprId, bool insideToken, size_t depth, ref fp.dynarray.DynamicArray!uint litIndices) @trusted {
+	if (exprId == invalidExpr || depth >= 6 || fp.dynarray.size(litIndices) >= 64) return false;
+	const node = grammar.expressions[exprId];
+	if (node.kind == ExprKind.literal) {
+		const text = fp.string.slice(grammar.literals[node.first]);
+		if (text.length == 0 || cast(ubyte) text[0] >= 128) return false;
+		return fp.dynarray.pushBack(litIndices, node.first);
+	}
+	if (node.kind == ExprKind.ruleRef) {
+		const target = &grammar.rules[node.first];
+		if ((target.role == RuleRole.inlined || insideToken) && target.recoveryExpr == invalidExpr)
+			return collectAsciiLiteralChoice(grammar, target.bodyExpr, insideToken, depth + 1, litIndices);
+		return false;
+	}
+	if (node.kind == ExprKind.choice) {
+		foreach (i; 0 .. node.second)
+			if (!collectAsciiLiteralChoice(grammar, grammar.children[node.first + i], insideToken, depth + 1, litIndices))
+				return false;
+		return node.second > 0;
+	}
+	return false;
+}
+
+private struct KeywordBuildResult {
+	uint specIndex = noTarget;
+	EmitOutcome outcome = EmitOutcome.none;
+}
+
+private KeywordBuildResult tryBuildKeywordSet(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, bool insideToken) @trusted {
+	ExprId currentExpr = childId;
+	foreach (_; 0 .. 6) {
+		const node = grammar.expressions[currentExpr];
+		if (node.kind != ExprKind.ruleRef) break;
+		const target = &grammar.rules[node.first];
+		if ((target.role != RuleRole.inlined && !insideToken) || target.recoveryExpr != invalidExpr) break;
+		currentExpr = target.bodyExpr;
+	}
+	ExprId litExpr = currentExpr;
+	uint boundaryClass = noTarget;
+	const curNode = grammar.expressions[currentExpr];
+	if (curNode.kind == ExprKind.sequence && curNode.second == 2) {
+		const secondNode = grammar.expressions[grammar.children[curNode.first + 1]];
+		if (secondNode.kind != ExprKind.notPredicate) return KeywordBuildResult.init;
+		boundaryClass = resolveDirectCharClass(grammar, compiled, secondNode.first, insideToken, 0);
+		if (boundaryClass == uint.max) return KeywordBuildResult.init;
+		litExpr = grammar.children[curNode.first];
+	}
+	fp.dynarray.DynamicArray!uint lits;
+	scope(exit) fp.dynarray.free(lits);
+	if (!collectAsciiLiteralChoice(grammar, litExpr, insideToken, 0, lits)) return KeywordBuildResult.init;
+	immutable count = fp.dynarray.size(lits);
+	if (count == 0 || (count == 1 && boundaryClass == noTarget)) return KeywordBuildResult.init;
+	if (boundaryClass != noTarget) {
+		foreach (i; 0 .. count) {
+			const firstLit = fp.string.slice(compiled.literals[lits[i]]);
+			foreach (j; i + 1 .. count) {
+				const laterLit = fp.string.slice(compiled.literals[lits[j]]);
+				if (laterLit.length > firstLit.length && fp.string.startsWith(laterLit, firstLit))
+					return KeywordBuildResult.init;
+			}
+		}
+	}
+	KeywordSetSpec spec;
+	spec.literalStart = cast(uint) fp.dynarray.size(compiled.keywordLiterals);
+	spec.literalCount = cast(uint) count;
+	spec.boundaryClass = boundaryClass;
+	foreach (i; 0 .. count) {
+		immutable firstByte = cast(ubyte) fp.string.slice(compiled.literals[lits[i]])[0];
+		spec.firstAsciiBits[firstByte >> 6] |= 1UL << (firstByte & 63);
+		if (!fp.dynarray.pushBack(compiled.keywordLiterals, lits[i]))
+			return KeywordBuildResult(noTarget, EmitOutcome.failed);
+	}
+	immutable specIndex = cast(uint) fp.dynarray.size(compiled.keywordSets);
+	if (!fp.dynarray.pushBack(compiled.keywordSets, spec))
+		return KeywordBuildResult(noTarget, EmitOutcome.failed);
+	return KeywordBuildResult(specIndex, EmitOutcome.emitted);
+}
+
+private EmitOutcome tryEmitNotKeywordSet(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, bool insideToken) @trusted {
+	immutable built = tryBuildKeywordSet(grammar, compiled, childId, insideToken);
+	if (built.outcome != EmitOutcome.emitted) return built.outcome;
+	return emitInstruction(compiled, OpCode.notKeywordSet, built.specIndex) ? EmitOutcome.emitted : EmitOutcome.failed;
+}
+
 // bounded: depth is capped at `maxExpressionDepth`
 private bool emitLookahead(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, size_t depth, bool positive, bool insideToken) @trusted {
-	if (!positive) {
+	if (positive) {
+		immutable oneByte = singleByteLiteral(grammar, childId);
+		if (oneByte >= 0)
+			return emitInstruction(compiled, OpCode.peekByte, grammar.expressions[childId].first, cast(ushort) oneByte);
+	} else {
 		const childNode = grammar.expressions[childId];
 		if (childNode.kind == ExprKind.anyChar)
 			return emitInstruction(compiled, OpCode.matchEof);
@@ -3436,6 +4061,9 @@ private bool emitLookahead(ref const Grammar grammar, ref CompiledGrammar compil
 		immutable directClass = resolveDirectCharClass(grammar, compiled, childId, insideToken, 0);
 		if (directClass != uint.max)
 			return emitInstruction(compiled, OpCode.notCharClass, directClass);
+		immutable kwOutcome = tryEmitNotKeywordSet(grammar, compiled, childId, insideToken);
+		if (kwOutcome == EmitOutcome.failed) return false;
+		if (kwOutcome == EmitOutcome.emitted) return true;
 	}
 	FirstGuardResult guard;
 	if (!positive) {
@@ -3444,7 +4072,7 @@ private bool emitLookahead(ref const Grammar grammar, ref CompiledGrammar compil
 	}
 	immutable choicePc = cast(uint) fp.dynarray.size(compiled.code);
 	if (!emitInstruction(compiled, OpCode.choice, 0, 0, positive ? 0 : 1)) return false;
-	if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken)) return false;
+	if (!emitExpr(grammar, compiled, childId, depth + 1, insideToken, true)) return false;
 	if (positive) {
 		immutable backPc = cast(uint) fp.dynarray.size(compiled.code);
 		if (!emitInstruction(compiled, OpCode.backCommit, 0)) return false;
@@ -3461,16 +4089,16 @@ private bool emitLookahead(ref const Grammar grammar, ref CompiledGrammar compil
 }
 
 // bounded: depth is capped at `maxExpressionDepth`
-private bool emitRecoverExpr(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node, size_t depth, bool insideToken) @trusted {
+private bool emitRecoverExpr(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node, size_t depth, bool insideToken, bool inChoice) @trusted {
 	immutable pushPc = cast(uint) fp.dynarray.size(compiled.code);
 	immutable compactLabel = node.second == invalidLabel ? ushort.max : cast(ushort) node.second;
 	if (!emitInstruction(compiled, OpCode.pushRecover, 0, compactLabel)) return false;
-	if (!emitExpr(grammar, compiled, node.first, depth + 1, insideToken)) return false;
+	if (!emitExpr(grammar, compiled, node.first, depth + 1, insideToken, inChoice)) return false;
 	if (!emitInstruction(compiled, OpCode.popRecover)) return false;
 	immutable doneJump = cast(uint) fp.dynarray.size(compiled.code);
 	if (!emitInstruction(compiled, OpCode.jump, 0)) return false;
 	compiled.code[pushPc].operand = cast(uint) fp.dynarray.size(compiled.code);
-	if (!emitExpr(grammar, compiled, node.third, depth + 1, insideToken)) return false;
+	if (!emitExpr(grammar, compiled, node.third, depth + 1, insideToken, inChoice)) return false;
 	compiled.code[doneJump].operand = cast(uint) fp.dynarray.size(compiled.code);
 	return true;
 }
@@ -3517,6 +4145,7 @@ private std.typecons.Nullable!FastTriviaSpec tryBuildFastTriviaSpec(ref const Gr
 	spec.bailoutAsciiBits = [bailoutSet.bits[0], bailoutSet.bits[1]];
 	spec.ruleId = ruleId;
 	spec.bailOnNonAscii = (bailoutSet.bits[2] | bailoutSet.bits[3]) != 0 || charClassMatchesNonAscii(compiled, wsClass);
+	spec.hasHighAscii = (wsSpan.asciiBits[1] | bailoutSet.bits[1]) != 0;
 	return typeof(return)(spec);
 }
 
@@ -3559,15 +4188,143 @@ private bool exprHasNonTriviaRule(ref const Grammar grammar, ExprId exprId, size
 	}
 }
 
+private void populateTokenPairKeywords(ref const CompiledGrammar compiled, uint kwIndex, ref TokenPairSpec spec) @trusted {
+	const kw = &compiled.keywordSets[kwIndex];
+	size_t minLen = size_t.max;
+	foreach (i; 0 .. kw.literalCount) {
+		immutable literalSize = fp.string.size(compiled.literals[compiled.keywordLiterals[kw.literalStart + i]]);
+		if (literalSize < minLen) minLen = literalSize;
+	}
+	ulong[2] pairBits = [0, 0];
+	if (minLen <= 1) {
+		pairBits = [ulong.max, ulong.max];
+	} else {
+		foreach (i; 0 .. kw.literalCount) {
+			const lit = fp.string.slice(compiled.literals[compiled.keywordLiterals[kw.literalStart + i]]);
+			immutable uint hash = minLen >= 3
+				? ((cast(uint) cast(ubyte) lit[0] * 23u + cast(uint) cast(ubyte) lit[1] * 7u + cast(uint) cast(ubyte) lit[2]) & 127u)
+				: ((((cast(uint) cast(ubyte) lit[0] << 4) + cast(uint) cast(ubyte) lit[0]) ^ cast(uint) cast(ubyte) lit[1]) & 127u);
+			pairBits[hash >> 6] |= 1UL << (hash & 63);
+		}
+	}
+	spec.kwPairHashBits = pairBits;
+	spec.kwMinLen = minLen >= 255 ? 255 : cast(ubyte) minLen;
+}
+
+private ubyte[256] buildFastTriviaTable(in FastTriviaSpec spec) {
+	ubyte[256] table;
+	foreach (byteVal; 0 .. 128) {
+		immutable wordIdx = byteVal >> 6;
+		immutable bit = 1UL << (byteVal & 63);
+		if ((spec.wsAsciiBits[wordIdx] & bit) != 0) table[byteVal] = 1;
+		else if ((spec.bailoutAsciiBits[wordIdx] & bit) != 0) table[byteVal] = 2;
+		else table[byteVal] = 0;
+	}
+	immutable nonAsciiClass = spec.bailOnNonAscii ? cast(ubyte) 2 : cast(ubyte) 0;
+	foreach (byteVal; 128 .. 256)
+		table[byteVal] = nonAsciiClass;
+	return table;
+}
+
+private EmitOutcome tryBuildTokenPairSpec(ref const Grammar grammar, ref CompiledGrammar compiled, RuleId ruleId) @trusted {
+	const rule = &grammar.rules[ruleId];
+	if (!compiled.rules[ruleId].isSimpleToken || rule.bodyExpr == invalidExpr) return EmitOutcome.none;
+	ExprId mainExpr = rule.bodyExpr;
+	bool hasBailTwo = false;
+	ubyte bailFirst = 0;
+	ubyte bailSecond = 0;
+	const rootNode = grammar.expressions[mainExpr];
+	if (rootNode.kind == ExprKind.choice && rootNode.second == 2) {
+		immutable alt0 = grammar.children[rootNode.first];
+		immutable packed = leadingTwoBytes(grammar, alt0, 0);
+		if (packed == uint.max || exprFirst(grammar, compiled, alt0, 0).nullable) return EmitOutcome.none;
+		hasBailTwo = true;
+		bailFirst = cast(ubyte)(packed & 0xFF);
+		bailSecond = cast(ubyte)((packed >> 8) & 0xFF);
+		mainExpr = grammar.children[rootNode.first + 1];
+	}
+	const seqNode = grammar.expressions[mainExpr];
+	if (seqNode.kind != ExprKind.sequence || (seqNode.second != 2 && seqNode.second != 3)) return EmitOutcome.none;
+	uint kwIndex = noTarget;
+	size_t classPos = 0;
+	if (seqNode.second == 3) {
+		const negNode = grammar.expressions[grammar.children[seqNode.first]];
+		if (negNode.kind != ExprKind.notPredicate) return EmitOutcome.none;
+		immutable builtKw = tryBuildKeywordSet(grammar, compiled, negNode.first, true);
+		if (builtKw.outcome == EmitOutcome.failed) return EmitOutcome.failed;
+		if (builtKw.outcome != EmitOutcome.emitted) return EmitOutcome.none;
+		kwIndex = builtKw.specIndex;
+		classPos = 1;
+	}
+	immutable firstExpr = grammar.children[seqNode.first + classPos];
+	const starNode = grammar.expressions[grammar.children[seqNode.first + classPos + 1]];
+	if (starNode.kind != ExprKind.zeroOrMore) return EmitOutcome.none;
+	immutable firstClass = resolveDirectCharClass(grammar, compiled, firstExpr, true, 0);
+	immutable contClass = resolveDirectCharClass(grammar, compiled, starNode.first, true, 0);
+	if (firstClass == uint.max || contClass == uint.max) return EmitOutcome.none;
+
+	TokenPairSpec spec;
+	spec.firstAsciiBits = compiled.charClasses[firstClass].asciiBits;
+	spec.contAsciiBits = compiled.charClasses[contClass].asciiBits;
+	if (kwIndex != noTarget) populateTokenPairKeywords(compiled, kwIndex, spec);
+	spec.keywordSetIndex = kwIndex;
+	spec.ruleId = ruleId;
+	spec.bailFirstByte = bailFirst;
+	spec.bailSecondByte = bailSecond;
+	spec.hasBailTwoBytes = hasBailTwo;
+	ubyte[256] contTable;
+	immutable ulong[2] kwFirst = kwIndex != noTarget ? compiled.keywordSets[kwIndex].firstAsciiBits : [0UL, 0UL];
+	foreach (byteVal; 0 .. 128) {
+		immutable wordIdx = byteVal >> 6;
+		immutable bit = 1UL << (byteVal & 63);
+		ubyte flags = 0;
+		if ((spec.contAsciiBits[wordIdx] & bit) != 0) flags |= 0x01;
+		if ((spec.firstAsciiBits[wordIdx] & bit) != 0) flags |= 0x04;
+		if ((kwFirst[wordIdx] & bit) != 0) flags |= 0x08;
+		if (hasBailTwo && byteVal == bailFirst) flags |= 0x10;
+		contTable[byteVal] = flags;
+	}
+	foreach (byteVal; 128 .. 256)
+		contTable[byteVal] = 0x02;
+	immutable specIndex = cast(uint) fp.dynarray.size(compiled.tokenPairs);
+	if (!fp.dynarray.pushBack(compiled.tokenPairs, spec)) return EmitOutcome.failed;
+	if (!fp.dynarray.pushBack(compiled.tokenPairContTables, contTable)) {
+		cast(void) fp.dynarray.resize(compiled.tokenPairs, specIndex);
+		return EmitOutcome.failed;
+	}
+	compiled.rules[ruleId].tokenPairIndex = specIndex;
+	return EmitOutcome.emitted;
+}
+
 private bool emitAllBytecode(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
 	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
 		const rule = &grammar.rules[i];
 		compiled.rules[i].isLeafTrivia = rule.role == RuleRole.trivia && !exprHasNestedRule(grammar, rule.bodyExpr, 0);
 		compiled.rules[i].isPureTrivia = rule.role == RuleRole.trivia && rule.actionKind == ActionKind.none && rule.recoveryExpr == invalidExpr && !exprHasNonTriviaRule(grammar, rule.bodyExpr, 0);
+		compiled.rules[i].isSimpleToken = rule.role == RuleRole.token && rule.actionKind == ActionKind.none && rule.recoveryExpr == invalidExpr;
+		if (compiled.rules[i].isSimpleToken && rule.bodyExpr != invalidExpr) {
+			immutable singleLit = singleByteLiteral(grammar, rule.bodyExpr);
+			if (singleLit >= 0) {
+				compiled.rules[i].singleByteTokenLit = grammar.expressions[rule.bodyExpr].first;
+			} else {
+				const bodyNode = grammar.expressions[rule.bodyExpr];
+				if (bodyNode.kind == ExprKind.choice && bodyNode.second > 0) {
+					immutable firstByte = singleByteLiteral(grammar, grammar.children[bodyNode.first]);
+					if (firstByte > 0 && firstByte < 128)
+						compiled.rules[i].fastFirstByte = cast(ubyte) firstByte;
+				}
+				if (tryBuildTokenPairSpec(grammar, compiled, cast(RuleId) i) == EmitOutcome.failed)
+					return false;
+			}
+		}
 		immutable spec = tryBuildFastTriviaSpec(grammar, compiled, cast(RuleId) i);
 		if (!spec.isNull) {
 			immutable specIndex = cast(uint) fp.dynarray.size(compiled.fastTrivia);
 			if (!fp.dynarray.pushBack(compiled.fastTrivia, spec.get)) return false;
+			if (!fp.dynarray.pushBack(compiled.fastTriviaTables, buildFastTriviaTable(spec.get))) {
+				cast(void) fp.dynarray.resize(compiled.fastTrivia, specIndex);
+				return false;
+			}
 			compiled.rules[i].fastTriviaIndex = specIndex;
 		}
 	}
@@ -3576,11 +4333,11 @@ private bool emitAllBytecode(ref const Grammar grammar, ref CompiledGrammar comp
 	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
 		immutable insideToken = grammar.rules[i].role == RuleRole.token || compiled.rules[i].isLeafTrivia;
 		compiled.rules[i].entryPc = cast(uint) fp.dynarray.size(compiled.code);
-		if (!emitExpr(grammar, compiled, grammar.rules[i].bodyExpr, 0, insideToken)) return false;
+		if (!emitExpr(grammar, compiled, grammar.rules[i].bodyExpr, 0, insideToken, false)) return false;
 		if (!emitInstruction(compiled, OpCode.ret)) return false;
 		if (grammar.rules[i].recoveryExpr != invalidExpr) {
 			compiled.rules[i].recoveryPc = cast(uint) fp.dynarray.size(compiled.code);
-			if (!emitExpr(grammar, compiled, grammar.rules[i].recoveryExpr, 0, insideToken)) return false;
+			if (!emitExpr(grammar, compiled, grammar.rules[i].recoveryExpr, 0, insideToken, false)) return false;
 			if (!emitInstruction(compiled, OpCode.ret)) return false;
 		}
 	}
@@ -3588,8 +4345,12 @@ private bool emitAllBytecode(ref const Grammar grammar, ref CompiledGrammar comp
 		const exprId = compiled.prattOperators[i].operatorExpr;
 		if (exprId == invalidExpr) continue;
 		compiled.prattOperators[i].operatorPc = cast(uint) fp.dynarray.size(compiled.code);
-		if (!emitExpr(grammar, compiled, exprId, 0, false)) return false;
+		if (!emitExpr(grammar, compiled, exprId, 0, false, false)) return false;
 		if (!emitInstruction(compiled, OpCode.ret)) return false;
+	}
+	foreach (i; 0 .. fp.dynarray.size(compiled.code)) {
+		if (compiled.code[i].opcode == OpCode.callToken || compiled.code[i].opcode == OpCode.callTokenTrivia)
+			compiled.code[i].operand = compiled.rules[compiled.code[i].aux].entryPc;
 	}
 	return true;
 }
