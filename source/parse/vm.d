@@ -2450,6 +2450,7 @@ private StepStatus execTokenOrCapture(ref VmState state, parse.grammar.Instructi
 			state.tokenOpen = true;
 			state.tokenStartOffset = state.offset;
 			state.tokenEventMark = state.events.count;
+			state.eventCoalesceFloor = cast(uint) state.events.count; // `closeToken` drops events past the mark, so none may merge into one before it.
 			state.activeTokenKind = cast(parse.grammar.TokenKind) instruction.operand;
 			++state.instructionIndex;
 			return StepStatus.continued;
@@ -5551,5 +5552,32 @@ version(unittest) {
 		immutable ok = parsed.ok;
 		free(parsed);
 		if (ok) break;
+	}
+}
+
+@system unittest {
+	// An explicit token directly after an unnamed literal stays its own leaf, both for a single literal and for a longer expression.
+	static immutable uint[2][1] letters = [['a', 'z']];
+	static immutable string text = "(let)";
+	foreach (singleLiteral; 0 .. 2) {
+		parse.grammar.Grammar grammar;
+		scope(exit) parse.grammar.free(grammar);
+		immutable rule = parse.grammar.addRule(grammar, "program");
+		immutable inner = singleLiteral == 1 ? parse.grammar.exprLiteral(grammar, "let") : parse.grammar.exprOneOrMore(grammar, parse.grammar.exprCharClass(grammar, letters[]));
+		immutable parse.grammar.ExprId[3] items = [parse.grammar.exprLiteral(grammar, "("), parse.grammar.exprToken(grammar, inner, 7), parse.grammar.exprLiteral(grammar, ")")];
+		parse.grammar.setRuleBody(grammar, rule, parse.grammar.exprSequence(grammar, items[]));
+		parse.grammar.setStartRule(grammar, rule);
+		auto compiled = parse.grammar.compileGrammar(grammar);
+		scope(exit) parse.grammar.free(compiled);
+		assert(compiled.ok, "explicit token grammar compiles");
+		auto parsed = parseDocument(compiled, text);
+		scope(exit) free(parsed);
+		assert(parsed.ok, "explicit token sample parses");
+		assert(parse.cst.validateInvariants(parsed.tree.store, parsed.tree.root), "leaves cover the source without overlapping");
+		const leaves = parse.cst.documentTokensOf(parsed.tree.store, parsed.tree.root);
+		assert(leaves.length == 3, "the token does not merge with its neighbours");
+		assert(leaves[0].byteLength == 1, "the preceding literal keeps its own span");
+		assert(leaves[1].tokenKind == 7, "the middle leaf carries the token kind");
+		assert(leaves[1].byteLength == 3, "the token covers the word");
 	}
 }
