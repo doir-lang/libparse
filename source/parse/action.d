@@ -950,7 +950,7 @@ version(unittest) {
 		"  @action(sub)\n  | left sub <- '-'\n" ~
 		"@action(pass)\nprimary <- '(' ws expr ws ')' / num\n" ~
 		"@token\n@action(num)\nnum <- [0-9]+\n" ~
-		"@trivia\nws <- [ \\t]*\n";
+		"@skipped\nws <- [ \\t]*\n";
 
 	parse.grammar.Grammar grammar;
 	scope(exit) parse.grammar.free(grammar);

@@ -1042,7 +1042,7 @@ version(unittest) static import parse.peg;
 		"stmt <- 'let' ws ident ws '=' ws num ws ';' ws\n" ~
 		"@token\nident <- [a-z]+\n" ~
 		"@token\nnum <- [0-9]+\n" ~
-		"@trivia\nws <- [ \\t\\r\\n]*\n" ~
+		"@skipped\nws <- [ \\t\\r\\n]*\n" ~
 		"@fixit(M001) {\n" ~
 		"	bad:     \"let $name:ident := $value:num;\"\n" ~
 		"	good:    \"let $name = $value;\"\n" ~

@@ -1114,7 +1114,7 @@ version (unittest) {
 		~ "item <- '{' ws ident ws '}' ws\n"
 		~ "@token\n@semantic(identifier)\n"
 		~ "ident <- [a-z_]+\n"
-		~ "@trivia\n"
+		~ "@skipped\n"
 		~ "ws <- [ \\t\\n\\r]*\n";
 	auto loaded = parse.peg.parsePegInto(grammar, sourceGrammar);
 	scope(exit) parse.peg.free(loaded);
@@ -1180,7 +1180,7 @@ version (unittest) {
 		~ "block <- '{' ws ident ws '}'\n"
 		~ "@token\n@semantic(identifier)\n"
 		~ "ident <- [a-z_]+\n"
-		~ "@trivia\n"
+		~ "@skipped\n"
 		~ "ws <- [ \\t\\n\\r]*\n";
 	auto loaded = parse.peg.parsePegInto(grammar, sourceGrammar);
 	scope(exit) parse.peg.free(loaded);

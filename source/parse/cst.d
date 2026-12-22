@@ -89,6 +89,7 @@ struct SyntaxNode {
 	parse.grammar.TokenKind tokenKind = parse.grammar.invalidToken; /// Explicit leaf token kind, or `invalidToken`.
 	NodeKind kind = NodeKind.rule; /// Node category.
 	ubyte flags = NodeFlag.none; /// Combination of `NodeFlag` bits.
+	parse.grammar.FieldId fieldId = parse.grammar.invalidField; /// Named child field id (`field:expr`), or `invalidField`.
 }
 
 /// Ordered child CST node entities of an internal CST node (`ecrs.relation.Relates`).
@@ -155,6 +156,7 @@ enum EventKind : ubyte {
 	leafError, /// Emits an error leaf covering `[startByte, endByte)`.
 	leafMissing, /// Emits a zero-width missing leaf at `startByte`.
 	entityToken, /// Emits a leaf token that always materializes as an ECRS entity (for `@token` rules carrying `@action`).
+	fieldMark, /// Attaches `FieldId` (stored in `tokenKind`) to the immediately preceding materialized CST entity without emitting a token.
 }
 
 /// One parse event recorded during bytecode execution and replayed into ECRS once committed.
@@ -661,8 +663,11 @@ ReparseAnchor findReparseAnchor(ref const ecrs.context.Context store, ecrs.regis
 			const ruleMeta = &grammar.rules[childNode.ruleId];
 			if (ruleMeta.delimiterKind != parse.grammar.DelimiterKind.none && delimitersBalanced(updatedSource[childSpan.startByte .. newEnd], ruleMeta.delimiterKind)) {
 				best = ReparseAnchor(nextChild, current, nextIndex, childSpan.startByte, childSpan.endByte, newEnd, childNode.ruleId, false);
-			} else if (ruleMeta.topLevel == parse.grammar.TopLevelPolicy.topLevelItem && edit.startByte > childSpan.startByte && edit.oldEndByte < childSpan.endByte) {
+			} else if (ruleMeta.layoutScope != parse.grammar.LayoutScopeKind.none && edit.startByte > childSpan.startByte && edit.oldEndByte < childSpan.endByte && indentBalanced(updatedSource, childSpan.startByte, newEnd, grammar.indentPolicy, false)) {
 				best = ReparseAnchor(nextChild, current, nextIndex, childSpan.startByte, childSpan.endByte, newEnd, childNode.ruleId, false);
+			} else if (ruleMeta.topLevel == parse.grammar.TopLevelPolicy.topLevelItem && edit.startByte > childSpan.startByte && edit.oldEndByte < childSpan.endByte) {
+				if (!ruleMeta.isContextDependent || indentBalanced(updatedSource, childSpan.startByte, newEnd, grammar.indentPolicy, true))
+					best = ReparseAnchor(nextChild, current, nextIndex, childSpan.startByte, childSpan.endByte, newEnd, childNode.ruleId, false);
 			}
 		}
 		current = nextChild;
@@ -1050,6 +1055,109 @@ const(ecrs.registry.EntityId)[] diagnosticsOf(ref const ecrs.context.Context sto
 	return list is null ? null : fp.dynarray.slice(list.related);
 }
 
+/// Returns the named child field id (`field:expr`) attached to `entity`, or `parse.grammar.invalidField`.
+///
+/// Params:
+///   store = ECRS store holding the CST.
+///   entity = Target CST node entity.
+///
+/// Returns: Field id stored on `entity`, or `parse.grammar.invalidField`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable ParseEvent[4] events = [
+/// 	ParseEvent(0, 2, 0, parse.grammar.invalidToken, EventKind.openNode, 0),
+/// 	ParseEvent(0, 2, 1, parse.grammar.invalidToken, EventKind.entityToken, 0),
+/// 	ParseEvent(0, 0, parse.grammar.invalidRule, 0, EventKind.fieldMark, 0),
+/// 	ParseEvent(0, 2, 0, parse.grammar.invalidToken, EventKind.closeNode, 0),
+/// ];
+/// immutable root = materializeEvents(store, events[], 0);
+/// immutable child = childrenOf(store, root)[0];
+/// assert(fieldOf(store, child) == 0);
+/// ---
+parse.grammar.FieldId fieldOf(ref const ecrs.context.Context store, ecrs.registry.EntityId entity) @trusted {
+	if (entity == ecrs.registry.invalidEntity) return parse.grammar.invalidField;
+	const node = ecrs.context.findComponent!SyntaxNode(store, entity);
+	return node is null ? parse.grammar.invalidField : node.fieldId;
+}
+
+/// Returns the `occurrence`-th direct child entity of `parent` labeled with `fieldId`, or `invalidEntity` if absent.
+///
+/// Params:
+///   store = ECRS store holding the CST.
+///   parent = Parent CST node entity.
+///   fieldId = Named child field id returned by `parse.grammar.findCompiledField`.
+///   occurrence = Zero-based match index when a repeated field appears multiple times.
+///
+/// Returns: Matching child `EntityId`, or `invalidEntity`.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable ParseEvent[4] events = [
+/// 	ParseEvent(0, 2, 0, parse.grammar.invalidToken, EventKind.openNode, 0),
+/// 	ParseEvent(0, 2, 1, parse.grammar.invalidToken, EventKind.entityToken, 0),
+/// 	ParseEvent(0, 0, parse.grammar.invalidRule, 2, EventKind.fieldMark, 0),
+/// 	ParseEvent(0, 2, 0, parse.grammar.invalidToken, EventKind.closeNode, 0),
+/// ];
+/// immutable root = materializeEvents(store, events[], 0);
+/// assert(findChildByField(store, root, 2) == childrenOf(store, root)[0]);
+/// assert(findChildByField(store, root, 3) == ecrs.registry.invalidEntity);
+/// ---
+ecrs.registry.EntityId findChildByField(ref const ecrs.context.Context store, ecrs.registry.EntityId parent, parse.grammar.FieldId fieldId, size_t occurrence = 0) @trusted {
+	if (parent == ecrs.registry.invalidEntity || fieldId == parse.grammar.invalidField)
+		return ecrs.registry.invalidEntity;
+	size_t seen = 0;
+	foreach (child; childrenOf(store, parent)) {
+		const node = ecrs.context.findComponent!SyntaxNode(store, child);
+		if (node !is null && node.fieldId == fieldId) {
+			if (seen == occurrence) return child;
+			++seen;
+		}
+	}
+	return ecrs.registry.invalidEntity;
+}
+
+/// Counts direct child entities of `parent` labeled with `fieldId`.
+///
+/// Params:
+///   store = ECRS store holding the CST.
+///   parent = Parent CST node entity.
+///   fieldId = Named child field id to count.
+///
+/// Returns: Number of matching direct children.
+///
+/// Examples:
+/// ---
+/// static import ecrs.context;
+/// auto store = ecrs.context.create();
+/// scope(exit) ecrs.context.free(store);
+/// immutable ParseEvent[6] events = [
+/// 	ParseEvent(0, 4, 0, parse.grammar.invalidToken, EventKind.openNode, 0),
+/// 	ParseEvent(0, 2, 1, parse.grammar.invalidToken, EventKind.entityToken, 0),
+/// 	ParseEvent(0, 0, parse.grammar.invalidRule, 0, EventKind.fieldMark, 0),
+/// 	ParseEvent(2, 4, 1, parse.grammar.invalidToken, EventKind.entityToken, 0),
+/// 	ParseEvent(0, 0, parse.grammar.invalidRule, 0, EventKind.fieldMark, 0),
+/// 	ParseEvent(0, 4, 0, parse.grammar.invalidToken, EventKind.closeNode, 0),
+/// ];
+/// immutable root = materializeEvents(store, events[], 0);
+/// assert(countChildrenByField(store, root, 0) == 2);
+/// ---
+size_t countChildrenByField(ref const ecrs.context.Context store, ecrs.registry.EntityId parent, parse.grammar.FieldId fieldId) @trusted {
+	if (parent == ecrs.registry.invalidEntity || fieldId == parse.grammar.invalidField) return 0;
+	size_t count = 0;
+	foreach (child; childrenOf(store, parent)) {
+		const node = ecrs.context.findComponent!SyntaxNode(store, child);
+		if (node !is null && node.fieldId == fieldId) ++count;
+	}
+	return count;
+}
+
 /// Returns the half-open `ByteSpan` covered by `entity`.
 ///
 /// Params:
@@ -1268,6 +1376,9 @@ bool validateInvariants(ref const ecrs.context.Context store, ecrs.registry.Enti
 
 // --- helpers: materialization ------------------------------------------------
 
+static if (size_t.sizeof == 8)
+	static assert(SyntaxNode.sizeof == 32, "SyntaxNode stays 32 bytes on 64-bit platforms");
+
 version (WebAssembly)
 	private enum size_t inlineScratchNodes = 32;
 else
@@ -1319,6 +1430,7 @@ private struct ScratchWriters {
 	size_t parentCount;
 	size_t capacity;
 	bool usingInline;
+	uint lastCompletedEntity = uint.max;
 }
 
 pragma(inline, false)
@@ -1375,6 +1487,7 @@ private bool finishMaterializeScratch(ref MaterializeScratch scratch, ref Scratc
 		synth.tokenKind = parse.grammar.invalidToken;
 		synth.kind = NodeKind.rule;
 		synth.flags = mergedFlags;
+		synth.fieldId = parse.grammar.invalidField;
 	}
 	scratch.nodeCount = writers.nodeCount;
 	scratch.parentCount = writers.parentCount;
@@ -1397,6 +1510,7 @@ private static immutable NodeKind[EventKind.max + 1] eventToNodeKind = [
 	EventKind.leafError: NodeKind.error,
 	EventKind.leafMissing: NodeKind.missing,
 	EventKind.entityToken: NodeKind.token,
+	EventKind.fieldMark: NodeKind.rule,
 ];
 
 private static immutable ubyte[EventKind.max + 1] eventExtraFlags = [
@@ -1407,6 +1521,7 @@ private static immutable ubyte[EventKind.max + 1] eventExtraFlags = [
 	EventKind.leafError: NodeFlag.hasError,
 	EventKind.leafMissing: NodeFlag.hasError,
 	EventKind.entityToken: NodeFlag.none,
+	EventKind.fieldMark: NodeFlag.none,
 ];
 
 pragma(inline, true)
@@ -1436,6 +1551,8 @@ private bool appendScratchLeaf(ref MaterializeScratch scratch, ref ScratchWriter
 	leaf.tokenKind = event.tokenKind;
 	leaf.kind = tokenNodeKind;
 	leaf.flags = tokenFlags;
+	leaf.fieldId = parse.grammar.invalidField;
+	writers.lastCompletedEntity = leafOffset;
 	return true;
 }
 
@@ -1446,13 +1563,13 @@ private bool buildMaterializeScratch(const(ParseEvent)[] events, size_t baseOffs
 
 private bool initScratchWriters(ref MaterializeScratch scratch, size_t hint, ref ScratchWriters writers) @trusted {
 	if (hint <= inlineScratchNodes) {
-		writers = ScratchWriters(scratch.inlineNodesPtr, scratch.inlineParentsPtr, scratch.inlineCountsPtr, 0, 0, inlineScratchNodes, true);
+		writers = ScratchWriters(scratch.inlineNodesPtr, scratch.inlineParentsPtr, scratch.inlineCountsPtr, 0, 0, inlineScratchNodes, true, uint.max);
 		return true;
 	}
 	if (fp.dynarray.growToSize(scratch.nodes, hint) is null) return false;
 	if (fp.dynarray.growToSize(scratch.parents, hint) is null) return false;
 	if (fp.dynarray.growToSize(scratch.childCounts, hint) is null) return false;
-	writers = ScratchWriters(scratch.nodes.ptr, scratch.parents.ptr, scratch.childCounts.ptr, 0, 0, hint, false);
+	writers = ScratchWriters(scratch.nodes.ptr, scratch.parents.ptr, scratch.childCounts.ptr, 0, 0, hint, false, uint.max);
 	return true;
 }
 
@@ -1512,6 +1629,7 @@ private StructuralStep handleCompactStructural(ref MaterializeScratch scratch, r
 		slot.tokenKind = event.tokenKind;
 		slot.kind = NodeKind.rule;
 		slot.flags = event.flags;
+		slot.fieldId = parse.grammar.invalidField;
 		stack.framesPtr[stack.depth++] = entityOffset;
 		return StructuralStep(nextTokenIndex, event.flags, true);
 	}
@@ -1523,10 +1641,16 @@ private StructuralStep handleCompactStructural(ref MaterializeScratch scratch, r
 		closed.tokenCount = nextTokenIndex - closed.firstToken;
 		immutable mergedFlags = cast(ubyte)(closed.flags | topFlags | event.flags);
 		closed.flags = mergedFlags;
+		writers.lastCompletedEntity = closedOffset;
 		immutable nextFlags = stack.depth > 0
 			? cast(ubyte)(stack.flagsPtr[stack.depth - 1] | (mergedFlags & (NodeFlag.hasError | NodeFlag.hasTrivia)))
 			: topFlags;
 		return StructuralStep(nextTokenIndex, nextFlags, true);
+	}
+	if (event.kind == EventKind.fieldMark) {
+		if (writers.lastCompletedEntity != uint.max)
+			writers.nodesPtr[writers.lastCompletedEntity].fieldId = event.tokenKind;
+		return StructuralStep(nextTokenIndex, topFlags, true);
 	}
 	immutable hasParent = stack.depth > 0;
 	immutable parentOffset = hasParent ? stack.framesPtr[stack.depth - 1] : 0;
@@ -1604,6 +1728,7 @@ private bool populateCompactPrecomputed(const(ParseEvent)* eventsPtr, size_t eve
 			slot.tokenKind = eventCursor.tokenKind;
 			slot.kind = NodeKind.rule;
 			slot.flags = eventFlags;
+			slot.fieldId = parse.grammar.invalidField;
 			stack.framesPtr[depth] = entityOffset;
 			stack.depth = depth + 1;
 			topFlags = eventFlags;
@@ -1613,13 +1738,13 @@ private bool populateCompactPrecomputed(const(ParseEvent)* eventsPtr, size_t eve
 		if (kind == EventKind.closeNode && stack.depth > 0) {
 			immutable depth = stack.depth - 1;
 			stack.depth = depth;
-			auto closed = &writers.nodesPtr[stack.framesPtr[depth]];
+			writers.lastCompletedEntity = stack.framesPtr[depth];
+			auto closed = &writers.nodesPtr[writers.lastCompletedEntity];
 			closed.byteLength = eventCursor.endByte - eventCursor.startByte;
 			closed.tokenCount = cast(uint)(tokenCursor - tokensPtr) - closed.firstToken;
 			immutable mergedFlags = cast(ubyte)(closed.flags | topFlags | cast(ubyte)(highWord >> 56));
 			closed.flags = mergedFlags;
-			if (depth > 0)
-				topFlags = cast(ubyte)(stack.flagsPtr[depth - 1] | (mergedFlags & (NodeFlag.hasError | NodeFlag.hasTrivia)));
+			if (depth > 0) topFlags = cast(ubyte)(stack.flagsPtr[depth - 1] | (mergedFlags & (NodeFlag.hasError | NodeFlag.hasTrivia)));
 			++eventCursor;
 			continue;
 		}
@@ -1669,7 +1794,7 @@ private bool populateCompactFast(const(ParseEvent)* eventsPtr, size_t eventCount
 
 	while (eventCursor < eventEnd) {
 		immutable kind = eventCursor.kind;
-		if (kind >= EventKind.leafToken && kind != EventKind.entityToken) {
+		if (kind >= EventKind.leafToken && kind <= EventKind.leafMissing) {
 			immutable start = eventCursor.startByte;
 			immutable end = eventCursor.endByte;
 			immutable ruleId = eventCursor.ruleId;
@@ -1713,7 +1838,10 @@ private bool populateMaterializeScratch(const(ParseEvent)* eventsPtr, size_t eve
 	foreach (eventIndex; 0 .. eventCount) {
 		immutable event = eventsPtr[eventIndex];
 		immutable kind = event.kind;
-		if (kind >= EventKind.leafToken) {
+		if (kind == EventKind.fieldMark) {
+			if (writers.lastCompletedEntity != uint.max)
+				writers.nodesPtr[writers.lastCompletedEntity].fieldId = event.tokenKind;
+		} else if (kind >= EventKind.leafToken) {
 			immutable hasParent = stackDepth > 0;
 			immutable parentOffset = hasParent ? openFrames[stackDepth - 1] : 0;
 			if (!appendScratchLeaf(scratch, writers, tokensPtr, nextTokenIndex, event, baseOffset, mode, hasParent, parentOffset, topFlags))
@@ -1734,6 +1862,7 @@ private bool populateMaterializeScratch(const(ParseEvent)* eventsPtr, size_t eve
 			slot.tokenKind = event.tokenKind;
 			slot.kind = NodeKind.rule;
 			slot.flags = event.flags;
+			slot.fieldId = parse.grammar.invalidField;
 			openFrames[stackDepth++] = entityOffset;
 			topFlags = event.flags;
 		} else {
@@ -1744,6 +1873,7 @@ private bool populateMaterializeScratch(const(ParseEvent)* eventsPtr, size_t eve
 			closed.tokenCount = nextTokenIndex - closed.firstToken;
 			immutable mergedFlags = cast(ubyte)(closed.flags | topFlags | event.flags);
 			closed.flags = mergedFlags;
+			writers.lastCompletedEntity = closedOffset;
 			if (stackDepth > 0)
 				topFlags = cast(ubyte)(openFlags[stackDepth - 1] | (mergedFlags & (NodeFlag.hasError | NodeFlag.hasTrivia)));
 		}
@@ -2187,7 +2317,60 @@ private bool delimitersBalanced(const(char)[] slice, parse.grammar.DelimiterKind
 	return depth == 0;
 }
 
+private size_t measureLineColumn(const(char)[] source, size_t lineStart, size_t offset, parse.grammar.IndentPolicy policy) {
+	immutable tabW = policy.tabWidth == 0 ? 4 : cast(size_t) policy.tabWidth;
+	size_t col = 0;
+	foreach (i; lineStart .. offset) {
+		immutable character = source[i];
+		if (character == '\t') {
+			if (policy.tabs == parse.grammar.TabPolicy.reject) return fp.pointer.notFound;
+			col = policy.tabs == parse.grammar.TabPolicy.spaces ? col + 1 : ((col / tabW) + 1) * tabW;
+		} else if ((cast(ubyte) character & 0xC0) != 0x80) {
+			++col;
+		}
+	}
+	return col;
+}
+
+private bool indentBalanced(const(char)[] source, size_t startByte, size_t endByte, parse.grammar.IndentPolicy policy, bool requireStrictDeeper) {
+	if (startByte >= endByte || endByte > source.length) return false;
+	size_t anchorLineStart = startByte;
+	while (anchorLineStart > 0 && source[anchorLineStart - 1] != '\n') --anchorLineStart;
+	immutable anchorCol = measureLineColumn(source, anchorLineStart, startByte, policy);
+	if (anchorCol == fp.pointer.notFound) return false;
+
+	size_t cursor = startByte;
+	while (cursor < endByte) {
+		while (cursor < endByte && source[cursor] != '\n') ++cursor;
+		if (cursor >= endByte) break;
+		++cursor;
+		immutable lineStart = cursor;
+		while (cursor < endByte && (source[cursor] == ' ' || source[cursor] == '\t')) ++cursor;
+		if (cursor >= endByte || source[cursor] == '\n' || source[cursor] == '\r') continue;
+		immutable lineCol = measureLineColumn(source, lineStart, cursor, policy);
+		if (lineCol == fp.pointer.notFound) return false;
+		if (requireStrictDeeper ? lineCol <= anchorCol : lineCol < anchorCol) return false;
+	}
+	return true;
+}
+
 private size_t skipQuoted(const(char)[] slice, size_t start, char quote) {
+	if (quote == '"' && start + 3 <= slice.length && slice[start + 1] == '"' && slice[start + 2] == '"') {
+		size_t quotes = 3;
+		while (start + quotes < slice.length && slice[start + quotes] == '"') ++quotes;
+		size_t cursor = start + quotes;
+		while (cursor < slice.length) {
+			if (slice[cursor] != '"') {
+				++cursor;
+				continue;
+			}
+			size_t run = 1;
+			while (cursor + run < slice.length && slice[cursor + run] == '"') ++run;
+			if (run == quotes) return cursor + run;
+			cursor += run;
+		}
+		return fp.pointer.notFound;
+	}
 	size_t index = start + 1;
 	while (index < slice.length) {
 		if (slice[index] == '\\') {

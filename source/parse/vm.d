@@ -486,6 +486,27 @@ private struct CallFrame {
 	parse.cst.EventKind savedRawLeafKind;
 }
 
+private enum ushort maxContextNodes = ushort.max - 1;
+
+private enum ContextNodeKind : ubyte {
+	scopeMark,
+	captureMark,
+	capture,
+	indent,
+	flag,
+	fieldMark,
+	fieldClose,
+}
+
+private struct ContextNode {
+	uint first = 0;
+	uint second = 0;
+	ushort previous = 0;
+	ushort slot = 0;
+	ContextNodeKind kind = ContextNodeKind.scopeMark;
+	ubyte extra = 0;
+}
+
 private struct ChoiceFrame {
 	uint failPc;
 	uint savedOffset;
@@ -497,8 +518,9 @@ private struct ChoiceFrame {
 	ushort savedNotDepth;
 	bool committed;
 	parse.cst.EventKind savedRawLeafKind;
-	ushort paddingShort;
-	uint paddingWord;
+	ushort savedContextHead;
+	ushort savedContextCount;
+	ushort savedScopeMark;
 }
 
 private struct RecoverFrame {
@@ -509,6 +531,9 @@ private struct RecoverFrame {
 	uint savedNotDepth;
 	parse.grammar.LabelId label;
 	parse.cst.EventKind savedRawLeafKind;
+	ushort savedContextHead;
+	ushort savedContextCount;
+	ushort savedScopeMark;
 }
 
 private struct FastStack(T, Storage = T) {
@@ -580,10 +605,12 @@ version (WebAssembly) {
 	private enum size_t inlineCallSlots = 16;
 	private enum size_t inlineChoiceSlots = 16;
 	private enum size_t inlineEventSlots = 32;
+	private enum size_t inlineContextSlots = 16;
 } else {
 	private enum size_t inlineCallSlots = 32;
 	private enum size_t inlineChoiceSlots = 32;
 	private enum size_t inlineEventSlots = 128;
+	private enum size_t inlineContextSlots = 32;
 }
 
 private struct VmInlineBuffers {
@@ -591,22 +618,53 @@ private struct VmInlineBuffers {
 	ChoiceFrame[inlineChoiceSlots] choices = void;
 	RecoverFrame[8] recovers = void;
 	parse.cst.ParseEvent[inlineEventSlots] events = void;
+	ContextNode[inlineContextSlots] contextNodes = void;
+}
+
+private bool seedIncrementalContext(ref VmState state, ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ecrs.registry.EntityId root, ecrs.registry.EntityId anchorEntity) @trusted {
+	ecrs.registry.EntityId[64] ancestors = void;
+	size_t depth = 0;
+	ecrs.registry.EntityId current = parse.cst.parentOf(store, anchorEntity);
+	while (current != ecrs.registry.invalidEntity && depth < ancestors.length) {
+		ancestors[depth++] = current;
+		if (current == root) break;
+		current = parse.cst.parentOf(store, current);
+	}
+	foreach_reverse (i; 0 .. depth) {
+		const node = ecrs.context.findComponent!(parse.cst.SyntaxNode)(store, ancestors[i]);
+		if (node is null || node.ruleId >= fp.dynarray.size(grammar.rules)) continue;
+		const rule = &grammar.rules[node.ruleId];
+		if (rule.layoutScope != parse.grammar.LayoutScopeKind.none) {
+			immutable col = computeVisualColumn(state, node.startByte);
+			if (col == fp.pointer.notFound) return false;
+			if (!pushContextNode(state, ContextNode(cast(uint) col, 0, state.contextHead, 0, ContextNodeKind.indent, 0)))
+				return false;
+		}
+	}
+	return true;
 }
 
 pragma(inline, false)
 private bool tryParseIncrementalAnchor(ref const parse.grammar.CompiledGrammar grammar, ref ecrs.context.Context store, ecrs.registry.EntityId root, parse.cst.ReparseAnchor anchor, const(char)[] updatedSlice, ParseOptions options, parse.cst.CstChangeHooks hooks, ref IncrementalResult output) @trusted {
-	const sliceText = updatedSlice[anchor.startByte .. anchor.newEndByte];
+	immutable useFullPrefix = grammar.usesContextState;
+	const parseSlice = useFullPrefix ? updatedSlice[0 .. anchor.newEndByte] : updatedSlice[anchor.startByte .. anchor.newEndByte];
+	immutable baseOffset = useFullPrefix ? 0 : anchor.startByte;
 	VmInlineBuffers buffers = void;
 	VmState state;
 	scope(exit) freeVmState(state);
-	initVmState(state, buffers, &grammar, sliceText, options, false);
+	initVmState(state, buffers, &grammar, parseSlice, options, false);
+	if (useFullPrefix) {
+		state.offset = anchor.startByte;
+		if (!seedIncrementalContext(state, grammar, store, root, anchor.anchorEntity))
+			return false;
+	}
 	immutable clean = executeSingleRule(state, anchor.ruleId);
-	if (!clean || state.offset != sliceText.length || fp.dynarray.size(state.diagnostics) != 0 || state.allocationFailed)
+	if (!clean || state.offset != parseSlice.length || fp.dynarray.size(state.diagnostics) != 0 || state.allocationFailed)
 		return false;
 	const prevDoc = ecrs.context.findComponent!(parse.cst.DocumentSource)(store, root);
 	immutable totalBefore = (prevDoc !is null && prevDoc.cachedNodeCount > 0) ? prevDoc.cachedNodeCount : parse.cst.nodeCount(store, root);
 	immutable replacedBefore = parse.cst.nodeCount(store, anchor.anchorEntity);
-	immutable materialized = materializeStateEvents(store, state, anchor.startByte, options.storageMode);
+	immutable materialized = materializeStateEvents(store, state, baseOffset, options.storageMode);
 	immutable newSubtree = materialized.root;
 	if (newSubtree == ecrs.registry.invalidEntity) return false;
 	if (!parse.cst.replaceSubtreeInStore(store, root, anchor, newSubtree, updatedSlice, hooks)) {
@@ -616,7 +674,7 @@ private bool tryParseIncrementalAnchor(ref const parse.grammar.CompiledGrammar g
 	parse.cst.clearDiagnostics(store, root);
 	output.stats.reusedNodes = totalBefore > replacedBefore ? totalBefore - replacedBefore : 0;
 	output.stats.reparsedNodes = materialized.nodeCount;
-	output.stats.reparsedBytes = sliceText.length;
+	output.stats.reparsedBytes = anchor.newEndByte - anchor.startByte;
 	output.stats.fellBackToFull = false;
 	output.root = root;
 	output.stepsExecuted = state.stepsExecuted;
@@ -649,6 +707,13 @@ private struct VmState {
 	FastStack!CallFrame callStack;
 	FastStack!ChoiceFrame choiceStack;
 	FastStack!RecoverFrame recoverStack;
+	FastStack!ContextNode contextArena;
+	ushort contextHead;
+	ushort activeScopeMark;
+	ushort contextReclaimFloor;
+	size_t cachedLineStart;
+	size_t cachedLineEnd;
+	const(char)[] customErrorMessage;
 	const(parse.grammar.CompiledGrammar)* grammar;
 	const(parse.grammar.Instruction)[] codeSlice;
 	const(parse.grammar.CompiledRule)[] rulesSlice;
@@ -707,6 +772,10 @@ private void initVmState(ref VmState state, ref VmInlineBuffers buffers, const(p
 	state.source = source;
 	state.sourceLen = source.length;
 	state.options = options;
+	if (!inProbe && state.options.maxSteps == defaultMaxSteps) {
+		immutable scaled = source.length <= size_t.max / 2048 ? source.length * 2048 : size_t.max;
+		if (scaled > state.options.maxSteps) state.options.maxSteps = scaled;
+	}
 	state.inProbe = inProbe;
 	state.activeLabel = parse.grammar.invalidLabel;
 	state.activeTokenKind = parse.grammar.invalidToken;
@@ -718,6 +787,13 @@ private void initVmState(ref VmState state, ref VmInlineBuffers buffers, const(p
 	fastInitInline(state.choiceStack, buffers.choices[]);
 	fastInitInline(state.recoverStack, buffers.recovers[]);
 	fastInitInline(state.events, buffers.events[]);
+	fastInitInline(state.contextArena, buffers.contextNodes[]);
+	state.contextHead = 0;
+	state.activeScopeMark = 0;
+	state.contextReclaimFloor = 0;
+	state.cachedLineStart = 0;
+	state.cachedLineEnd = 0;
+	state.customErrorMessage = null;
 	if (!inProbe && source.length >= 256)
 		cast(void) fastReserve(state.events, source.length / 3 + 192);
 }
@@ -727,6 +803,7 @@ private void freeVmState(ref VmState state) {
 	fastFree(state.choiceStack);
 	fastFree(state.recoverStack);
 	fastFree(state.events);
+	fastFree(state.contextArena);
 	fp.dynarray.free(state.diagnostics);
 }
 
@@ -761,7 +838,66 @@ private bool pushDirectEvent(ref VmState state, uint startByte, uint endByte, pa
 
 pragma(inline, true)
 private void syncCoalesceFloor(ref VmState state) @trusted {
-	state.eventCoalesceFloor = state.choiceStack.count > 0 ? state.choiceStack.items[state.choiceStack.count - 1].savedEvents : 0;
+	uint floor = state.choiceStack.count > 0 ? state.choiceStack.items[state.choiceStack.count - 1].savedEvents : 0;
+	if (state.grammar.hasFields && state.events.count > floor) floor = cast(uint) state.events.count;
+	state.eventCoalesceFloor = floor;
+}
+
+pragma(inline, true)
+private size_t contextArenaFloor(ref const VmState state) @trusted {
+	size_t floor = state.contextReclaimFloor;
+	if (state.choiceStack.count > 0) {
+		immutable choiceFloor = state.choiceStack.items[state.choiceStack.count - 1].savedContextCount;
+		if (choiceFloor > floor) floor = choiceFloor;
+	}
+	if (state.recoverStack.count > 0) {
+		immutable recFloor = state.recoverStack.items[state.recoverStack.count - 1].savedContextCount;
+		if (recFloor > floor) floor = recFloor;
+	}
+	return floor;
+}
+
+pragma(inline, true)
+private bool pushContextNode(ref VmState state, ContextNode node) @trusted {
+	if (state.contextArena.count >= maxContextNodes) return false;
+	if (!fastPush(state.contextArena, node)) {
+		state.allocationFailed = true;
+		return false;
+	}
+	state.contextHead = cast(ushort) state.contextArena.count;
+	return true;
+}
+
+private void unwindContextToCallDepth(ref VmState state, size_t targetCallDepth) @trusted {
+	while (state.activeScopeMark > 0) {
+		immutable markIdx = state.activeScopeMark - 1;
+		immutable mark = state.contextArena.items[markIdx];
+		if (mark.second <= targetCallDepth) break;
+		state.contextHead = mark.previous;
+		state.activeScopeMark = cast(ushort) mark.first;
+		if (markIdx >= contextArenaFloor(state))
+			state.contextArena.count = markIdx;
+	}
+	while (state.contextHead > 0) {
+		immutable nodeIdx = state.contextHead - 1;
+		immutable node = state.contextArena.items[nodeIdx];
+		if ((node.kind != ContextNodeKind.captureMark && node.kind != ContextNodeKind.fieldMark) || node.second <= targetCallDepth)
+			break;
+		state.contextHead = node.previous;
+		if (nodeIdx >= contextArenaFloor(state) && nodeIdx + 1 == state.contextArena.count)
+			state.contextArena.count = nodeIdx;
+	}
+}
+
+private const(char)[] resolveExpectLabel(ref const VmState state, size_t offset, const(char)[] fallback) @trusted {
+	for (size_t i = state.callStack.count; i > 0; --i) {
+		const frame = &state.callStack.items[i - 1];
+		const rule = &state.rulesPtr[frame.ruleId];
+		if (fp.string.size(rule.expectLabel) == 0) continue;
+		if (frame.startOffset == offset || rule.role == parse.grammar.RuleRole.token)
+			return fp.string.slice(rule.expectLabel);
+	}
+	return fallback;
 }
 
 pragma(inline, true)
@@ -811,13 +947,14 @@ private bool pushEvent(ref VmState state, parse.cst.ParseEvent event) @trusted {
 pragma(inline, true)
 private void noteFailureAt(ref VmState state, size_t offset, const(char)[] expected) @trusted {
 	if (state.notLookaheadDepth != 0) return;
-	if (offset != state.lastFailOffset || expected.length > 0) {
+	const resolved = resolveExpectLabel(state, offset, expected);
+	if (offset != state.lastFailOffset || resolved.length > 0) {
 		state.lastFailOffset = offset;
-		state.lastFailExpected = expected;
+		state.lastFailExpected = resolved;
 	}
 	if (offset >= state.furthestOffset) {
 		state.offset = offset;
-		recordFailureSite(state, expected);
+		recordFailureSite(state, resolved);
 	}
 }
 
@@ -955,7 +1092,7 @@ private bool enterRule(ref VmState state, parse.grammar.RuleId ruleId, uint retu
 	frame.savedRawLeafKind = prevRawKind;
 	state.rawLeafKind = rule.role == parse.grammar.RuleRole.trivia ? parse.cst.EventKind.leafTrivia : parse.cst.EventKind.leafToken;
 	if (rule.recoveryPc != parse.grammar.noTarget && state.recoverStack.count < maxRecoverDepth) {
-		if (!fastPush(state.recoverStack, RecoverFrame(rule.recoveryPc, cast(uint) state.callStack.count, cast(uint) state.choiceStack.count, state.suppressEventsDepth, state.notLookaheadDepth, rule.recoveryLabel, state.rawLeafKind))) {
+		if (!fastPush(state.recoverStack, RecoverFrame(rule.recoveryPc, cast(uint) state.callStack.count, cast(uint) state.choiceStack.count, state.suppressEventsDepth, state.notLookaheadDepth, rule.recoveryLabel, state.rawLeafKind, state.contextHead, cast(ushort) state.contextArena.count, state.activeScopeMark))) {
 			state.suppressEventsDepth = prevSuppress;
 			state.rawLeafKind = prevRawKind;
 			state.allocationFailed = true;
@@ -1115,7 +1252,7 @@ version (WebAssembly) {
 
 	pragma(inline, false)
 	private StepStatus tailHandleFail(VmState* state, const(parse.grammar.Instruction)* codePtr, const(char)* sourcePtr, uint codeIndex, size_t offset, size_t budget) @trusted {
-		if (!state.allocationFailed && state.choiceStack.count > 0 && state.activeLabel == parse.grammar.invalidLabel) {
+		if (!state.allocationFailed && state.choiceStack.count > 0 && state.activeLabel == parse.grammar.invalidLabel && state.customErrorMessage.length == 0) {
 			const top = &state.choiceStack.items[state.choiceStack.count - 1];
 			if (!top.committed && findCommittedCallAbove(*state, top.savedCallDepth) == fp.pointer.notFound) {
 				--state.choiceStack.count;
@@ -1125,6 +1262,9 @@ version (WebAssembly) {
 				state.events.count = top.savedEvents;
 				state.callStack.count = top.savedCallDepth;
 				state.recoverStack.count = top.savedRecoverDepth;
+				state.contextHead = top.savedContextHead;
+				state.contextArena.count = top.savedContextCount;
+				state.activeScopeMark = top.savedScopeMark;
 				syncCoalesceFloor(*state);
 				return tailDispatch(state, codePtr, sourcePtr, top.failPc, top.savedOffset, budget);
 			}
@@ -2054,6 +2194,9 @@ version (WebAssembly) {
 		frame.savedNotDepth = cast(ushort) state.notLookaheadDepth;
 		frame.committed = false;
 		frame.savedRawLeafKind = state.rawLeafKind;
+		frame.savedContextHead = state.contextHead;
+		frame.savedContextCount = cast(ushort) state.contextArena.count;
+		frame.savedScopeMark = state.activeScopeMark;
 		state.eventCoalesceFloor = evCount;
 		if (instruction.flags != 0) ++state.notLookaheadDepth;
 		return tailDispatch(state, codePtr, sourcePtr, codeIndex + 1, offset, budget);
@@ -2083,6 +2226,9 @@ version (WebAssembly) {
 		top.savedSuppressDepth = cast(ushort) state.suppressEventsDepth;
 		top.savedNotDepth = cast(ushort) state.notLookaheadDepth;
 		top.savedRawLeafKind = state.rawLeafKind;
+		top.savedContextHead = state.contextHead;
+		top.savedContextCount = cast(ushort) state.contextArena.count;
+		top.savedScopeMark = state.activeScopeMark;
 		state.eventCoalesceFloor = evCount;
 		return tailDispatch(state, codePtr, sourcePtr, codePtr[codeIndex].operand, offset, budget);
 	}
@@ -2097,6 +2243,9 @@ version (WebAssembly) {
 		state.events.count = top.savedEvents;
 		state.callStack.count = top.savedCallDepth;
 		state.recoverStack.count = top.savedRecoverDepth;
+		state.contextHead = top.savedContextHead;
+		state.contextArena.count = top.savedContextCount;
+		state.activeScopeMark = top.savedScopeMark;
 		syncCoalesceFloor(*state);
 		return tailDispatch(state, codePtr, sourcePtr, codePtr[codeIndex].operand, top.savedOffset, budget);
 	}
@@ -2112,6 +2261,9 @@ version (WebAssembly) {
 			state.events.count = top.savedEvents;
 			state.callStack.count = top.savedCallDepth;
 			state.recoverStack.count = top.savedRecoverDepth;
+			state.contextHead = top.savedContextHead;
+			state.contextArena.count = top.savedContextCount;
+			state.activeScopeMark = top.savedScopeMark;
 			syncCoalesceFloor(*state);
 		}
 		return tailHandleFail(state, codePtr, sourcePtr, codeIndex, failOffset, budget);
@@ -2149,6 +2301,9 @@ version (WebAssembly) {
 		frame.savedNotDepth = state.notLookaheadDepth;
 		frame.label = recLabel;
 		frame.savedRawLeafKind = state.rawLeafKind;
+		frame.savedContextHead = state.contextHead;
+		frame.savedContextCount = cast(ushort) state.contextArena.count;
+		frame.savedScopeMark = state.activeScopeMark;
 		return tailDispatch(state, codePtr, sourcePtr, codeIndex + 1, offset, budget);
 	}
 
@@ -2325,6 +2480,37 @@ private StepStatus execTokenOrCapture(ref VmState state, parse.grammar.Instructi
 			++state.instructionIndex;
 			return StepStatus.continued;
 		default:
+			return execContextInstruction(state, instruction);
+	}
+}
+
+private StepStatus execContextInstruction(ref VmState state, parse.grammar.Instruction instruction) @trusted {
+	switch (instruction.opcode) {
+		case parse.grammar.OpCode.failNever:
+			return StepStatus.failed;
+		case parse.grammar.OpCode.failMessage:
+			return execFailMessage(state, instruction.operand, instruction.aux);
+		case parse.grammar.OpCode.scopeEnter:
+			return execScopeEnter(state);
+		case parse.grammar.OpCode.scopeExit:
+			return execScopeExit(state);
+		case parse.grammar.OpCode.captureBegin:
+			return execCaptureBegin(state, instruction.operand);
+		case parse.grammar.OpCode.captureEnd:
+			return execCaptureEnd(state, instruction.operand);
+		case parse.grammar.OpCode.matchBackref:
+			return execMatchBackref(state, instruction.operand, instruction.flags);
+		case parse.grammar.OpCode.scanUntilBackref:
+			return execScanUntilBackref(state, instruction.operand, instruction.aux, instruction.flags);
+		case parse.grammar.OpCode.layoutOp:
+			return execLayoutOp(state, cast(parse.grammar.LayoutOpKind) instruction.aux, instruction.operand);
+		case parse.grammar.OpCode.fieldBegin:
+			return execFieldBegin(state, instruction.operand);
+		case parse.grammar.OpCode.fieldEnd:
+			return execFieldEnd(state, instruction.operand);
+		case parse.grammar.OpCode.matchKeywordSet:
+			return execMatchKeywordSet(state, instruction.operand);
+		default:
 			return StepStatus.failed;
 	}
 }
@@ -2353,6 +2539,9 @@ private StepStatus stepControlInstruction(ref VmState state, parse.grammar.Instr
 				state.events.count = top.savedEvents;
 				state.callStack.count = top.savedCallDepth;
 				state.recoverStack.count = top.savedRecoverDepth;
+				state.contextHead = top.savedContextHead;
+				state.contextArena.count = top.savedContextCount;
+				state.activeScopeMark = top.savedScopeMark;
 				syncCoalesceFloor(state);
 			}
 			return StepStatus.failed;
@@ -2370,7 +2559,7 @@ private StepStatus stepControlInstruction(ref VmState state, parse.grammar.Instr
 		case parse.grammar.OpCode.pushRecover:
 			if (state.recoverStack.count >= maxRecoverDepth) return StepStatus.failed;
 			immutable recLabel = instruction.aux == ushort.max ? parse.grammar.invalidLabel : cast(parse.grammar.LabelId) instruction.aux;
-			if (!fastPush(state.recoverStack, RecoverFrame(instruction.operand, cast(uint) state.callStack.count, cast(uint) state.choiceStack.count, state.suppressEventsDepth, state.notLookaheadDepth, recLabel, state.rawLeafKind))) {
+			if (!fastPush(state.recoverStack, RecoverFrame(instruction.operand, cast(uint) state.callStack.count, cast(uint) state.choiceStack.count, state.suppressEventsDepth, state.notLookaheadDepth, recLabel, state.rawLeafKind, state.contextHead, cast(ushort) state.contextArena.count, state.activeScopeMark))) {
 				state.allocationFailed = true;
 				return StepStatus.failed;
 			}
@@ -2982,9 +3171,43 @@ private StepStatus execPredict(ref VmState state, uint tableIndex) @trusted {
 	return StepStatus.continued;
 }
 
+private const(char)[] hookPeekCapture(void* rawState, parse.grammar.CaptureSlotId slot) @trusted {
+	auto state = cast(VmState*) rawState;
+	const cap = lookupCapture(*state, slot);
+	if (cap is null) return null;
+	return state.source[cap.first .. cap.first + cap.second];
+}
+
+private bool hookPushCapture(void* rawState, parse.grammar.CaptureSlotId slot, size_t startByte, size_t endByte) @trusted {
+	auto state = cast(VmState*) rawState;
+	if (startByte > endByte || endByte > state.source.length) return false;
+	return pushContextNode(*state, ContextNode(cast(uint) startByte, cast(uint)(endByte - startByte), state.contextHead, cast(ushort) slot, ContextNodeKind.capture, 0));
+}
+
+private size_t hookCurrentIndent(void* rawState) @trusted {
+	auto state = cast(VmState*) rawState;
+	return lookupIndent(*state).col;
+}
+
+private size_t hookColumnAt(void* rawState, size_t offset) @trusted {
+	auto state = cast(VmState*) rawState;
+	return computeVisualColumn(*state, offset);
+}
+
+private bool hookIsFlagSet(void* rawState, parse.grammar.FlagId flag) @trusted {
+	auto state = cast(VmState*) rawState;
+	return lookupFlag(*state, cast(ushort) flag);
+}
+
 private StepStatus execLexicalHook(ref VmState state, uint hookIndex) @trusted {
 	const hook = &state.grammar.hooks[hookIndex];
-	immutable matched = hook.callback(state.source, state.offset, cast(void*) hook.userData);
+	parse.grammar.LexicalMatch matched;
+	if (hook.contextCallback !is null) {
+		auto view = parse.grammar.ContextHookView(&state, &hookPeekCapture, &hookPushCapture, &hookCurrentIndent, &hookColumnAt, &hookIsFlagSet);
+		matched = hook.contextCallback(state.source, state.offset, cast(void*) hook.userData, view);
+	} else if (hook.callback !is null) {
+		matched = hook.callback(state.source, state.offset, cast(void*) hook.userData);
+	}
 	if (!matched.matched || matched.endOffset < state.offset || matched.endOffset > state.source.length) {
 		noteFailureAt(state, state.offset, fp.string.slice(hook.name));
 		return StepStatus.failed;
@@ -2996,6 +3219,534 @@ private StepStatus execLexicalHook(ref VmState state, uint hookIndex) @trusted {
 		return StepStatus.failed;
 	++state.instructionIndex;
 	return StepStatus.continued;
+}
+
+private StepStatus execFailMessage(ref VmState state, uint errorIndex, ushort compactLabel) @trusted {
+	state.customErrorMessage = fp.string.slice(state.grammar.customErrors[errorIndex]);
+	immutable label = compactLabel == ushort.max ? parse.grammar.invalidLabel : cast(parse.grammar.LabelId) compactLabel;
+	state.activeLabel = label;
+	if (state.callStack.count > 0) {
+		auto top = &state.callStack.items[state.callStack.count - 1];
+		top.committed = true;
+		if (label != parse.grammar.invalidLabel) top.commitLabel = label;
+	} else if (state.choiceStack.count > 0) {
+		auto choiceTop = &state.choiceStack.items[state.choiceStack.count - 1];
+		choiceTop.committed = true;
+		choiceTop.commitLabel = label;
+	}
+	return StepStatus.failed;
+}
+
+private StepStatus execScopeEnter(ref VmState state) @trusted {
+	if (!pushContextNode(state, ContextNode(state.activeScopeMark, cast(uint) state.callStack.count, state.contextHead, 0, ContextNodeKind.scopeMark, 0)))
+		return StepStatus.failed;
+	state.activeScopeMark = state.contextHead;
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private StepStatus execScopeExit(ref VmState state) @trusted {
+	if (state.activeScopeMark > 0) {
+		immutable markIdx = state.activeScopeMark - 1;
+		immutable mark = state.contextArena.items[markIdx];
+		state.contextHead = mark.previous;
+		state.activeScopeMark = cast(ushort) mark.first;
+		if (markIdx >= contextArenaFloor(state))
+			state.contextArena.count = markIdx;
+	}
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private StepStatus execCaptureBegin(ref VmState state, uint slotId) @trusted {
+	if (!pushContextNode(state, ContextNode(cast(uint) state.offset, cast(uint) state.callStack.count, state.contextHead, cast(ushort) slotId, ContextNodeKind.captureMark, 0)))
+		return StepStatus.failed;
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private StepStatus execCaptureEnd(ref VmState state, uint slotId) @trusted {
+	if (state.contextHead == 0) {
+		++state.instructionIndex;
+		return StepStatus.continued;
+	}
+	immutable topIdx = state.contextHead - 1;
+	const top = &state.contextArena.items[topIdx];
+	if (top.kind == ContextNodeKind.captureMark && top.slot == cast(ushort) slotId) {
+		immutable start = top.first;
+		immutable size = cast(uint)(state.offset >= start ? state.offset - start : 0);
+		immutable node = ContextNode(start, size, top.previous, cast(ushort) slotId, ContextNodeKind.capture, 0);
+		if (topIdx >= contextArenaFloor(state) && topIdx + 1 == state.contextArena.count) {
+			state.contextArena.items[topIdx] = node;
+		} else if (!pushContextNode(state, node)) {
+			return StepStatus.failed;
+		}
+		++state.instructionIndex;
+		return StepStatus.continued;
+	}
+	uint skip = 0;
+	uint start = cast(uint) state.offset;
+	ushort cursor = state.contextHead;
+	while (cursor > 0) {
+		const item = &state.contextArena.items[cursor - 1];
+		if (item.kind == ContextNodeKind.capture && item.slot == cast(ushort) slotId && item.extra != 0) {
+			++skip;
+		} else if (item.kind == ContextNodeKind.captureMark && item.slot == cast(ushort) slotId) {
+			if (skip == 0) {
+				start = item.first;
+				break;
+			}
+			--skip;
+		}
+		cursor = item.previous;
+	}
+	immutable size = cast(uint)(state.offset >= start ? state.offset - start : 0);
+	if (!pushContextNode(state, ContextNode(start, size, state.contextHead, cast(ushort) slotId, ContextNodeKind.capture, 1)))
+		return StepStatus.failed;
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private const(ContextNode)* lookupCapture(ref const VmState state, uint slotId) @trusted {
+	ushort cursor = state.contextHead;
+	while (cursor > 0) {
+		const item = &state.contextArena.items[cursor - 1];
+		if (item.kind == ContextNodeKind.capture && item.slot == cast(ushort) slotId)
+			return item;
+		cursor = item.previous;
+	}
+	return null;
+}
+
+pragma(inline, true)
+private bool bytesEqualMode(char left, char right, bool caseInsensitive) {
+	if (left == right) return true;
+	if (!caseInsensitive) return false;
+	return fp.string.ascii.toLower(left) == fp.string.ascii.toLower(right);
+}
+
+private bool sliceEqualMode(const(char)[] left, const(char)[] right, bool caseInsensitive) {
+	if (left.length != right.length) return false;
+	if (!caseInsensitive) return fp.string.equal(left, right);
+	foreach (i; 0 .. left.length) {
+		if (!bytesEqualMode(left[i], right[i], true)) return false;
+	}
+	return true;
+}
+
+private StepStatus execMatchBackref(ref VmState state, uint slotId, ubyte mode) @trusted {
+	const cap = lookupCapture(state, slotId);
+	if (cap is null) {
+		noteFailureAt(state, state.offset, "captured delimiter");
+		return StepStatus.failed;
+	}
+	const expected = state.source[cap.first .. cap.first + cap.second];
+	immutable ci = mode == parse.grammar.BackrefMode.caseInsensitive;
+	if (state.offset + expected.length > state.source.length || !sliceEqualMode(state.source[state.offset .. state.offset + expected.length], expected, ci)) {
+		noteFailureAt(state, state.offset, expected);
+		return StepStatus.failed;
+	}
+	immutable start = cast(uint) state.offset;
+	state.offset += expected.length;
+	if (expected.length > 0 && state.suppressEventsDepth == 0 && !pushRawLeafEvent(state, start, cast(uint) state.offset))
+		return StepStatus.failed;
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private size_t scanBackrefExactRun(const(char)[] source, size_t start, const(char)[] needle, char guard, bool ci) @trusted {
+	immutable sourceLen = source.length;
+	const sourcePtr = source.ptr;
+	bool allGuard = true;
+	foreach (character; needle) {
+		if (!bytesEqualMode(character, guard, ci)) {
+			allGuard = false;
+			break;
+		}
+	}
+	size_t cursor = start;
+	if (allGuard) {
+		while (cursor < sourceLen) {
+			if (bytesEqualMode(sourcePtr[cursor], guard, ci)) {
+				size_t runEnd = cursor + 1;
+				while (runEnd < sourceLen && bytesEqualMode(sourcePtr[runEnd], guard, ci)) ++runEnd;
+				if (runEnd - cursor == needle.length) break;
+				cursor = runEnd;
+			} else {
+				++cursor;
+			}
+		}
+		return cursor;
+	}
+	while (cursor < sourceLen) {
+		if (cursor + needle.length <= sourceLen && sliceEqualMode(source[cursor .. cursor + needle.length], needle, ci)) {
+			if (cursor + needle.length >= sourceLen || !bytesEqualMode(sourcePtr[cursor + needle.length], guard, ci))
+				break;
+		}
+		if (bytesEqualMode(sourcePtr[cursor], guard, ci)) {
+			while (cursor < sourceLen && bytesEqualMode(sourcePtr[cursor], guard, ci)) ++cursor;
+		} else if (cast(ubyte) sourcePtr[cursor] < 128) {
+			++cursor;
+		} else {
+			size_t next = cursor;
+			immutable dec = fp.string.utf.decode(source, next);
+			cursor = dec.valid ? next : cursor + 1;
+		}
+	}
+	return cursor;
+}
+
+private StepStatus execScanUntilBackref(ref VmState state, uint slotId, ushort guardAux, ubyte flags) @trusted {
+	const cap = lookupCapture(state, slotId);
+	immutable start = state.offset;
+	immutable sourceLen = state.source.length;
+	const sourcePtr = state.source.ptr;
+	size_t cursor = start;
+	if (cap is null) {
+		cursor = sourceLen;
+	} else {
+		const needle = state.source[cap.first .. cap.first + cap.second];
+		immutable exactRun = (flags & 1) != 0;
+		immutable ci = (flags & 2) != 0;
+		immutable guard = cast(char)(guardAux & 0xFF);
+		if (needle.length == 0) {
+			if (exactRun) {
+				while (cursor < sourceLen && bytesEqualMode(sourcePtr[cursor], guard, ci)) ++cursor;
+			}
+		} else if (exactRun) {
+			cursor = scanBackrefExactRun(state.source, start, needle, guard, ci);
+		} else {
+			immutable first = needle[0];
+			immutable firstAscii = cast(ubyte) first < 128;
+			while (cursor < sourceLen) {
+				if (cursor + needle.length <= sourceLen && bytesEqualMode(sourcePtr[cursor], first, ci && firstAscii) && sliceEqualMode(state.source[cursor .. cursor + needle.length], needle, ci))
+					break;
+				if (firstAscii || cast(ubyte) sourcePtr[cursor] < 128) {
+					++cursor;
+				} else {
+					size_t next = cursor;
+					immutable dec = fp.string.utf.decode(state.source, next);
+					cursor = dec.valid ? next : cursor + 1;
+				}
+			}
+		}
+	}
+	state.offset = cursor;
+	if (cursor > start && state.suppressEventsDepth == 0 && !pushRawLeafEvent(state, cast(uint) start, cast(uint) cursor))
+		return StepStatus.failed;
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private size_t computeVisualColumn(ref VmState state, size_t offset) @trusted {
+	immutable clamped = offset <= state.source.length ? offset : state.source.length;
+	const sourcePtr = state.source.ptr;
+	size_t lineStart = 0;
+	if (clamped >= state.cachedLineStart && clamped <= state.cachedLineEnd && state.cachedLineEnd > 0) {
+		lineStart = state.cachedLineStart;
+	} else {
+		size_t scan = clamped;
+		while (scan > 0 && sourcePtr[scan - 1] != '\n') --scan;
+		lineStart = scan;
+		size_t lineEnd = clamped;
+		while (lineEnd < state.source.length && sourcePtr[lineEnd] != '\n') ++lineEnd;
+		state.cachedLineStart = lineStart;
+		state.cachedLineEnd = lineEnd;
+	}
+	const policy = state.grammar.indentPolicy;
+	immutable tabW = policy.tabWidth == 0 ? 4 : cast(size_t) policy.tabWidth;
+	size_t col = 0;
+	size_t i = lineStart;
+	while (i < clamped) {
+		immutable character = sourcePtr[i];
+		if (character == '\t') {
+			if (policy.tabs == parse.grammar.TabPolicy.reject) return fp.pointer.notFound;
+			col = policy.tabs == parse.grammar.TabPolicy.spaces ? col + 1 : ((col / tabW) + 1) * tabW;
+			++i;
+		} else if (cast(ubyte) character < 128) {
+			++col;
+			++i;
+		} else {
+			size_t next = i;
+			immutable dec = fp.string.utf.decode(state.source, next);
+			i = dec.valid ? next : i + 1;
+			++col;
+		}
+	}
+	return col;
+}
+
+private struct IndentLookup {
+	size_t col = 0;
+	bool found = false;
+}
+
+private IndentLookup lookupIndent(ref const VmState state) @trusted {
+	ushort cursor = state.contextHead;
+	while (cursor > 0) {
+		const item = &state.contextArena.items[cursor - 1];
+		if (item.kind == ContextNodeKind.indent)
+			return IndentLookup(item.first, true);
+		cursor = item.previous;
+	}
+	return IndentLookup(0, false);
+}
+
+private bool lookupFlag(ref const VmState state, ushort flagId) @trusted {
+	ushort cursor = state.contextHead;
+	while (cursor > 0) {
+		const item = &state.contextArena.items[cursor - 1];
+		if (item.kind == ContextNodeKind.flag && item.slot == flagId)
+			return item.first != 0;
+		cursor = item.previous;
+	}
+	return false;
+}
+
+private StepStatus execColumnCheck(ref VmState state, parse.grammar.LayoutOpKind opKind) @trusted {
+	immutable top = lookupIndent(state);
+	if (opKind == parse.grammar.LayoutOpKind.checkLt) {
+		if (!top.found) return StepStatus.failed;
+		immutable atEofDedent = state.offset >= state.source.length && top.col > 0;
+		immutable col = computeVisualColumn(state, state.offset);
+		if (!atEofDedent && (col == fp.pointer.notFound || col >= top.col)) {
+			noteFailureAt(state, state.offset, "dedent");
+			return StepStatus.failed;
+		}
+		++state.instructionIndex;
+		return StepStatus.continued;
+	}
+	immutable col = computeVisualColumn(state, state.offset);
+	bool matched = false;
+	const(char)[] expected = "indentation";
+	if (opKind == parse.grammar.LayoutOpKind.checkSame) {
+		matched = col != fp.pointer.notFound && col == top.col;
+		expected = "matching indentation";
+	} else if (opKind == parse.grammar.LayoutOpKind.checkMore) {
+		matched = col != fp.pointer.notFound && col > top.col;
+		expected = "greater indentation";
+	} else {
+		matched = col != fp.pointer.notFound && col >= top.col;
+		expected = "at least current indentation";
+	}
+	if (!matched) {
+		noteFailureAt(state, state.offset, expected);
+		return StepStatus.failed;
+	}
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private StepStatus execLayoutOp(ref VmState state, parse.grammar.LayoutOpKind opKind, uint flagOperand) @trusted {
+	final switch (opKind) {
+		case parse.grammar.LayoutOpKind.sol:
+			if (state.offset == 0 || state.source.ptr[state.offset - 1] == '\n') {
+				++state.instructionIndex;
+				return StepStatus.continued;
+			}
+			noteFailureAt(state, state.offset, "start of line");
+			return StepStatus.failed;
+		case parse.grammar.LayoutOpKind.alignCol:
+			immutable col = computeVisualColumn(state, state.offset);
+			if (col == fp.pointer.notFound) {
+				noteFailureAt(state, state.offset, "valid indentation");
+				return StepStatus.failed;
+			}
+			if (!pushContextNode(state, ContextNode(cast(uint) col, 0, state.contextHead, 0, ContextNodeKind.indent, 0)))
+				return StepStatus.failed;
+			++state.instructionIndex;
+			return StepStatus.continued;
+		case parse.grammar.LayoutOpKind.indentMore:
+			immutable col = computeVisualColumn(state, state.offset);
+			if (col == fp.pointer.notFound || col <= lookupIndent(state).col) {
+				noteFailureAt(state, state.offset, "indented block");
+				return StepStatus.failed;
+			}
+			if (!pushContextNode(state, ContextNode(cast(uint) col, 0, state.contextHead, 0, ContextNodeKind.indent, 0)))
+				return StepStatus.failed;
+			++state.instructionIndex;
+			return StepStatus.continued;
+		case parse.grammar.LayoutOpKind.checkSame:
+		case parse.grammar.LayoutOpKind.checkMore:
+		case parse.grammar.LayoutOpKind.checkGe:
+		case parse.grammar.LayoutOpKind.checkLt:
+			return execColumnCheck(state, opKind);
+		case parse.grammar.LayoutOpKind.setFlag:
+			if (!pushContextNode(state, ContextNode(1, 0, state.contextHead, cast(ushort) flagOperand, ContextNodeKind.flag, 0)))
+				return StepStatus.failed;
+			++state.instructionIndex;
+			return StepStatus.continued;
+		case parse.grammar.LayoutOpKind.clearFlag:
+			if (!pushContextNode(state, ContextNode(0, 0, state.contextHead, cast(ushort) flagOperand, ContextNodeKind.flag, 0)))
+				return StepStatus.failed;
+			++state.instructionIndex;
+			return StepStatus.continued;
+		case parse.grammar.LayoutOpKind.checkFlag:
+			if (!lookupFlag(state, cast(ushort) flagOperand)) return StepStatus.failed;
+			++state.instructionIndex;
+			return StepStatus.continued;
+		case parse.grammar.LayoutOpKind.checkNotFlag:
+			if (lookupFlag(state, cast(ushort) flagOperand)) return StepStatus.failed;
+			++state.instructionIndex;
+			return StepStatus.continued;
+	}
+}
+
+private StepStatus execFieldBegin(ref VmState state, uint fieldId) @trusted {
+	if (!pushContextNode(state, ContextNode(cast(uint) state.events.count, cast(uint) state.callStack.count, state.contextHead, cast(ushort) fieldId, ContextNodeKind.fieldMark, 0)))
+		return StepStatus.failed;
+	state.eventCoalesceFloor = cast(uint) state.events.count;
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private struct FieldMarkPop {
+	size_t startEvent = 0;
+	bool ok = true;
+}
+
+private FieldMarkPop popFieldMarkStart(ref VmState state, uint fieldId) @trusted {
+	if (state.contextHead == 0) return FieldMarkPop(state.events.count, true);
+	immutable topIdx = state.contextHead - 1;
+	const top = &state.contextArena.items[topIdx];
+	if (top.kind == ContextNodeKind.fieldMark && top.slot == cast(ushort) fieldId) {
+		immutable startEvent = top.first;
+		state.contextHead = top.previous;
+		if (topIdx >= contextArenaFloor(state) && topIdx + 1 == state.contextArena.count)
+			state.contextArena.count = topIdx;
+		return FieldMarkPop(startEvent, true);
+	}
+	uint skip = 0;
+	size_t startEvent = state.events.count;
+	ushort cursor = state.contextHead;
+	while (cursor > 0) {
+		const item = &state.contextArena.items[cursor - 1];
+		if (item.kind == ContextNodeKind.fieldClose && item.slot == cast(ushort) fieldId) {
+			++skip;
+		} else if (item.kind == ContextNodeKind.fieldMark && item.slot == cast(ushort) fieldId) {
+			if (skip == 0) {
+				startEvent = item.first;
+				break;
+			}
+			--skip;
+		}
+		cursor = item.previous;
+	}
+	immutable pushed = pushContextNode(state, ContextNode(0, 0, state.contextHead, cast(ushort) fieldId, ContextNodeKind.fieldClose, 0));
+	return FieldMarkPop(startEvent, pushed);
+}
+
+private struct FieldSpanSummary {
+	size_t topItems = 0;
+	size_t targetIdx = fp.pointer.notFound;
+	bool targetIsLeaf = false;
+	bool targetMarked = false;
+}
+
+private FieldSpanSummary inspectFieldEvents(ref const VmState state, size_t startEvent) @trusted {
+	FieldSpanSummary summary;
+	size_t depth = 0;
+	foreach (i; startEvent .. state.events.count) {
+		immutable k = state.events.items[i].kind;
+		if (k == parse.cst.EventKind.openNode) {
+			if (depth == 0) ++summary.topItems;
+			++depth;
+		} else if (k == parse.cst.EventKind.closeNode) {
+			if (depth > 0) --depth;
+			if (depth == 0) {
+				summary.targetIdx = i;
+				summary.targetIsLeaf = false;
+			}
+		} else if (depth == 0) {
+			if (k == parse.cst.EventKind.entityToken) {
+				++summary.topItems;
+				summary.targetIdx = i;
+				summary.targetIsLeaf = false;
+			} else if (k == parse.cst.EventKind.leafToken) {
+				++summary.topItems;
+				summary.targetIdx = i;
+				summary.targetIsLeaf = true;
+			} else if (k == parse.cst.EventKind.fieldMark) {
+				if (summary.topItems == 1 && i == summary.targetIdx + 1) summary.targetMarked = true;
+			} else if (k == parse.cst.EventKind.leafError || k == parse.cst.EventKind.leafMissing) {
+				++summary.topItems;
+				summary.targetIdx = i;
+				summary.targetIsLeaf = false;
+			}
+		}
+	}
+	return summary;
+}
+
+private StepStatus execFieldEnd(ref VmState state, uint fieldId) @trusted {
+	immutable popped = popFieldMarkStart(state, fieldId);
+	if (!popped.ok) return StepStatus.failed;
+	immutable startEvent = popped.startEvent;
+	if (state.suppressEventsDepth > 0 || state.events.count <= startEvent) {
+		++state.instructionIndex;
+		return StepStatus.continued;
+	}
+	immutable summary = inspectFieldEvents(state, startEvent);
+	immutable markEvent = parse.cst.ParseEvent(0, 0, parse.grammar.invalidRule, cast(parse.grammar.TokenKind) fieldId, parse.cst.EventKind.fieldMark, 0);
+	if (summary.topItems == 1 && summary.targetIdx != fp.pointer.notFound && !summary.targetMarked && (summary.targetIsLeaf || state.events.items[summary.targetIdx].kind == parse.cst.EventKind.closeNode || state.events.items[summary.targetIdx].kind == parse.cst.EventKind.entityToken)) {
+		if (summary.targetIsLeaf) state.events.items[summary.targetIdx].kind = parse.cst.EventKind.entityToken;
+		if (summary.targetIdx + 1 == state.events.count) {
+			if (!pushDirectEvent(state, 0, 0, parse.grammar.invalidRule, cast(parse.grammar.TokenKind) fieldId, parse.cst.EventKind.fieldMark, 0))
+				return StepStatus.failed;
+		} else if (!insertEventAt(state, summary.targetIdx + 1, markEvent)) {
+			return StepStatus.failed;
+		}
+	} else {
+		immutable spanStart = state.events.items[startEvent].startByte;
+		immutable spanEnd = state.events.items[state.events.count - 1].endByte;
+		if (!insertEventAt(state, startEvent, parse.cst.ParseEvent(spanStart, spanEnd, parse.grammar.invalidRule, parse.grammar.invalidToken, parse.cst.EventKind.openNode, 0)))
+			return StepStatus.failed;
+		if (!pushDirectEvent(state, spanStart, spanEnd, parse.grammar.invalidRule, parse.grammar.invalidToken, parse.cst.EventKind.closeNode, 0))
+			return StepStatus.failed;
+		if (!pushDirectEvent(state, 0, 0, parse.grammar.invalidRule, cast(parse.grammar.TokenKind) fieldId, parse.cst.EventKind.fieldMark, 0))
+			return StepStatus.failed;
+	}
+	state.eventCoalesceFloor = cast(uint) state.events.count;
+	++state.instructionIndex;
+	return StepStatus.continued;
+}
+
+private bool isWordBoundaryAfter(ref const VmState state, uint boundaryClass, size_t afterPos) @trusted {
+	if (boundaryClass == parse.grammar.noTarget || afterPos >= state.source.length) return true;
+	const bSpan = &state.classesPtr[boundaryClass];
+	immutable afterByte = cast(ubyte) state.source.ptr[afterPos];
+	if (afterByte < 128)
+		return (bSpan.asciiBits[afterByte >> 6] & (1UL << (afterByte & 63))) == 0;
+	size_t next = afterPos;
+	immutable decoded = fp.string.utf.decode(state.source, next);
+	return !decoded.valid || !matchesNonAsciiCharClass(state, bSpan, decoded.codepoint);
+}
+
+private StepStatus execMatchKeywordSet(ref VmState state, uint specIndex) @trusted {
+	if (state.offset >= state.source.length) {
+		noteFailureAt(state, state.offset, "keyword");
+		return StepStatus.failed;
+	}
+	const spec = &state.keywordSetsPtr[specIndex];
+	immutable lead = cast(ubyte) state.source.ptr[state.offset];
+	if (lead < 128 && (spec.firstAsciiBits[lead >> 6] & (1UL << (lead & 63))) == 0) {
+		noteFailureAt(state, state.offset, "keyword");
+		return StepStatus.failed;
+	}
+	const kwLits = state.keywordLiteralsPtr + spec.literalStart;
+	foreach (i; 0 .. spec.literalCount) {
+		const lit = fp.string.slice(state.literalsPtr[kwLits[i]]);
+		if (!fp.string.startsWith(state.source, lit, state.offset)) continue;
+		if (!isWordBoundaryAfter(state, spec.boundaryClass, state.offset + lit.length)) continue;
+		immutable start = cast(uint) state.offset;
+		state.offset += lit.length;
+		if (lit.length > 0 && state.suppressEventsDepth == 0 && !pushRawLeafEvent(state, start, cast(uint) state.offset))
+			return StepStatus.failed;
+		++state.instructionIndex;
+		return StepStatus.continued;
+	}
+	noteFailureAt(state, state.offset, "keyword");
+	return StepStatus.failed;
 }
 
 pragma(inline, true)
@@ -3017,6 +3768,9 @@ private StepStatus execChoice(ref VmState state, uint failPc, bool isNegative) @
 	frame.savedNotDepth = cast(ushort) state.notLookaheadDepth;
 	frame.committed = false;
 	frame.savedRawLeafKind = state.rawLeafKind;
+	frame.savedContextHead = state.contextHead;
+	frame.savedContextCount = cast(ushort) state.contextArena.count;
+	frame.savedScopeMark = state.activeScopeMark;
 	state.eventCoalesceFloor = evCount;
 	if (isNegative) ++state.notLookaheadDepth;
 	++state.instructionIndex;
@@ -3043,6 +3797,9 @@ private StepStatus execPartialCommit(ref VmState state, uint loopPc) @trusted {
 	top.savedSuppressDepth = cast(ushort) state.suppressEventsDepth;
 	top.savedNotDepth = cast(ushort) state.notLookaheadDepth;
 	top.savedRawLeafKind = state.rawLeafKind;
+	top.savedContextHead = state.contextHead;
+	top.savedContextCount = cast(ushort) state.contextArena.count;
+	top.savedScopeMark = state.activeScopeMark;
 	state.eventCoalesceFloor = evCount;
 	state.instructionIndex = loopPc;
 	return StepStatus.continued;
@@ -3059,6 +3816,9 @@ private StepStatus execBackCommit(ref VmState state, uint targetPc) @trusted {
 	state.events.count = top.savedEvents;
 	state.callStack.count = top.savedCallDepth;
 	state.recoverStack.count = top.savedRecoverDepth;
+	state.contextHead = top.savedContextHead;
+	state.contextArena.count = top.savedContextCount;
+	state.activeScopeMark = top.savedScopeMark;
 	syncCoalesceFloor(state);
 	state.instructionIndex = targetPc;
 	return StepStatus.continued;
@@ -3090,6 +3850,29 @@ private StepStatus execPratt(ref VmState state, uint prattIndex) @trusted {
 	return StepStatus.continued;
 }
 
+private struct ContextMark {
+	ushort head;
+	ushort count;
+	ushort scopeMark;
+	ushort reclaimFloor;
+}
+
+pragma(inline, true)
+private ContextMark saveContextMark(ref VmState state) @trusted {
+	immutable prevFloor = state.contextReclaimFloor;
+	immutable count = cast(ushort) state.contextArena.count;
+	if (count > state.contextReclaimFloor) state.contextReclaimFloor = count;
+	return ContextMark(state.contextHead, count, state.activeScopeMark, prevFloor);
+}
+
+pragma(inline, true)
+private void restoreContextMark(ref VmState state, const ContextMark mark) @trusted {
+	state.contextHead = mark.head;
+	state.contextArena.count = mark.count;
+	state.activeScopeMark = mark.scopeMark;
+	state.contextReclaimFloor = mark.reclaimFloor;
+}
+
 private bool runNestedRule(ref VmState state, parse.grammar.RuleId ruleId) @trusted {
 	immutable savedPc = state.instructionIndex;
 	immutable baseCallDepth = state.callStack.count;
@@ -3099,10 +3882,14 @@ private bool runNestedRule(ref VmState state, parse.grammar.RuleId ruleId) @trus
 	immutable savedEvents = state.events.count;
 	immutable savedSuppress = state.suppressEventsDepth;
 	immutable savedRawKind = state.rawLeafKind;
+	immutable savedCtx = saveContextMark(state);
 	const codePtr = state.codeSlice.ptr;
 	immutable sentinel = cast(uint) state.codeSlice.length;
 
-	if (!enterRule(state, ruleId, sentinel)) return false;
+	if (!enterRule(state, ruleId, sentinel)) {
+		state.contextReclaimFloor = savedCtx.reclaimFloor;
+		return false;
+	}
 	state.instructionIndex = state.rulesSlice.ptr[ruleId].entryPc;
 	while (state.instructionIndex < sentinel && !state.allocationFailed) {
 		if (state.stepsExecuted >= state.options.maxSteps) break;
@@ -3118,6 +3905,7 @@ private bool runNestedRule(ref VmState state, parse.grammar.RuleId ruleId) @trus
 				state.callStack.count = baseCallDepth;
 				state.choiceStack.count = baseChoiceDepth;
 				state.recoverStack.count = baseRecoverDepth;
+				restoreContextMark(state, savedCtx);
 				syncCoalesceFloor(state);
 				state.instructionIndex = savedPc;
 				return false;
@@ -3134,7 +3922,10 @@ private bool runNestedRule(ref VmState state, parse.grammar.RuleId ruleId) @trus
 		state.callStack.count = baseCallDepth;
 		state.choiceStack.count = baseChoiceDepth;
 		state.recoverStack.count = baseRecoverDepth;
+		restoreContextMark(state, savedCtx);
 		syncCoalesceFloor(state);
+	} else {
+		state.contextReclaimFloor = savedCtx.reclaimFloor;
 	}
 	return ok;
 }
@@ -3147,6 +3938,7 @@ private bool runNestedPc(ref VmState state, uint entryPc) @trusted {
 	immutable savedEvents = state.events.count;
 	immutable savedSuppress = state.suppressEventsDepth;
 	immutable savedRawKind = state.rawLeafKind;
+	immutable savedCtx = saveContextMark(state);
 	const codePtr = state.codeSlice.ptr;
 	immutable sentinel = cast(uint) state.codeSlice.length;
 
@@ -3156,6 +3948,7 @@ private bool runNestedPc(ref VmState state, uint entryPc) @trusted {
 		++state.stepsExecuted;
 		immutable instruction = codePtr[state.instructionIndex];
 		if (instruction.opcode == parse.grammar.OpCode.ret && state.callStack.count == baseCallDepth) {
+			state.contextReclaimFloor = savedCtx.reclaimFloor;
 			state.instructionIndex = savedPc;
 			return true;
 		}
@@ -3169,6 +3962,7 @@ private bool runNestedPc(ref VmState state, uint entryPc) @trusted {
 				state.events.count = savedEvents;
 				state.callStack.count = baseCallDepth;
 				state.choiceStack.count = baseChoiceDepth;
+				restoreContextMark(state, savedCtx);
 				syncCoalesceFloor(state);
 				state.instructionIndex = savedPc;
 				return false;
@@ -3181,6 +3975,7 @@ private bool runNestedPc(ref VmState state, uint entryPc) @trusted {
 	state.events.count = savedEvents;
 	state.callStack.count = baseCallDepth;
 	state.choiceStack.count = baseChoiceDepth;
+	restoreContextMark(state, savedCtx);
 	syncCoalesceFloor(state);
 	state.instructionIndex = savedPc;
 	return false;
@@ -3200,6 +3995,9 @@ private bool backtrackWithin(ref VmState state, size_t floorDepth) @trusted {
 	state.events.count = top.savedEvents;
 	state.callStack.count = top.savedCallDepth;
 	state.recoverStack.count = top.savedRecoverDepth;
+	state.contextHead = top.savedContextHead;
+	state.contextArena.count = top.savedContextCount;
+	state.activeScopeMark = top.savedScopeMark;
 	syncCoalesceFloor(state);
 	state.instructionIndex = top.failPc;
 	return true;
@@ -3252,11 +4050,44 @@ private size_t matchPrattContinuation(ref VmState state, ref const parse.grammar
 		if (entry.kind == parse.grammar.OperatorKind.prefix) continue;
 		immutable opMarkOffset = state.offset;
 		immutable opMarkEvents = state.events.count;
-		if (matchPrattOperator(state, *entry)) return spec.operatorStart + i;
+		immutable opMarkCtx = saveContextMark(state);
+		if (matchPrattOperator(state, *entry)) {
+			state.contextReclaimFloor = opMarkCtx.reclaimFloor;
+			return spec.operatorStart + i;
+		}
 		state.offset = opMarkOffset;
 		state.events.count = opMarkEvents;
+		restoreContextMark(state, opMarkCtx);
 	}
 	return fp.pointer.notFound;
+}
+
+private bool parsePrattPrefixOrAtom(ref VmState state, uint prattIndex, ref const parse.grammar.PrattSpec spec, size_t exprStart, size_t eventStart, const ContextMark exprCtx, size_t depth) @trusted {
+	foreach (i; 0 .. spec.operatorCount) {
+		const entry = &state.grammar.prattOperators[spec.operatorStart + i];
+		if (entry.kind != parse.grammar.OperatorKind.prefix) continue;
+		immutable opMarkOffset = state.offset;
+		immutable opMarkEvents = state.events.count;
+		immutable opMarkCtx = saveContextMark(state);
+		if (!matchPrattOperator(state, *entry)) {
+			state.offset = opMarkOffset;
+			state.events.count = opMarkEvents;
+			restoreContextMark(state, opMarkCtx);
+			continue;
+		}
+		state.contextReclaimFloor = opMarkCtx.reclaimFloor;
+		skipPrattTrivia(state, spec.triviaRule);
+		if (!parsePrattExpr(state, prattIndex, entry.rightPower, depth + 1)) {
+			state.offset = exprStart;
+			state.events.count = eventStart;
+			restoreContextMark(state, exprCtx);
+			return false;
+		}
+		if (!insertEventAt(state, eventStart, parse.cst.ParseEvent(cast(uint) exprStart, cast(uint) state.offset, entry.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.openNode, 0)))
+			return false;
+		return pushEvent(state, parse.cst.ParseEvent(cast(uint) exprStart, cast(uint) state.offset, entry.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.closeNode, 0));
+	}
+	return runNestedRule(state, spec.atomRule);
 }
 
 // bounded: depth is capped at `maxCallDepth`
@@ -3265,31 +4096,11 @@ private bool parsePrattExpr(ref VmState state, uint prattIndex, ubyte minPower, 
 	const spec = state.grammar.prattSpecs[prattIndex];
 	immutable exprStart = state.offset;
 	immutable eventStart = state.events.count;
+	immutable exprCtx = saveContextMark(state);
 
-	bool parsedLeft = false;
-	foreach (i; 0 .. spec.operatorCount) {
-		const entry = &state.grammar.prattOperators[spec.operatorStart + i];
-		if (entry.kind != parse.grammar.OperatorKind.prefix) continue;
-		immutable opMarkOffset = state.offset;
-		immutable opMarkEvents = state.events.count;
-		if (!matchPrattOperator(state, *entry)) {
-			state.offset = opMarkOffset;
-			state.events.count = opMarkEvents;
-			continue;
-		}
-		skipPrattTrivia(state, spec.triviaRule);
-		if (!parsePrattExpr(state, prattIndex, entry.rightPower, depth + 1)) {
-			state.offset = exprStart;
-			state.events.count = eventStart;
-			return false;
-		}
-		if (!insertEventAt(state, eventStart, parse.cst.ParseEvent(cast(uint) exprStart, cast(uint) state.offset, entry.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.openNode, 0))) return false;
-		if (!pushEvent(state, parse.cst.ParseEvent(cast(uint) exprStart, cast(uint) state.offset, entry.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.closeNode, 0))) return false;
-		parsedLeft = true;
-		break;
-	}
-	if (!parsedLeft) {
-		if (!runNestedRule(state, spec.atomRule)) return false;
+	if (!parsePrattPrefixOrAtom(state, prattIndex, spec, exprStart, eventStart, exprCtx, depth)) {
+		state.contextReclaimFloor = exprCtx.reclaimFloor;
+		return false;
 	}
 
 	bool lastWasNonAssoc = false;
@@ -3297,12 +4108,14 @@ private bool parsePrattExpr(ref VmState state, uint prattIndex, ubyte minPower, 
 	while (!state.allocationFailed) {
 		immutable beforeTriviaOffset = state.offset;
 		immutable beforeTriviaEvents = state.events.count;
+		immutable loopCtx = saveContextMark(state);
 		skipPrattTrivia(state, spec.triviaRule);
 
 		immutable chosen = matchPrattContinuation(state, spec);
 		if (chosen == fp.pointer.notFound || state.grammar.prattOperators[chosen].leftPower < minPower) {
 			state.offset = beforeTriviaOffset;
 			state.events.count = beforeTriviaEvents;
+			restoreContextMark(state, loopCtx);
 			break;
 		}
 		const chosenOp = &state.grammar.prattOperators[chosen];
@@ -3310,6 +4123,7 @@ private bool parsePrattExpr(ref VmState state, uint prattIndex, ubyte minPower, 
 			recordFailureSite(state, "parentheses around non-associative operator");
 			state.offset = exprStart;
 			state.events.count = eventStart;
+			restoreContextMark(state, exprCtx);
 			return false;
 		}
 		if (chosenOp.kind != parse.grammar.OperatorKind.postfix) {
@@ -3317,14 +4131,23 @@ private bool parsePrattExpr(ref VmState state, uint prattIndex, ubyte minPower, 
 			if (!parsePrattExpr(state, prattIndex, chosenOp.rightPower, depth + 1)) {
 				state.offset = beforeTriviaOffset;
 				state.events.count = beforeTriviaEvents;
+				restoreContextMark(state, loopCtx);
 				break;
 			}
 		}
-		if (!insertEventAt(state, eventStart, parse.cst.ParseEvent(cast(uint) exprStart, cast(uint) state.offset, chosenOp.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.openNode, 0))) return false;
-		if (!pushEvent(state, parse.cst.ParseEvent(cast(uint) exprStart, cast(uint) state.offset, chosenOp.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.closeNode, 0))) return false;
+		state.contextReclaimFloor = loopCtx.reclaimFloor;
+		if (!insertEventAt(state, eventStart, parse.cst.ParseEvent(cast(uint) exprStart, cast(uint) state.offset, chosenOp.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.openNode, 0))) {
+			state.contextReclaimFloor = exprCtx.reclaimFloor;
+			return false;
+		}
+		if (!pushEvent(state, parse.cst.ParseEvent(cast(uint) exprStart, cast(uint) state.offset, chosenOp.resultRuleId, parse.grammar.invalidToken, parse.cst.EventKind.closeNode, 0))) {
+			state.contextReclaimFloor = exprCtx.reclaimFloor;
+			return false;
+		}
 		lastWasNonAssoc = chosenOp.kind == parse.grammar.OperatorKind.infixNonAssoc;
 		lastNonAssocPower = chosenOp.leftPower;
 	}
+	state.contextReclaimFloor = exprCtx.reclaimFloor;
 	return !state.allocationFailed;
 }
 
@@ -3402,7 +4225,7 @@ private bool handleCommittedFailure(ref VmState state) @trusted {
 	immutable floorDepth = hasChoice ? state.choiceStack.items[state.choiceStack.count - 1].savedCallDepth : 0;
 	immutable committedCallIndex = findCommittedCallAbove(state, floorDepth);
 	immutable committedCall = committedCallIndex != fp.pointer.notFound;
-	immutable isLabeled = state.activeLabel != parse.grammar.invalidLabel;
+	immutable isLabeled = state.activeLabel != parse.grammar.invalidLabel || state.customErrorMessage.length > 0;
 	if (!committedChoice && !committedCall && !isLabeled) return false;
 	if (state.activeLabel == parse.grammar.invalidLabel && committedCall) {
 		immutable committedLabel = state.callStack.items[committedCallIndex].commitLabel;
@@ -3420,7 +4243,7 @@ private bool handleCommittedFailure(ref VmState state) @trusted {
 pragma(inline, true)
 private bool handleFailure(ref VmState state) @trusted {
 	if (state.allocationFailed) return false;
-	if (state.choiceStack.count > 0 && state.activeLabel == parse.grammar.invalidLabel) {
+	if (state.choiceStack.count > 0 && state.activeLabel == parse.grammar.invalidLabel && state.customErrorMessage.length == 0) {
 		const top = &state.choiceStack.items[state.choiceStack.count - 1];
 		if (!top.committed && findCommittedCallAbove(state, top.savedCallDepth) == fp.pointer.notFound) {
 			--state.choiceStack.count;
@@ -3431,6 +4254,9 @@ private bool handleFailure(ref VmState state) @trusted {
 			state.events.count = top.savedEvents;
 			state.callStack.count = top.savedCallDepth;
 			state.recoverStack.count = top.savedRecoverDepth;
+			state.contextHead = top.savedContextHead;
+			state.contextArena.count = top.savedContextCount;
+			state.activeScopeMark = top.savedScopeMark;
 			syncCoalesceFloor(state);
 			state.instructionIndex = top.failPc;
 			return true;
@@ -3453,6 +4279,7 @@ private bool tryAdvisorErrorProduction(ref VmState state) @trusted {
 		state.choiceStack.count = frame.choiceBase;
 		state.recoverStack.count = frame.recoverBase;
 		state.rawLeafKind = frame.savedRawLeafKind;
+		unwindContextToCallDepth(state, state.callStack.count);
 		syncCoalesceFloor(state);
 		foreach (i; 0 .. fp.dynarray.size(prodEvents))
 			cast(void) fastPush(state.events, prodEvents[i]);
@@ -3460,6 +4287,7 @@ private bool tryAdvisorErrorProduction(ref VmState state) @trusted {
 		recordDiagnostic(state, match.diagnostic);
 		cast(void) pushEvent(state, parse.cst.ParseEvent(cast(uint) frame.startOffset, cast(uint) state.offset, frame.ruleId, parse.grammar.invalidToken, parse.cst.EventKind.closeNode, parse.cst.NodeFlag.hasError | parse.cst.NodeFlag.recovered));
 		state.activeLabel = parse.grammar.invalidLabel;
+		state.customErrorMessage = null;
 		state.lastFailOffset = size_t.max;
 		state.lastFailExpected = null;
 		state.instructionIndex = frame.returnPc;
@@ -3487,6 +4315,7 @@ private bool tryBoundedTypoRepair(ref VmState state) @trusted {
 		cast(void) pushEvent(state, parse.cst.ParseEvent(cast(uint) state.offset, cast(uint) state.offset, parse.grammar.invalidRule, parse.grammar.invalidToken, parse.cst.EventKind.leafMissing, parse.cst.NodeFlag.hasError | parse.cst.NodeFlag.recovered));
 		recordRepairDiagnostic(state, state.offset, state.offset, expected, "missing expected token", replacementText);
 		state.activeLabel = parse.grammar.invalidLabel;
+		state.customErrorMessage = null;
 		state.lastFailOffset = size_t.max;
 		state.lastFailExpected = null;
 		++state.instructionIndex;
@@ -3503,6 +4332,7 @@ private bool tryBoundedTypoRepair(ref VmState state) @trusted {
 			recordRepairDiagnostic(state, state.offset, tokEnd, expected, "unexpected token; likely typo", replacementText);
 			state.offset = tokEnd;
 			state.activeLabel = parse.grammar.invalidLabel;
+			state.customErrorMessage = null;
 			state.lastFailOffset = size_t.max;
 			state.lastFailExpected = null;
 			++state.instructionIndex;
@@ -3514,6 +4344,7 @@ private bool tryBoundedTypoRepair(ref VmState state) @trusted {
 			recordRepairDiagnostic(state, state.offset, tokEnd, expected, "unexpected extra token", "");
 			state.offset = tokEnd;
 			state.activeLabel = parse.grammar.invalidLabel;
+			state.customErrorMessage = null;
 			state.lastFailOffset = size_t.max;
 			state.lastFailExpected = null;
 			return true;
@@ -3536,6 +4367,10 @@ private bool probeContinuation(ref const VmState state, uint startPc, size_t sta
 		if (!fastPush(probe.callStack, state.callStack.items[i])) return false;
 	foreach (i; 0 .. state.choiceStack.count)
 		if (!fastPush(probe.choiceStack, state.choiceStack.items[i])) return false;
+	foreach (i; 0 .. state.contextArena.count)
+		if (!fastPush(probe.contextArena, state.contextArena.items[i])) return false;
+	probe.contextHead = state.contextHead;
+	probe.activeScopeMark = state.activeScopeMark;
 
 	immutable sentinel = cast(uint) state.codeSlice.length;
 	while (probe.instructionIndex < sentinel && probe.stepsExecuted < maxRepairProbeSteps && !probe.allocationFailed) {
@@ -3576,8 +4411,12 @@ private bool unwindToRecoverHandler(ref VmState state) @trusted {
 		state.notLookaheadDepth = handler.savedNotDepth;
 		state.rawLeafKind = handler.savedRawLeafKind;
 		state.choiceStack.count = handler.savedChoiceDepth;
+		state.contextHead = handler.savedContextHead;
+		state.contextArena.count = handler.savedContextCount;
+		state.activeScopeMark = handler.savedScopeMark;
 		syncCoalesceFloor(state);
 		state.activeLabel = parse.grammar.invalidLabel;
+		state.customErrorMessage = null;
 		state.lastFailOffset = size_t.max;
 		state.lastFailExpected = null;
 		state.instructionIndex = handler.handlerPc;
@@ -3601,6 +4440,7 @@ private bool recoverCommittedRule(ref VmState state) @trusted {
 	state.rawLeafKind = frame.savedRawLeafKind;
 	state.choiceStack.count = frame.choiceBase;
 	state.recoverStack.count = frame.recoverBase;
+	unwindContextToCallDepth(state, state.callStack.count);
 	syncCoalesceFloor(state);
 
 	const rule = &state.rulesSlice.ptr[frame.ruleId];
@@ -3610,6 +4450,7 @@ private bool recoverCommittedRule(ref VmState state) @trusted {
 	if (frame.emittedOpen)
 		cast(void) pushEvent(state, parse.cst.ParseEvent(cast(uint) frame.startOffset, cast(uint) state.offset, frame.ruleId, parse.grammar.invalidToken, parse.cst.EventKind.closeNode, parse.cst.NodeFlag.hasError | parse.cst.NodeFlag.recovered));
 	state.activeLabel = parse.grammar.invalidLabel;
+	state.customErrorMessage = null;
 	state.lastFailOffset = size_t.max;
 	state.lastFailExpected = null;
 	state.instructionIndex = frame.returnPc;
@@ -3632,7 +4473,7 @@ private void execSyncToFollow(ref VmState state, parse.grammar.RuleId ruleId) @t
 	}
 }
 
-private bool applyTopLevelErrorProduction(ref VmState state, parse.grammar.RuleId startRule, ref fp.dynarray.DynamicArray!CallFrame savedCalls, size_t attemptOffset, bool resetFrame) @trusted {
+private bool applyTopLevelErrorProduction(ref VmState state, parse.grammar.RuleId startRule, ref fp.dynarray.DynamicArray!CallFrame savedCalls, size_t keepDepth, size_t attemptOffset, bool resetFrame) @trusted {
 	auto context = buildFailureContext(state);
 	context.ruleStartOffset = attemptOffset;
 	fp.dynarray.DynamicArray!(parse.cst.ParseEvent) prodEvents;
@@ -3640,7 +4481,7 @@ private bool applyTopLevelErrorProduction(ref VmState state, parse.grammar.RuleI
 	auto match = state.options.advisor.tryErrorProduction(state.options.advisor.userData, *state.grammar, state.source, context, prodEvents);
 	if (!match.matched) return false;
 
-	foreach (i; 0 .. fp.dynarray.size(savedCalls))
+	foreach (i; 0 .. keepDepth)
 		cast(void) fastPush(state.callStack, savedCalls[i]);
 	if (resetFrame && state.callStack.count > 0)
 		state.events.count = state.callStack.items[state.callStack.count - 1].openEventIndex + 1;
@@ -3670,9 +4511,15 @@ private void handleTopLevelFailure(ref VmState state, parse.grammar.RuleId start
 		cast(void) fp.dynarray.pushBack(savedCalls, state.callStack.items[i]);
 	state.callStack.count = 0;
 	if (state.options.advisor.tryErrorProduction !is null) {
-		if (applyTopLevelErrorProduction(state, startRule, savedCalls, savedOffset, false)) return;
-		if (fp.dynarray.size(savedCalls) > 0 && fp.dynarray.back(savedCalls).startOffset < savedOffset) {
-			if (applyTopLevelErrorProduction(state, startRule, savedCalls, fp.dynarray.back(savedCalls).startOffset, true)) return;
+		immutable callCount = fp.dynarray.size(savedCalls);
+		if (applyTopLevelErrorProduction(state, startRule, savedCalls, callCount, savedOffset, false)) return;
+		size_t lastTried = savedOffset;
+		foreach_reverse (i; 0 .. callCount) {
+			immutable frameStart = savedCalls[i].startOffset;
+			if (frameStart < lastTried && savedCalls[i].emittedOpen) {
+				lastTried = frameStart;
+				if (applyTopLevelErrorProduction(state, startRule, savedCalls, i + 1, frameStart, true)) return;
+			}
 		}
 	}
 	recordStandardFailureDiagnostic(state);
@@ -3745,7 +4592,11 @@ private void recordStandardFailureDiagnostic(ref VmState state) @trusted {
 	codeStr = fp.string.clone("P000");
 	if (!codeStr.isNull) info.code = codeStr.get;
 	fp.string.String message;
-	if (context.expectedText.length > 0) {
+	if (state.customErrorMessage.length > 0) {
+		if (fp.string.append(message, state.customErrorMessage)) info.message = message;
+		else fp.string.free(message);
+		state.customErrorMessage = null;
+	} else if (context.expectedText.length > 0) {
 		if (fp.string.append(message, "expected `", context.expectedText, "`")) info.message = message;
 		else fp.string.free(message);
 		std.typecons.Nullable!(fp.string.String) expectedStr;
@@ -3912,9 +4763,9 @@ version(unittest) {
 		"idCont <- [A-Za-z0-9_\\u00C0-\\uFFFF]\n" ~
 		"@token\n" ~
 		"quoted <- '\"' [^\"\\n]+ '\"'\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"ws <- ([ \\t\\r\\n] / comment)*\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"comment <- '//' [^\\n]*\n";
 
 	parse.grammar.Grammar grammar;
@@ -3998,9 +4849,9 @@ version(unittest) {
 		"num <- [+-]? [0-9]+\n" ~
 		"@inline\n" ~
 		"term <- ';' / '\\r\\n' / '\\r' / '\\n'\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"ws <- ([ \\t\\u00A0] / blockComment)*\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"blockComment <- '/*' (!'*/' .)* '*/'\n";
 
 	parse.grammar.Grammar grammar;
@@ -4107,7 +4958,7 @@ version(unittest) {
 		"id <- [a-z]+\n" ~
 		"@token\n" ~
 		"num <- [0-9]+\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"comment <- '/*' ^stmt_err (!'*/' .)* '*/'\n" ~
 		"@inline\n" ~
 		"term <- '\\n' / ';' / !.\n";
@@ -4134,7 +4985,7 @@ version(unittest) {
 	const secondInfo = ecrs.context.getComponent!(parse.cst.DiagnosticInfo)(parsed.tree.store, diags[1]);
 	assert(!fp.string.equal(secondInfo.expected, "}"), "second error expected token is not poisoned by earlier recovery lookahead");
 
-	// Unterminated @trivia comment committing `^stmt_err` flushes consumed bytes losslessly on unwind.
+	// Unterminated @skipped comment committing `^stmt_err` flushes consumed bytes losslessly on unwind.
 	static immutable string openComment = "/*unterminated\n";
 	auto commentParsed = parseDocument(compiled, openComment, opts);
 	scope(exit) free(commentParsed);
@@ -4165,9 +5016,9 @@ version(unittest) {
 		"ident <- '%' '\"' [^\"\\n]* '\"' / !keywords [a-zA-Z_\\u00C0-\\uFFFF][a-zA-Z0-9_\\u00C0-\\uFFFF]*\n" ~
 		"@inline\n" ~
 		"keywords <- ('export' / 'let' / 'fn') ![a-zA-Z0-9_\\u00C0-\\uFFFF]\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"ws <- ([ \\t\\r] / tilde_comment)*\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"tilde_comment <- '~' [^\\n]* '\\n'\n";
 
 	parse.grammar.Grammar grammar;
@@ -4272,9 +5123,9 @@ version(unittest) {
 		"term <- ';' / '\\n'\n" ~
 		"@token\n" ~
 		"ident <- !('tail' ![a-zA-Z0-9_]) [a-zA-Z_][a-zA-Z0-9_]*\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"ws <- ([ \\t\\n\\r\\u00A0] / line_comment)*\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"line_comment <- '//' [^\\n]*\n";
 
 	parse.grammar.Grammar grammar;
@@ -4330,4 +5181,375 @@ version(unittest) {
 	assert(!printed.isNull, "partial-predict CST prints losslessly");
 	scope(exit) fp.string.free(printed.get);
 	assert(fp.string.equal(printed.get, sample), "partial-predict lossless output matches verbatim");
+}
+
+@system unittest { // defaultMaxSteps scales proportionally for large sources while honoring explicit caller limits
+	static import parse.peg;
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, "start <- 'a'+");
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "scaling test grammar loads");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "scaling test grammar compiles");
+
+	fp.string.String largeSource;
+	scope(exit) fp.string.free(largeSource);
+	foreach (_; 0 .. 5000) assert(fp.string.append(largeSource, "a"), "appends test bytes");
+
+	VmInlineBuffers buffers;
+	VmState state;
+	scope(exit) freeVmState(state);
+	initVmState(state, buffers, &compiled, fp.string.slice(largeSource), ParseOptions.init, false);
+	assert(state.options.maxSteps == 5000 * 2048, "default maxSteps scales with large source length");
+
+	ParseOptions capped;
+	capped.maxSteps = 1234;
+	VmState cappedState;
+	scope(exit) freeVmState(cappedState);
+	initVmState(cappedState, buffers, &compiled, fp.string.slice(largeSource), capped, false);
+	assert(cappedState.options.maxSteps == 1234, "explicit maxSteps override is preserved");
+
+	VmState probeState;
+	scope(exit) freeVmState(probeState);
+	initVmState(probeState, buffers, &compiled, fp.string.slice(largeSource), ParseOptions.init, true);
+	assert(probeState.options.maxSteps == defaultMaxSteps, "probe runs keep defaultMaxSteps without scaling");
+}
+
+@system unittest {
+	// Scoped captures and backreferences handle DOIR raw strings, Rust/Lua long delimiters, XML/HTML tags, heredocs, nested captures, and cross-rule `<push>` + `<scope>`.
+	static import parse.peg;
+	static immutable string pegSrc =
+		"doc <- (ws item)* ws !.\n" ~
+		"item <- RawString / RustRaw / LuaLong / HtmlTag / Heredoc / NestedCap / CrossRule / StringLit / Ident\n" ~
+		"@token\n" ~
+		"RawString <- $q=('\"\"\"' '\"'*) (!($q !'\"') ('\"'+ / .))* $q !'\"'\n" ~
+		"@token\n" ~
+		"RustRaw <- 'r' $h='#'* '\"' (!('\"' $h) .)* '\"' $h\n" ~
+		"@token\n" ~
+		"LuaLong <- '[' $e='='* '[' (!(']' $e ']') .)* ']' $e ']'\n" ~
+		"HtmlTag <- '<' $tag=[a-zA-Z]+ '>' (!('</' i$tag '>') .)* '</' i$tag '>'\n" ~
+		"Heredoc <- '<<' $end=[A-Z]+ '\\n' <until(<sol> $end ('\\n' / !.))> <sol> $end '\\n'?\n" ~
+		"NestedCap <- '(' $outer=($inner=[a-z]+ '-' $inner) '=' $outer ')'\n" ~
+		"CrossRule <- <scope(OpenMark ':' CloseMark)>\n" ~
+		"OpenMark <- <push($mark, [a-z]+)>\n" ~
+		"CloseMark <- $mark\n" ~
+		"@token\n" ~
+		"StringLit <- '\"' [^\"\\n]* '\"'\n" ~
+		"@token\n" ~
+		"Ident <- [a-zA-Z_][a-zA-Z0-9_]*\n" ~
+		"@skipped\n" ~
+		"ws <- [ \\t\\r\\n]*\n";
+
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, pegSrc);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "context-sensitive backreference grammar loads");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "context-sensitive backreference grammar compiles");
+	assert(compiled.usesContextState, "compiled grammar marks usesContextState");
+
+	immutable rawRule = parse.grammar.findRule(grammar, "RawString");
+	assert(parse.grammar.byteSetContains(compiled.rules[rawRule].firstSet, '"'), "RawString FIRST set contains '\"'");
+	assert(!parse.grammar.byteSetContains(compiled.rules[rawRule].firstSet, 'r'), "RawString FIRST set excludes unrelated bytes");
+
+	bool sawScanUntil = false;
+	bool sawPredict = false;
+	foreach (index; 0 .. fp.dynarray.size(compiled.code)) {
+		if (compiled.code[index].opcode == parse.grammar.OpCode.scanUntilBackref) sawScanUntil = true;
+		if (compiled.code[index].opcode == parse.grammar.OpCode.predict) sawPredict = true;
+	}
+	assert(sawScanUntil, "RawString/RustRaw/LuaLong loops emit OpCode.scanUntilBackref");
+	assert(sawPredict, "item choice retains OpCode.predict with backreference rules");
+
+	static immutable string sample =
+		"\"\"\"hello\"\"\" " ~
+		"\"\"\"\"has \"\"\" inside\"\"\"\" " ~
+		"\"\"\"has \"\"\"\" inside\"\"\" " ~
+		"\"\"\"\"\"\" " ~
+		"r###\"raw \"##\" text\"### " ~
+		"[===[lua [==] body]===] " ~
+		"<DIV>case-folded</div> " ~
+		"(ab-ab=ab-ab) " ~
+		"sig:sig\n" ~
+		"<<EOF\nline one\n  EOF not at sol\nEOF\n";
+
+	auto parsed = parseDocument(compiled, sample);
+	scope(exit) free(parsed);
+	assert(parsed.ok, "all backreference forms parse cleanly");
+	auto printed = parse.cst.printLossless(parsed.tree.store, parsed.tree.root);
+	assert(!printed.isNull, "backreference CST prints");
+	scope(exit) fp.string.free(printed.get);
+	assert(fp.string.equal(printed.get, sample), "backreference CST round-trips verbatim");
+
+	// Mismatched tags, wrong quote run length, and leaked cross-rule captures must fail.
+	static immutable string[4] badInputs = [
+		"\"\"\"unclosed\"\"\"\"",
+		"<DIV>mismatch</span>",
+		"(ab-ab=cd-cd)",
+		"sig:other",
+	];
+	foreach (bad; badInputs) {
+		auto failed = parseDocument(compiled, bad);
+		scope(exit) free(failed);
+		assert(!failed.ok, "mismatched backreference input is rejected");
+	}
+}
+
+@system unittest {
+	// Indentation (`@indent`, `<same>`, multi-level dedent), alignment (`@align`, `<more>`, `<ge>`, `<dedent>`, `<sol>`), scoped mode flags (`@with`, `<if>`, `<unless>`), and `@indent_policy`.
+	static import parse.peg;
+	static immutable string pyPeg =
+		"@indent_policy(tabs: tabstop, width: 4)\n" ~
+		"prog <- blank* (hws <same> stmt blank*)* !.\n" ~
+		"stmt <- def_stmt / expr_stmt\n" ~
+		"def_stmt <- 'def' hws ident '():' line_end blank* hws block\n" ~
+		"@indent\n" ~
+		"block <- stmt (blank* hws <same> stmt)*\n" ~
+		"expr_stmt <- expr line_end?\n" ~
+		"expr <- paren_expr / ident\n" ~
+		"@with(free_layout)\n" ~
+		"paren_expr <- '(' layout_ws expr (layout_ws '+' layout_ws expr)* layout_ws ')'\n" ~
+		"layout_ws <- (<if(free_layout)> [ \\t\\r\\n] / <unless(free_layout)> [ \\t])*\n" ~
+		"blank <- [ \\t]* ('#' [^\\n]*)? '\\n'\n" ~
+		"line_end <- [ \\t]* ('#' [^\\n]*)? ('\\n' / !.)\n" ~
+		"@token\nident <- [a-z_][a-z0-9_]*\n" ~
+		"@skipped\nhws <- [ \\t]*\n";
+
+	parse.grammar.Grammar pyGrammar;
+	scope(exit) parse.grammar.free(pyGrammar);
+	auto pyLoaded = parse.peg.parsePegInto(pyGrammar, pyPeg);
+	scope(exit) parse.peg.free(pyLoaded);
+	assert(pyLoaded.ok, "Python-style layout grammar loads");
+	auto pyCompiled = parse.grammar.compileGrammar(pyGrammar);
+	scope(exit) parse.grammar.free(pyCompiled);
+	assert(pyCompiled.ok, "Python-style layout grammar compiles");
+	assert(pyCompiled.usesContextState, "compiled grammar marks usesContextState");
+	assert(pyCompiled.indentPolicy.tabs == parse.grammar.TabPolicy.tabstop, "indent policy records tabs: tabstop");
+	assert(pyCompiled.indentPolicy.tabWidth == 4, "indent policy records width: 4");
+
+	static immutable string pySample =
+		"# top comment\n" ~
+		"def outer():\n" ~
+		"    def inner():\n" ~
+		"        alpha\n" ~
+		"\t\tbeta\n" ~
+		"    (\n" ~
+		"x +\n" ~
+		"      y\n" ~
+		"    )\n" ~
+		"done\n";
+	auto pyParsed = parseDocument(pyCompiled, pySample);
+	scope(exit) free(pyParsed);
+	assert(pyParsed.ok, "nested indent, multi-level dedent, tab=4 spaces, comments, and free_layout parens parse cleanly");
+
+	// Reject policy rejects literal tabs inside leading indentation.
+	static immutable string rejectTabPeg =
+		"@indent_policy(tabs: reject, width: 4)\n" ~
+		"prog <- (hws <same> item)* !.\n" ~
+		"item <- 'a' '\\n' hws block\n" ~
+		"@indent\n" ~
+		"block <- [a-z] '\\n' (hws <same> [a-z] '\\n')*\n" ~
+		"@skipped\nhws <- [ \\t]*\n";
+	parse.grammar.Grammar rejectGrammar;
+	scope(exit) parse.grammar.free(rejectGrammar);
+	auto rejLoaded = parse.peg.parsePegInto(rejectGrammar, rejectTabPeg);
+	scope(exit) parse.peg.free(rejLoaded);
+	assert(rejLoaded.ok, "reject-tab grammar loads");
+	auto rejCompiled = parse.grammar.compileGrammar(rejectGrammar);
+	scope(exit) parse.grammar.free(rejCompiled);
+	assert(rejCompiled.ok, "reject-tab grammar compiles");
+	auto badTab = parseDocument(rejCompiled, "a\n\tb\n");
+	scope(exit) free(badTab);
+	assert(!badTab.ok, "reject tab policy fails on literal tab indentation");
+	auto goodSpaces = parseDocument(rejCompiled, "a\n  b\n");
+	scope(exit) free(goodSpaces);
+	assert(goodSpaces.ok, "reject tab policy accepts spaces indentation");
+
+	// Haskell/YAML column alignment (`@align`, `<same>`, `<more>`, `<ge>`, `<dedent>`, `<sol>`).
+	static immutable string alignPeg =
+		"doc <- 'let' ' ' bindings 'in' ' ' ident '\\n'? !.\n" ~
+		"@align\n" ~
+		"bindings <- binding (hws <same> binding)*\n" ~
+		"binding <- ident ' ' '=' ' ' value '\\n' (hws <more> value '\\n')*\n" ~
+		"value <- <ge> ident\n" ~
+		"@token\nident <- [a-z]+\n" ~
+		"@skipped\nhws <- [ \\t]*\n";
+	parse.grammar.Grammar alignGrammar;
+	scope(exit) parse.grammar.free(alignGrammar);
+	auto alignLoaded = parse.peg.parsePegInto(alignGrammar, alignPeg);
+	scope(exit) parse.peg.free(alignLoaded);
+	assert(alignLoaded.ok, "alignment grammar loads");
+	auto alignCompiled = parse.grammar.compileGrammar(alignGrammar);
+	scope(exit) parse.grammar.free(alignCompiled);
+	assert(alignCompiled.ok, "alignment grammar compiles");
+
+	static immutable string alignSample =
+		"let alpha = one\n" ~
+		"      two\n" ~
+		"    beta = three\n" ~
+		"in done\n";
+	auto alignParsed = parseDocument(alignCompiled, alignSample);
+	scope(exit) free(alignParsed);
+	assert(alignParsed.ok, "@align with <same>, <more>, <ge>, and implicit dedent parses cleanly");
+}
+
+@system unittest {
+	// Backtrack-safe context-aware hooks (`@hook(name)` + `registerContextHook`) read/push context and roll back cleanly on failed branches.
+	static import parse.peg;
+	struct HookSlots {
+		parse.grammar.CaptureSlotId keySlot;
+		parse.grammar.FlagId activeFlag;
+	}
+
+	static parse.grammar.LexicalMatch pushKeyHook(const(char)[] source, size_t offset, void* userData, ref parse.grammar.ContextHookView context) @nogc nothrow {
+		const slots = cast(const(HookSlots)*) userData;
+		if (!context.isFlagSet(context.vmState, slots.activeFlag)) return parse.grammar.LexicalMatch.init;
+		size_t cursor = offset;
+		while (cursor < source.length && source[cursor] >= 'a' && source[cursor] <= 'z') ++cursor;
+		if (cursor == offset) return parse.grammar.LexicalMatch.init;
+		if (!context.pushCapture(context.vmState, slots.keySlot, offset, cursor)) return parse.grammar.LexicalMatch.init;
+		return parse.grammar.LexicalMatch(cursor, parse.grammar.invalidToken, true);
+	}
+
+	static parse.grammar.LexicalMatch checkKeyHook(const(char)[] source, size_t offset, void* userData, ref parse.grammar.ContextHookView context) @nogc nothrow {
+		const slots = cast(const(HookSlots)*) userData;
+		const captured = context.peekCapture(context.vmState, slots.keySlot);
+		if (captured.length == 0 || offset + captured.length > source.length) return parse.grammar.LexicalMatch.init;
+		if (source[offset .. offset + captured.length] != captured) return parse.grammar.LexicalMatch.init;
+		return parse.grammar.LexicalMatch(offset + captured.length, parse.grammar.invalidToken, true);
+	}
+
+	static immutable string pegSrc =
+		"@with(enabled)\n" ~
+		"doc <- (bad_branch / good_branch) !.\n" ~
+		"bad_branch <- key ':' '!' check_key\n" ~
+		"good_branch <- key ':' check_key\n" ~
+		"@hook(push_key)\n" ~
+		"key <- [a-z]+\n" ~
+		"@hook(check_key)\n" ~
+		"check_key <- [a-z]+\n";
+
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, pegSrc);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "context-hook grammar loads");
+
+	HookSlots slots;
+	slots.keySlot = parse.grammar.internCaptureSlot(grammar, "hook_key");
+	slots.activeFlag = parse.grammar.internFlag(grammar, "enabled");
+	assert(parse.grammar.registerContextHook(grammar, "push_key", &pushKeyHook, &slots) != parse.grammar.noHook, "push_key registers");
+	assert(parse.grammar.registerContextHook(grammar, "check_key", &checkKeyHook, &slots) != parse.grammar.noHook, "check_key registers");
+
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "context-hook grammar compiles");
+
+	auto parsed = parseDocument(compiled, "hello:hello");
+	scope(exit) free(parsed);
+	assert(parsed.ok, "speculative failed branch rolls back hook capture and second branch succeeds");
+	auto mismatch = parseDocument(compiled, "hello:world");
+	scope(exit) free(mismatch);
+	assert(!mismatch.ok, "mismatched check_key hook rejects input");
+}
+
+@system unittest {
+	// Incremental reparsing reuses untouched `@top` indented siblings, falls back on dedent edits, and guards `"""..."""` raw strings in delimited blocks.
+	static import parse.peg;
+	static immutable string pyPeg =
+		"prog <- func+ !.\n" ~
+		"@top\n" ~
+		"func <- hws <same> 'def' ' ' ident ':\\n' hws body\n" ~
+		"@indent\n" ~
+		"body <- ident '\\n' (hws <same> ident '\\n')*\n" ~
+		"@token\nident <- [a-z]+\n" ~
+		"@skipped\nhws <- [ \\t]*\n";
+	parse.grammar.Grammar pyGrammar;
+	scope(exit) parse.grammar.free(pyGrammar);
+	auto pyLoaded = parse.peg.parsePegInto(pyGrammar, pyPeg);
+	scope(exit) parse.peg.free(pyLoaded);
+	assert(pyLoaded.ok, "incremental indent grammar loads");
+	auto pyCompiled = parse.grammar.compileGrammar(pyGrammar);
+	scope(exit) parse.grammar.free(pyCompiled);
+	assert(pyCompiled.ok, "incremental indent grammar compiles");
+
+	static immutable string pyInitial = "def first:\n  one\n  two\ndef second:\n  three\n";
+	auto pyParsed = parseDocument(pyCompiled, pyInitial);
+	scope(exit) free(pyParsed);
+	assert(pyParsed.ok, "initial indented doc parses");
+	immutable secondFuncBefore = parse.cst.childrenOf(pyParsed.tree.store, pyParsed.tree.root)[1];
+
+	// Balanced edit inside `first`'s indented body reuses `second` without full reparse.
+	immutable balancedPos = fp.string.find(pyInitial, "one", 0);
+	immutable balancedInc = parseIncremental(pyCompiled, pyParsed.tree.store, pyParsed.tree.root, parse.cst.SourceEdit(balancedPos, balancedPos + 3, "updated"));
+	assert(balancedInc.ok, "balanced indent edit reparses cleanly");
+	assert(!balancedInc.stats.fellBackToFull, "balanced indent edit stays incremental");
+	assert(parse.cst.childrenOf(pyParsed.tree.store, pyParsed.tree.root)[1] == secondFuncBefore, "untouched second function retains exact EntityId");
+
+	// Dedenting a line inside `first`'s body violates indent balance and falls back cleanly.
+	const afterBalanced = parse.cst.sourceOf(pyParsed.tree.store, pyParsed.tree.root);
+	immutable twoIndentPos = fp.string.find(afterBalanced, "  two", 0);
+	immutable dedentInc = parseIncremental(pyCompiled, pyParsed.tree.store, pyParsed.tree.root, parse.cst.SourceEdit(twoIndentPos, twoIndentPos + 2, ""));
+	assert(dedentInc.stats.fellBackToFull, "dedent edit inside indented anchor triggers safe full-reparse fallback");
+
+	// Raw string `"""..."""` delimiter guard inside `{ ... }` blocks triggers safe fallback when quote runs change.
+	static immutable string bracePeg =
+		"prog <- (ws block)+ ws !.\n" ~
+		"@braces\n" ~
+		"block <- '{' ws RawString ws '}'\n" ~
+		"@token\n" ~
+		"RawString <- $q=('\"\"\"' '\"'*) (!($q !'\"') ('\"'+ / .))* $q !'\"'\n" ~
+		"@skipped\n" ~
+		"ws <- [ \\t\\r\\n]*\n";
+	parse.grammar.Grammar braceGrammar;
+	scope(exit) parse.grammar.free(braceGrammar);
+	auto braceLoaded = parse.peg.parsePegInto(braceGrammar, bracePeg);
+	scope(exit) parse.peg.free(braceLoaded);
+	assert(braceLoaded.ok, "raw-string brace grammar loads");
+	auto braceCompiled = parse.grammar.compileGrammar(braceGrammar);
+	scope(exit) parse.grammar.free(braceCompiled);
+	assert(braceCompiled.ok, "raw-string brace grammar compiles");
+
+	static immutable string braceInitial = "{ \"\"\"alpha\"\"\" } { \"\"\"beta\"\"\" }";
+	auto braceParsed = parseDocument(braceCompiled, braceInitial);
+	scope(exit) free(braceParsed);
+	assert(braceParsed.ok, "brace raw-string doc parses");
+
+	// Turning the closing `"""` into `""""` unbalances the raw string and forces full fallback.
+	immutable closeQuotePos = fp.string.find(braceInitial, "alpha\"\"\"", 0) + 5;
+	immutable quoteInc = parseIncremental(braceCompiled, braceParsed.tree.store, braceParsed.tree.root, parse.cst.SourceEdit(closeQuotePos, closeQuotePos, "\""));
+	assert(quoteInc.stats.fellBackToFull, "unbalancing a raw string inside a delimited block falls back safely");
+}
+
+@system unittest {
+	// Allocation refusal during context-sensitive parsing (captures, indentation, and fields) cleans up without leaking.
+	static import parse.peg;
+	static immutable string pegSrc =
+		"prog <- item+ !.\n" ~
+		"item <- name:$q=[a-z]+ '=' body:$q '\\n' hws block\n" ~
+		"@indent\n" ~
+		"block <- [a-z]+ '\\n' (hws <same> [a-z]+ '\\n')*\n" ~
+		"@skipped\nhws <- [ \\t]*\n";
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, pegSrc);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "OOM context grammar loads");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "OOM context grammar compiles");
+
+	static immutable string sample = "aa=aa\n  one\n  two\nbb=bb\n  three\n";
+	for (size_t budget = 0; budget < 64; ++budget) {
+		immutable previous = fp.testing.limitAllocations(budget);
+		auto parsed = parseDocument(compiled, sample);
+		fp.testing.restoreAllocator(previous);
+		immutable ok = parsed.ok;
+		free(parsed);
+		if (ok) break;
+	}
 }

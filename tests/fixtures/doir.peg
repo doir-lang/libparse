@@ -26,7 +26,7 @@ FloatConstant <- ('0x' (HexDigit* '.' HexDigit+ / HexDigit+ '.' HexDigit*) HexEx
 HexExponent <- [pP][-+]? [0-9]+
 DecExponent <- [eE] [-+]? [0-9]+
 
-RawString <- '"""' '"'* (!'"""' .)* '"""' '"'* # closed by the same run of quotes that opens it; pe lacks back-references, so tools/doir_grammar.py matches this rule with a regex
+RawString <- $q=('"""' '"'*) (!($q !'"') ('"'+ / .))* $q !'"' # closed by the same run of quotes that opens it, natively via scoped capture + backreference
 StringChar <- (!["\n\r\\] .) / ('\\' ['\"?\\%abfnrtv]) / ('\\' [0-7]+) / ('\\x' HexDigit+) / ('\\u' HexDigit HexDigit HexDigit HexDigit) / ('\\U' HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit HexDigit)
 HexDigit <- [a-fA-F0-9]
 

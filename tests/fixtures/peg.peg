@@ -1,11 +1,23 @@
 # Self-hosted PEG meta-grammar for libparse.
 # Parses standard PEG syntax (including doir.peg and doir_plus.peg), libparse cut/recovery/Pratt/action/@fixit extensions, and itself.
 
-Grammar <- Spacing (FixitDef / RuleDef)+ !.
+Grammar <- Spacing (FixitDef / Directive / RuleDef)+ !.
 
 @top
 @symbol
-RuleDef <- Attribute* Ident Spacing '<-' Spacing Choice ActionBlock? PrattItem*
+RuleDef <- Attribute* Ident RuleParams? Spacing RuleArrow Spacing Choice ActionBlock? PrattItem*
+
+@parens
+RuleParams <- '(' Spacing Ident Spacing (',' Spacing Ident Spacing)* ')'
+
+@token
+@semantic(operator)
+RuleArrow <- '<-' / '/=' / '=/'
+
+Directive <- '@' DirectiveName AttrArgs Spacing
+@token
+@semantic(keyword)
+DirectiveName <- ('indent_policy' / 'default_skip' / 'word') ![A-Za-z0-9_]
 
 @top
 @braces
@@ -21,14 +33,14 @@ FixitValue <- StringLit / AttrValue
 Attribute <- '@' AttrName AttrArgs? Spacing
 @parens
 AttrArgs <- '(' Spacing AttrItem (',' Spacing AttrItem)* ')'
-AttrItem <- AttrKeyValue / AttrValue Spacing
-AttrKeyValue <- AttrKey Spacing ':' Spacing AttrValue Spacing
+AttrItem <- AttrKeyValue / StringLit Spacing / AttrValue Spacing
+AttrKeyValue <- AttrKey Spacing ':' Spacing (StringLit / AttrValue) Spacing
 
 PrattItem <- PrattTier / PrattArm
 PrattTier <- '--' '-'* Spacing (TierName Spacing ':' Spacing)?
-PrattArm <- Attribute* '|' Spacing Fixity Spacing Ident Spacing '<-' Spacing Choice ActionBlock?
+PrattArm <- Attribute* '|' Spacing Fixity Spacing Ident Spacing RuleArrow Spacing Choice ActionBlock?
 
-@trivia
+@skipped
 Spacing <- ([ \t\r\n] / '#' (![\r\n] .)*)*
 
 @braces
@@ -36,7 +48,7 @@ ActionBlock <- '{' ActionBody '}' Spacing
 ActionBody <- (ActionNested / ActionComment / ActionString / ![{}] .)*
 @braces
 ActionNested <- '{' ActionBody '}'
-@trivia
+@skipped
 @semantic(comment)
 ActionComment <- '//' (![\r\n] .)* / '/*' (!'*/' .)* '*/'
 @token
@@ -45,29 +57,37 @@ ActionString <- '"' ('\\' . / !'"' .)* '"' / '\'' ('\\' . / !['\r\n] .) '\''
 
 Choice <- Sequence ('/' Spacing Sequence)*
 Sequence <- (!RuleHeader Prefix)*
-RuleHeader <- '@' / '--' / '|' / Ident Spacing '<-'
+RuleHeader <- '@' / '--' / '|' / Ident RuleParams? Spacing RuleArrow
 
-Prefix <- AndPred / NotPred / CutExpr / Postfix
+Prefix <- AndPred / NotPred / CutExpr / CaptureExpr / FieldExpr / Postfix
 AndPred <- '&' Spacing Prefix
 NotPred <- '!' Spacing Prefix
-CutExpr <- '^' LabelName? Spacing
+CutExpr <- '^' (LabelName '(' Spacing StringLit Spacing ')' / StringLit / LabelName)? Spacing
+CaptureExpr <- '$' Ident Spacing '=' !'/' Spacing Prefix
+FieldExpr <- Ident ':' !':' Spacing Prefix
 
 Postfix <- Primary PostfixOp*
-PostfixOp <- StarOp / PlusOp / OptOp / RecoverOp
+PostfixOp <- StarOp / PlusOp / OptOp / RepeatOp / RecoverOp
 StarOp <- '*' Spacing
 PlusOp <- '+' Spacing
 OptOp <- '?' Spacing
+RepeatOp <- '{' RepeatNum Spacing (',' Spacing RepeatNum? Spacing)? '}' Spacing
 RecoverOp <- '~' LabelName? RecoverBody? Spacing
 @parens
 RecoverBody <- '(' Spacing Choice ')' Spacing
 
-Primary <- Group / AnyDot / StringTerm / ClassTerm / UnicodeTerm / RuleRef
+Primary <- Group / AnyDot / BackrefTerm / BuiltinExpr / KeywordTerm / StringTerm / ClassTerm / UnicodeTerm / TemplateCall / RuleRef
 @parens
 Group <- '(' Spacing Choice ')' Spacing
 AnyDot <- '.' Spacing
-StringTerm <- StringLit Spacing
+BackrefTerm <- ('i$' / '$') Ident Spacing
+BuiltinExpr <- '<' Spacing BuiltinName (Spacing '(' Spacing BuiltinArgList Spacing ')')? Spacing '>' Spacing
+BuiltinArgList <- Choice (',' Spacing Choice)*
+KeywordTerm <- KeywordLit Spacing
+StringTerm <- StringLit CaseFlag? Spacing
 ClassTerm <- CharClass Spacing
 UnicodeTerm <- UnicodeClass Spacing
+TemplateCall <- Ident '(' Spacing Choice (',' Spacing Choice)* ')' Spacing
 RuleRef <- Ident Spacing
 
 @token
@@ -84,21 +104,33 @@ FixitKey <- [A-Za-z_][A-Za-z0-9_]*
 AttrKey <- [A-Za-z_][A-Za-z0-9_]*
 @token
 @semantic(identifier)
-AttrValue <- [A-Za-z_][A-Za-z0-9_.]*
+AttrValue <- [A-Za-z0-9_][A-Za-z0-9_.]*
 @token
 @semantic(identifier)
 TierName <- [A-Za-z_][A-Za-z0-9_]*
 @token
 @semantic(keyword)
-Fixity <- ('postfix' / 'prefix' / 'nonassoc' / 'right' / 'left') ![A-Za-z0-9_]
+Fixity <- ('ternary' / 'postfix' / 'prefix' / 'nonassoc' / 'right' / 'left') ![A-Za-z0-9_]
 @token
 LabelName <- [A-Za-z_][A-Za-z0-9_]*
+@token
+@semantic(number)
+RepeatNum <- [0-9]+
+@token
+@semantic(keyword)
+BuiltinName <- [A-Za-z_][A-Za-z0-9_]*
+@token
+@semantic(keyword)
+KeywordLit <- '`' ('\\' . / !'`' .)+ '`'
+@token
+@semantic(keyword)
+CaseFlag <- 'i' ![A-Za-z0-9_]
 @token
 @semantic(string)
 StringLit <- '\'' ('\\' . / !'\'' .)* '\'' / '"' ('\\' . / !'"' .)* '"'
 @token
 @semantic(string)
-CharClass <- '[' '^'? ('\\' . / !']' .)* ']'
+CharClass <- '[' '^'? ('\\' . / !(']' / [ \t]* '--') .)* ([ \t]* '--' [ \t]* (CharClass / ('\\' . / !']' .)+))? ']'
 @token
 @semantic(string)
 UnicodeClass <- '\\' [pP] '{' [A-Za-z0-9_ -]+ '}'

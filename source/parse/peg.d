@@ -1,5 +1,5 @@
 /// Self-hosted PEG grammar loader built directly on `libparse`: parses `.peg` text into an ECRS CST using `parse.vm` and lowers the ECRS CST into a `parse.grammar.Grammar`.
-/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@trivia`, `@token`, `@inline`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`, `@pratt`, `@extend(...)`), inline Pratt precedence tiers and arms, declarative `@fixit` blocks, and trailing verbatim inline `{ ... }` action blocks.
+/// Supports standard PEG syntax, Unicode character classes, grammar extension merging, cut (`^` / `^label`), recovery (`~label(...)`), rule annotations (`@skipped`, `@token`, `@inline`, `@symbol`, `@fold`, `@top`, `@braces`, `@parens`, `@brackets`, `@semantic(kind)`, `@action(name)`, `@pratt`, `@extend(...)`), inline Pratt precedence tiers and arms, declarative `@fixit` blocks, and trailing verbatim inline `{ ... }` action blocks.
 module parse.peg;
 
 static import ecrs.context;
@@ -211,11 +211,24 @@ PegLoadResult lowerPegCst(ref parse.grammar.Grammar grammar, ref const parse.gra
 		setLoadError(result, 0, "empty PEG CST root");
 		return result;
 	}
-	LowerContext lower = LowerContext(&grammar, &metaGrammar, &store, root, resolveMetaIds(metaGrammar), false);
+	LowerContext lower;
+	lower.target = &grammar;
+	lower.meta = &metaGrammar;
+	lower.store = &store;
+	lower.root = root;
+	lower.defaultSkipRule = grammar.defaultSkipRule;
+	lower.ids = resolveMetaIds(metaGrammar);
+	scope(exit) fp.dynarray.free(lower.templates);
+
+	size_t directivesLoaded = 0;
+	if (!prescanPegTopLevel(lower, directivesLoaded, result)) return result;
+
 	const kids = parse.cst.childrenOf(store, root);
 	foreach (child; kids) {
 		immutable node = parse.cst.syntaxNodeOf(store, child);
 		if (node.ruleId == lower.ids.ruleDef) {
+			if (lower.ids.ruleParams != parse.grammar.invalidRule && findChildByRule(store, child, lower.ids.ruleParams) != ecrs.registry.invalidEntity)
+				continue;
 			if (!lowerRuleDef(lower, child, result)) return result;
 			result.rulesLoaded += 1;
 		} else if (lower.ids.fixitDef != parse.grammar.invalidRule && node.ruleId == lower.ids.fixitDef) {
@@ -223,7 +236,7 @@ PegLoadResult lowerPegCst(ref parse.grammar.Grammar grammar, ref const parse.gra
 			result.fixitsLoaded += 1;
 		}
 	}
-	if (result.rulesLoaded == 0 && result.fixitsLoaded == 0) {
+	if (result.rulesLoaded == 0 && result.fixitsLoaded == 0 && directivesLoaded == 0) {
 		setLoadError(result, 0, "PEG source defines no rules or fix-its");
 		return result;
 	}
@@ -239,6 +252,10 @@ PegLoadResult lowerPegCst(ref parse.grammar.Grammar grammar, ref const parse.gra
 private struct MetaRuleIds {
 	parse.grammar.RuleId grammar = parse.grammar.invalidRule;
 	parse.grammar.RuleId ruleDef = parse.grammar.invalidRule;
+	parse.grammar.RuleId ruleParams = parse.grammar.invalidRule;
+	parse.grammar.RuleId ruleArrow = parse.grammar.invalidRule;
+	parse.grammar.RuleId directive = parse.grammar.invalidRule;
+	parse.grammar.RuleId directiveName = parse.grammar.invalidRule;
 	parse.grammar.RuleId fixitDef = parse.grammar.invalidRule;
 	parse.grammar.RuleId fixitHeader = parse.grammar.invalidRule;
 	parse.grammar.RuleId fixitField = parse.grammar.invalidRule;
@@ -266,19 +283,27 @@ private struct MetaRuleIds {
 	parse.grammar.RuleId andPred = parse.grammar.invalidRule;
 	parse.grammar.RuleId notPred = parse.grammar.invalidRule;
 	parse.grammar.RuleId cutExpr = parse.grammar.invalidRule;
+	parse.grammar.RuleId captureExpr = parse.grammar.invalidRule;
+	parse.grammar.RuleId fieldExpr = parse.grammar.invalidRule;
 	parse.grammar.RuleId postfix = parse.grammar.invalidRule;
 	parse.grammar.RuleId postfixOp = parse.grammar.invalidRule;
 	parse.grammar.RuleId starOp = parse.grammar.invalidRule;
 	parse.grammar.RuleId plusOp = parse.grammar.invalidRule;
 	parse.grammar.RuleId optOp = parse.grammar.invalidRule;
+	parse.grammar.RuleId repeatOp = parse.grammar.invalidRule;
 	parse.grammar.RuleId recoverOp = parse.grammar.invalidRule;
 	parse.grammar.RuleId recoverBody = parse.grammar.invalidRule;
 	parse.grammar.RuleId primary = parse.grammar.invalidRule;
 	parse.grammar.RuleId group = parse.grammar.invalidRule;
 	parse.grammar.RuleId anyDot = parse.grammar.invalidRule;
+	parse.grammar.RuleId backrefTerm = parse.grammar.invalidRule;
+	parse.grammar.RuleId builtinExpr = parse.grammar.invalidRule;
+	parse.grammar.RuleId builtinArgList = parse.grammar.invalidRule;
+	parse.grammar.RuleId keywordTerm = parse.grammar.invalidRule;
 	parse.grammar.RuleId stringTerm = parse.grammar.invalidRule;
 	parse.grammar.RuleId classTerm = parse.grammar.invalidRule;
 	parse.grammar.RuleId unicodeTerm = parse.grammar.invalidRule;
+	parse.grammar.RuleId templateCall = parse.grammar.invalidRule;
 	parse.grammar.RuleId ruleRef = parse.grammar.invalidRule;
 	parse.grammar.RuleId ident = parse.grammar.invalidRule;
 	parse.grammar.RuleId attrName = parse.grammar.invalidRule;
@@ -287,10 +312,52 @@ private struct MetaRuleIds {
 	parse.grammar.RuleId tierName = parse.grammar.invalidRule;
 	parse.grammar.RuleId fixity = parse.grammar.invalidRule;
 	parse.grammar.RuleId labelName = parse.grammar.invalidRule;
+	parse.grammar.RuleId repeatNum = parse.grammar.invalidRule;
+	parse.grammar.RuleId builtinName = parse.grammar.invalidRule;
+	parse.grammar.RuleId keywordLit = parse.grammar.invalidRule;
+	parse.grammar.RuleId caseFlag = parse.grammar.invalidRule;
 	parse.grammar.RuleId stringLit = parse.grammar.invalidRule;
 	parse.grammar.RuleId charClass = parse.grammar.invalidRule;
 	parse.grammar.RuleId unicodeClass = parse.grammar.invalidRule;
 	parse.grammar.RuleId spacing = parse.grammar.invalidRule;
+}
+
+private void allocateMetaExtraRuleIds(ref parse.grammar.Grammar meta, ref MetaRuleIds ids) {
+	ids.ruleParams = parse.grammar.addRule(meta, "RuleParams");
+	ids.ruleArrow = parse.grammar.addRule(meta, "RuleArrow");
+	ids.directive = parse.grammar.addRule(meta, "Directive");
+	ids.directiveName = parse.grammar.addRule(meta, "DirectiveName");
+	ids.captureExpr = parse.grammar.addRule(meta, "CaptureExpr");
+	ids.fieldExpr = parse.grammar.addRule(meta, "FieldExpr");
+	ids.repeatOp = parse.grammar.addRule(meta, "RepeatOp");
+	ids.backrefTerm = parse.grammar.addRule(meta, "BackrefTerm");
+	ids.builtinExpr = parse.grammar.addRule(meta, "BuiltinExpr");
+	ids.builtinArgList = parse.grammar.addRule(meta, "BuiltinArgList");
+	ids.keywordTerm = parse.grammar.addRule(meta, "KeywordTerm");
+	ids.templateCall = parse.grammar.addRule(meta, "TemplateCall");
+	ids.repeatNum = parse.grammar.addRule(meta, "RepeatNum");
+	ids.builtinName = parse.grammar.addRule(meta, "BuiltinName");
+	ids.keywordLit = parse.grammar.addRule(meta, "KeywordLit");
+	ids.caseFlag = parse.grammar.addRule(meta, "CaseFlag");
+}
+
+private void resolveMetaExtraIds(ref const parse.grammar.CompiledGrammar meta, ref MetaRuleIds ids) {
+	ids.ruleParams = parse.grammar.findCompiledRule(meta, "RuleParams");
+	ids.ruleArrow = parse.grammar.findCompiledRule(meta, "RuleArrow");
+	ids.directive = parse.grammar.findCompiledRule(meta, "Directive");
+	ids.directiveName = parse.grammar.findCompiledRule(meta, "DirectiveName");
+	ids.captureExpr = parse.grammar.findCompiledRule(meta, "CaptureExpr");
+	ids.fieldExpr = parse.grammar.findCompiledRule(meta, "FieldExpr");
+	ids.repeatOp = parse.grammar.findCompiledRule(meta, "RepeatOp");
+	ids.backrefTerm = parse.grammar.findCompiledRule(meta, "BackrefTerm");
+	ids.builtinExpr = parse.grammar.findCompiledRule(meta, "BuiltinExpr");
+	ids.builtinArgList = parse.grammar.findCompiledRule(meta, "BuiltinArgList");
+	ids.keywordTerm = parse.grammar.findCompiledRule(meta, "KeywordTerm");
+	ids.templateCall = parse.grammar.findCompiledRule(meta, "TemplateCall");
+	ids.repeatNum = parse.grammar.findCompiledRule(meta, "RepeatNum");
+	ids.builtinName = parse.grammar.findCompiledRule(meta, "BuiltinName");
+	ids.keywordLit = parse.grammar.findCompiledRule(meta, "KeywordLit");
+	ids.caseFlag = parse.grammar.findCompiledRule(meta, "CaseFlag");
 }
 
 private MetaRuleIds allocateMetaRuleIds(ref parse.grammar.Grammar meta) {
@@ -349,6 +416,7 @@ private MetaRuleIds allocateMetaRuleIds(ref parse.grammar.Grammar meta) {
 	ids.charClass = parse.grammar.addRule(meta, "CharClass");
 	ids.unicodeClass = parse.grammar.addRule(meta, "UnicodeClass");
 	ids.spacing = parse.grammar.addRule(meta, "Spacing");
+	allocateMetaExtraRuleIds(meta, ids);
 	return ids;
 }
 
@@ -408,6 +476,7 @@ private MetaRuleIds resolveMetaIds(ref const parse.grammar.CompiledGrammar meta)
 	ids.charClass = parse.grammar.findCompiledRule(meta, "CharClass");
 	ids.unicodeClass = parse.grammar.findCompiledRule(meta, "UnicodeClass");
 	ids.spacing = parse.grammar.findCompiledRule(meta, "Spacing");
+	resolveMetaExtraIds(meta, ids);
 	return ids;
 }
 
@@ -437,25 +506,64 @@ private parse.grammar.ExprId buildQuotedBody(ref parse.grammar.Grammar meta, con
 	return seqOf(meta, [openQuote, inner, closeQuote]);
 }
 
+private bool defineMetaExtraLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId identExpr, parse.grammar.ExprId notIdentContinue) {
+	static immutable uint[2][1] digits = [['0', '9']];
+	immutable repeatNumExpr = parse.grammar.exprOneOrMore(meta, parse.grammar.exprCharClass(meta, digits[]));
+	immutable kwEscape = seqOf(meta, [parse.grammar.exprLiteral(meta, "\\"), parse.grammar.exprAnyChar(meta)]);
+	immutable kwPlain = seqOf(meta, [parse.grammar.exprNot(meta, parse.grammar.exprLiteral(meta, "`")), parse.grammar.exprAnyChar(meta)]);
+	immutable kwLitExpr = seqOf(meta, [
+		parse.grammar.exprLiteral(meta, "`"),
+		parse.grammar.exprOneOrMore(meta, choiceOf(meta, [kwEscape, kwPlain])),
+		parse.grammar.exprLiteral(meta, "`"),
+	]);
+	immutable caseFlagExpr = seqOf(meta, [parse.grammar.exprLiteral(meta, "i"), notIdentContinue]);
+	immutable arrowExpr = choiceOf(meta, [
+		parse.grammar.exprLiteral(meta, "<-"),
+		parse.grammar.exprLiteral(meta, "/="),
+		parse.grammar.exprLiteral(meta, "=/"),
+	]);
+	immutable dirWord = choiceOf(meta, [
+		parse.grammar.exprLiteral(meta, "indent_policy"),
+		parse.grammar.exprLiteral(meta, "default_skip"),
+		parse.grammar.exprLiteral(meta, "word"),
+	]);
+	immutable dirNameExpr = seqOf(meta, [dirWord, notIdentContinue]);
+	if (repeatNumExpr == parse.grammar.invalidExpr || kwLitExpr == parse.grammar.invalidExpr || caseFlagExpr == parse.grammar.invalidExpr || arrowExpr == parse.grammar.invalidExpr || dirNameExpr == parse.grammar.invalidExpr)
+		return false;
+	parse.grammar.setRuleBody(meta, ids.repeatNum, repeatNumExpr);
+	parse.grammar.setRuleBody(meta, ids.builtinName, identExpr);
+	parse.grammar.setRuleBody(meta, ids.keywordLit, kwLitExpr);
+	parse.grammar.setRuleBody(meta, ids.caseFlag, caseFlagExpr);
+	parse.grammar.setRuleBody(meta, ids.ruleArrow, arrowExpr);
+	parse.grammar.setRuleBody(meta, ids.directiveName, dirNameExpr);
+	return true;
+}
+
 private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds ids) {
 	static immutable uint[2][3] identStart = [['A', 'Z'], ['_', '_'], ['a', 'z']];
 	static immutable uint[2][4] identContinue = [['0', '9'], ['A', 'Z'], ['_', '_'], ['a', 'z']];
 	static immutable uint[2][5] attrValueContinue = [['.', '.'], ['0', '9'], ['A', 'Z'], ['_', '_'], ['a', 'z']];
 	static immutable uint[2][4] wsChars = [['\t', '\t'], ['\n', '\n'], ['\r', '\r'], [' ', ' ']];
+	static immutable uint[2][2] hsChars = [['\t', '\t'], [' ', ' ']];
 	static immutable uint[2][2] eolChars = [['\n', '\n'], ['\r', '\r']];
 
 	immutable identExpr = seqOf(meta, [parse.grammar.exprCharClass(meta, identStart[]), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprCharClass(meta, identContinue[]))]);
-	immutable attrValueExpr = seqOf(meta, [parse.grammar.exprCharClass(meta, identStart[]), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprCharClass(meta, attrValueContinue[]))]);
-	immutable singleQuoted = buildQuotedBody(meta, "'");
-	immutable doubleQuoted = buildQuotedBody(meta, "\"");
-	immutable stringExpr = choiceOf(meta, [singleQuoted, doubleQuoted]);
+	immutable attrValueExpr = seqOf(meta, [parse.grammar.exprCharClass(meta, identContinue[]), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprCharClass(meta, attrValueContinue[]))]);
+	immutable notIdentContinue = parse.grammar.exprNot(meta, parse.grammar.exprCharClass(meta, identContinue[]));
+	immutable stringExpr = choiceOf(meta, [buildQuotedBody(meta, "'"), buildQuotedBody(meta, "\"")]);
 
+	immutable hsStar = parse.grammar.exprZeroOrMore(meta, parse.grammar.exprCharClass(meta, hsChars[]));
 	immutable classEscape = seqOf(meta, [parse.grammar.exprLiteral(meta, "\\"), parse.grammar.exprAnyChar(meta)]);
-	immutable classPlain = seqOf(meta, [parse.grammar.exprNot(meta, parse.grammar.exprLiteral(meta, "]")), parse.grammar.exprAnyChar(meta)]);
+	immutable subSep = seqOf(meta, [hsStar, parse.grammar.exprLiteral(meta, "--")]);
+	immutable classPlain = seqOf(meta, [parse.grammar.exprNot(meta, choiceOf(meta, [parse.grammar.exprLiteral(meta, "]"), subSep])), parse.grammar.exprAnyChar(meta)]);
+	immutable rhsPlain = seqOf(meta, [parse.grammar.exprNot(meta, parse.grammar.exprLiteral(meta, "]")), parse.grammar.exprAnyChar(meta)]);
+	immutable rhsItems = parse.grammar.exprOneOrMore(meta, choiceOf(meta, [classEscape, rhsPlain]));
+	immutable classSub = seqOf(meta, [hsStar, parse.grammar.exprLiteral(meta, "--"), hsStar, choiceOf(meta, [parse.grammar.exprRuleRef(meta, ids.charClass), rhsItems])]);
 	immutable classExpr = seqOf(meta, [
 		parse.grammar.exprLiteral(meta, "["),
 		parse.grammar.exprOptional(meta, parse.grammar.exprLiteral(meta, "^")),
 		parse.grammar.exprZeroOrMore(meta, choiceOf(meta, [classEscape, classPlain])),
+		parse.grammar.exprOptional(meta, classSub),
 		parse.grammar.exprLiteral(meta, "]"),
 	]);
 
@@ -463,7 +571,7 @@ private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds 
 	immutable comment = seqOf(meta, [parse.grammar.exprLiteral(meta, "#"), parse.grammar.exprZeroOrMore(meta, commentChar)]);
 	immutable spacingExpr = parse.grammar.exprZeroOrMore(meta, choiceOf(meta, [parse.grammar.exprCharClass(meta, wsChars[]), comment]));
 
-	if (identExpr == parse.grammar.invalidExpr || attrValueExpr == parse.grammar.invalidExpr || stringExpr == parse.grammar.invalidExpr || classExpr == parse.grammar.invalidExpr || spacingExpr == parse.grammar.invalidExpr)
+	if (identExpr == parse.grammar.invalidExpr || attrValueExpr == parse.grammar.invalidExpr || notIdentContinue == parse.grammar.invalidExpr || stringExpr == parse.grammar.invalidExpr || classExpr == parse.grammar.invalidExpr || spacingExpr == parse.grammar.invalidExpr)
 		return false;
 	parse.grammar.setRuleBody(meta, ids.ident, identExpr);
 	parse.grammar.setRuleBody(meta, ids.attrName, identExpr);
@@ -473,13 +581,14 @@ private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds 
 	parse.grammar.setRuleBody(meta, ids.tierName, identExpr);
 	parse.grammar.setRuleBody(meta, ids.labelName, identExpr);
 	immutable fixityWord = choiceOf(meta, [
+		parse.grammar.exprLiteral(meta, "ternary"),
 		parse.grammar.exprLiteral(meta, "postfix"),
 		parse.grammar.exprLiteral(meta, "prefix"),
 		parse.grammar.exprLiteral(meta, "nonassoc"),
 		parse.grammar.exprLiteral(meta, "right"),
 		parse.grammar.exprLiteral(meta, "left"),
 	]);
-	immutable fixityExpr = seqOf(meta, [fixityWord, parse.grammar.exprNot(meta, parse.grammar.exprCharClass(meta, identContinue[]))]);
+	immutable fixityExpr = seqOf(meta, [fixityWord, notIdentContinue]);
 	if (fixityExpr == parse.grammar.invalidExpr) return false;
 	parse.grammar.setRuleBody(meta, ids.fixity, fixityExpr);
 	static immutable uint[2][2] unicodeKind = [['P', 'P'], ['p', 'p']];
@@ -496,7 +605,7 @@ private bool defineMetaLexicalRules(ref parse.grammar.Grammar meta, MetaRuleIds 
 	parse.grammar.setRuleBody(meta, ids.charClass, classExpr);
 	parse.grammar.setRuleBody(meta, ids.unicodeClass, unicodeExpr);
 	parse.grammar.setRuleBody(meta, ids.spacing, spacingExpr);
-	return true;
+	return defineMetaExtraLexicalRules(meta, ids, identExpr, notIdentContinue);
 }
 
 private bool setRuleSeq(size_t count)(ref parse.grammar.Grammar meta, parse.grammar.RuleId ruleId, parse.grammar.ExprId[count] items) {
@@ -517,9 +626,22 @@ private bool defineMetaSyntaxRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 	immutable ws = parse.grammar.exprRuleRef(meta, ids.spacing);
 	immutable eof = parse.grammar.exprNot(meta, parse.grammar.exprAnyChar(meta));
 
-	immutable topItem = choiceOf(meta, [parse.grammar.exprRuleRef(meta, ids.fixitDef), parse.grammar.exprRuleRef(meta, ids.ruleDef)]);
+	immutable topItem = choiceOf(meta, [parse.grammar.exprRuleRef(meta, ids.fixitDef), parse.grammar.exprRuleRef(meta, ids.directive), parse.grammar.exprRuleRef(meta, ids.ruleDef)]);
 	if (!setRuleSeq(meta, ids.grammar, [ws, parse.grammar.exprOneOrMore(meta, topItem), eof])) return false;
-	if (!setRuleSeq(meta, ids.ruleDef, [parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.attribute)), parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "<-"), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.actionBlock)), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.prattItem))])) return false;
+	if (!setRuleSeq(meta, ids.ruleDef, [
+		parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.attribute)),
+		parse.grammar.exprRuleRef(meta, ids.ident),
+		parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.ruleParams)),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.ruleArrow),
+		ws,
+		parse.grammar.exprRuleRef(meta, ids.choice),
+		parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.actionBlock)),
+		parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.prattItem)),
+	])) return false;
+	immutable paramTail = seqOf(meta, [parse.grammar.exprLiteral(meta, ","), ws, parse.grammar.exprRuleRef(meta, ids.ident), ws]);
+	if (!setRuleSeq(meta, ids.ruleParams, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprZeroOrMore(meta, paramTail), parse.grammar.exprLiteral(meta, ")")])) return false;
+	if (!setRuleSeq(meta, ids.directive, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprRuleRef(meta, ids.directiveName), parse.grammar.exprRuleRef(meta, ids.attrArgs), ws])) return false;
 	if (!defineMetaFixitRules(meta, ids, ws)) return false;
 	if (!setRuleSeq(meta, ids.attribute, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprRuleRef(meta, ids.attrName), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.attrArgs)), ws])) return false;
 	if (!defineMetaPrattRules(meta, ids, ws)) return false;
@@ -533,7 +655,7 @@ private bool defineMetaSyntaxRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 	if (seqBody == parse.grammar.invalidExpr) return false;
 	parse.grammar.setRuleBody(meta, ids.sequence, seqBody);
 
-	immutable headerRule = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "<-")]);
+	immutable headerRule = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.ident), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.ruleParams)), ws, parse.grammar.exprRuleRef(meta, ids.ruleArrow)]);
 	if (!setRuleChoice(meta, ids.ruleHeader, [parse.grammar.exprLiteral(meta, "@"), parse.grammar.exprLiteral(meta, "--"), parse.grammar.exprLiteral(meta, "|"), headerRule])) return false;
 
 	return defineMetaExpressionRules(meta, ids, ws);
@@ -611,9 +733,11 @@ private bool defineMetaFixitRules(ref parse.grammar.Grammar meta, MetaRuleIds id
 private bool defineMetaPrattRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
 	immutable argTail = seqOf(meta, [parse.grammar.exprLiteral(meta, ","), ws, parse.grammar.exprRuleRef(meta, ids.attrItem)]);
 	if (!setRuleSeq(meta, ids.attrArgs, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.attrItem), parse.grammar.exprZeroOrMore(meta, argTail), parse.grammar.exprLiteral(meta, ")")])) return false;
+	immutable strArg = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.stringLit), ws]);
 	immutable plainArg = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.attrValue), ws]);
-	if (!setRuleChoice(meta, ids.attrItem, [parse.grammar.exprRuleRef(meta, ids.attrKeyValue), plainArg])) return false;
-	if (!setRuleSeq(meta, ids.attrKeyValue, [parse.grammar.exprRuleRef(meta, ids.attrKey), ws, parse.grammar.exprLiteral(meta, ":"), ws, parse.grammar.exprRuleRef(meta, ids.attrValue), ws])) return false;
+	if (!setRuleChoice(meta, ids.attrItem, [parse.grammar.exprRuleRef(meta, ids.attrKeyValue), strArg, plainArg])) return false;
+	immutable attrValChoice = choiceOf(meta, [parse.grammar.exprRuleRef(meta, ids.stringLit), parse.grammar.exprRuleRef(meta, ids.attrValue)]);
+	if (!setRuleSeq(meta, ids.attrKeyValue, [parse.grammar.exprRuleRef(meta, ids.attrKey), ws, parse.grammar.exprLiteral(meta, ":"), ws, attrValChoice, ws])) return false;
 
 	if (!setRuleChoice(meta, ids.prattItem, [parse.grammar.exprRuleRef(meta, ids.prattTier), parse.grammar.exprRuleRef(meta, ids.prattArm)])) return false;
 	immutable tierLabel = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.tierName), ws, parse.grammar.exprLiteral(meta, ":"), ws]);
@@ -626,34 +750,76 @@ private bool defineMetaPrattRules(ref parse.grammar.Grammar meta, MetaRuleIds id
 		ws,
 		parse.grammar.exprRuleRef(meta, ids.ident),
 		ws,
-		parse.grammar.exprLiteral(meta, "<-"),
+		parse.grammar.exprRuleRef(meta, ids.ruleArrow),
 		ws,
 		parse.grammar.exprRuleRef(meta, ids.choice),
 		parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.actionBlock)),
 	]);
 }
 
+private bool defineMetaPrimaryRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
+	if (!setRuleChoice(meta, ids.primary, [
+		parse.grammar.exprRuleRef(meta, ids.group),
+		parse.grammar.exprRuleRef(meta, ids.anyDot),
+		parse.grammar.exprRuleRef(meta, ids.backrefTerm),
+		parse.grammar.exprRuleRef(meta, ids.builtinExpr),
+		parse.grammar.exprRuleRef(meta, ids.keywordTerm),
+		parse.grammar.exprRuleRef(meta, ids.stringTerm),
+		parse.grammar.exprRuleRef(meta, ids.classTerm),
+		parse.grammar.exprRuleRef(meta, ids.unicodeTerm),
+		parse.grammar.exprRuleRef(meta, ids.templateCall),
+		parse.grammar.exprRuleRef(meta, ids.ruleRef),
+	])) return false;
+	if (!setRuleSeq(meta, ids.group, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprLiteral(meta, ")"), ws])) return false;
+	if (!setRuleSeq(meta, ids.anyDot, [parse.grammar.exprLiteral(meta, "."), ws])) return false;
+	immutable backrefPrefix = choiceOf(meta, [parse.grammar.exprLiteral(meta, "i$"), parse.grammar.exprLiteral(meta, "$")]);
+	if (!setRuleSeq(meta, ids.backrefTerm, [backrefPrefix, parse.grammar.exprRuleRef(meta, ids.ident), ws])) return false;
+	immutable builtinArgs = seqOf(meta, [ws, parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.builtinArgList), ws, parse.grammar.exprLiteral(meta, ")")]);
+	if (!setRuleSeq(meta, ids.builtinExpr, [parse.grammar.exprLiteral(meta, "<"), ws, parse.grammar.exprRuleRef(meta, ids.builtinName), parse.grammar.exprOptional(meta, builtinArgs), ws, parse.grammar.exprLiteral(meta, ">"), ws])) return false;
+	immutable bArgTail = seqOf(meta, [parse.grammar.exprLiteral(meta, ","), ws, parse.grammar.exprRuleRef(meta, ids.choice)]);
+	if (!setRuleSeq(meta, ids.builtinArgList, [parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprZeroOrMore(meta, bArgTail)])) return false;
+	if (!setRuleSeq(meta, ids.keywordTerm, [parse.grammar.exprRuleRef(meta, ids.keywordLit), ws])) return false;
+	if (!setRuleSeq(meta, ids.stringTerm, [parse.grammar.exprRuleRef(meta, ids.stringLit), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.caseFlag)), ws])) return false;
+	if (!setRuleSeq(meta, ids.classTerm, [parse.grammar.exprRuleRef(meta, ids.charClass), ws])) return false;
+	if (!setRuleSeq(meta, ids.unicodeTerm, [parse.grammar.exprRuleRef(meta, ids.unicodeClass), ws])) return false;
+	immutable callArgTail = seqOf(meta, [parse.grammar.exprLiteral(meta, ","), ws, parse.grammar.exprRuleRef(meta, ids.choice)]);
+	if (!setRuleSeq(meta, ids.templateCall, [parse.grammar.exprRuleRef(meta, ids.ident), parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprZeroOrMore(meta, callArgTail), parse.grammar.exprLiteral(meta, ")"), ws])) return false;
+	return setRuleSeq(meta, ids.ruleRef, [parse.grammar.exprRuleRef(meta, ids.ident), ws]);
+}
+
 private bool defineMetaExpressionRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
-	if (!setRuleChoice(meta, ids.prefix, [parse.grammar.exprRuleRef(meta, ids.andPred), parse.grammar.exprRuleRef(meta, ids.notPred), parse.grammar.exprRuleRef(meta, ids.cutExpr), parse.grammar.exprRuleRef(meta, ids.postfix)])) return false;
+	if (!setRuleChoice(meta, ids.prefix, [
+		parse.grammar.exprRuleRef(meta, ids.andPred),
+		parse.grammar.exprRuleRef(meta, ids.notPred),
+		parse.grammar.exprRuleRef(meta, ids.cutExpr),
+		parse.grammar.exprRuleRef(meta, ids.captureExpr),
+		parse.grammar.exprRuleRef(meta, ids.fieldExpr),
+		parse.grammar.exprRuleRef(meta, ids.postfix),
+	])) return false;
 	if (!setRuleSeq(meta, ids.andPred, [parse.grammar.exprLiteral(meta, "&"), ws, parse.grammar.exprRuleRef(meta, ids.prefix)])) return false;
 	if (!setRuleSeq(meta, ids.notPred, [parse.grammar.exprLiteral(meta, "!"), ws, parse.grammar.exprRuleRef(meta, ids.prefix)])) return false;
-	if (!setRuleSeq(meta, ids.cutExpr, [parse.grammar.exprLiteral(meta, "^"), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.labelName)), ws])) return false;
+	immutable labeledMsg = seqOf(meta, [parse.grammar.exprRuleRef(meta, ids.labelName), parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.stringLit), ws, parse.grammar.exprLiteral(meta, ")")]);
+	immutable cutPayload = choiceOf(meta, [labeledMsg, parse.grammar.exprRuleRef(meta, ids.stringLit), parse.grammar.exprRuleRef(meta, ids.labelName)]);
+	if (!setRuleSeq(meta, ids.cutExpr, [parse.grammar.exprLiteral(meta, "^"), parse.grammar.exprOptional(meta, cutPayload), ws])) return false;
+	if (!setRuleSeq(meta, ids.captureExpr, [parse.grammar.exprLiteral(meta, "$"), parse.grammar.exprRuleRef(meta, ids.ident), ws, parse.grammar.exprLiteral(meta, "="), parse.grammar.exprNot(meta, parse.grammar.exprLiteral(meta, "/")), ws, parse.grammar.exprRuleRef(meta, ids.prefix)])) return false;
+	if (!setRuleSeq(meta, ids.fieldExpr, [parse.grammar.exprRuleRef(meta, ids.ident), parse.grammar.exprLiteral(meta, ":"), parse.grammar.exprNot(meta, parse.grammar.exprLiteral(meta, ":")), ws, parse.grammar.exprRuleRef(meta, ids.prefix)])) return false;
 
 	if (!setRuleSeq(meta, ids.postfix, [parse.grammar.exprRuleRef(meta, ids.primary), parse.grammar.exprZeroOrMore(meta, parse.grammar.exprRuleRef(meta, ids.postfixOp))])) return false;
-	if (!setRuleChoice(meta, ids.postfixOp, [parse.grammar.exprRuleRef(meta, ids.starOp), parse.grammar.exprRuleRef(meta, ids.plusOp), parse.grammar.exprRuleRef(meta, ids.optOp), parse.grammar.exprRuleRef(meta, ids.recoverOp)])) return false;
+	if (!setRuleChoice(meta, ids.postfixOp, [
+		parse.grammar.exprRuleRef(meta, ids.starOp),
+		parse.grammar.exprRuleRef(meta, ids.plusOp),
+		parse.grammar.exprRuleRef(meta, ids.optOp),
+		parse.grammar.exprRuleRef(meta, ids.repeatOp),
+		parse.grammar.exprRuleRef(meta, ids.recoverOp),
+	])) return false;
 	if (!setRuleSeq(meta, ids.starOp, [parse.grammar.exprLiteral(meta, "*"), ws])) return false;
 	if (!setRuleSeq(meta, ids.plusOp, [parse.grammar.exprLiteral(meta, "+"), ws])) return false;
 	if (!setRuleSeq(meta, ids.optOp, [parse.grammar.exprLiteral(meta, "?"), ws])) return false;
+	immutable repeatRange = seqOf(meta, [parse.grammar.exprLiteral(meta, ","), ws, parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.repeatNum)), ws]);
+	if (!setRuleSeq(meta, ids.repeatOp, [parse.grammar.exprLiteral(meta, "{"), parse.grammar.exprRuleRef(meta, ids.repeatNum), ws, parse.grammar.exprOptional(meta, repeatRange), parse.grammar.exprLiteral(meta, "}"), ws])) return false;
 	if (!setRuleSeq(meta, ids.recoverOp, [parse.grammar.exprLiteral(meta, "~"), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.labelName)), parse.grammar.exprOptional(meta, parse.grammar.exprRuleRef(meta, ids.recoverBody)), ws])) return false;
 	if (!setRuleSeq(meta, ids.recoverBody, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprLiteral(meta, ")"), ws])) return false;
-
-	if (!setRuleChoice(meta, ids.primary, [parse.grammar.exprRuleRef(meta, ids.group), parse.grammar.exprRuleRef(meta, ids.anyDot), parse.grammar.exprRuleRef(meta, ids.stringTerm), parse.grammar.exprRuleRef(meta, ids.classTerm), parse.grammar.exprRuleRef(meta, ids.unicodeTerm), parse.grammar.exprRuleRef(meta, ids.ruleRef)])) return false;
-	if (!setRuleSeq(meta, ids.group, [parse.grammar.exprLiteral(meta, "("), ws, parse.grammar.exprRuleRef(meta, ids.choice), parse.grammar.exprLiteral(meta, ")"), ws])) return false;
-	if (!setRuleSeq(meta, ids.anyDot, [parse.grammar.exprLiteral(meta, "."), ws])) return false;
-	if (!setRuleSeq(meta, ids.stringTerm, [parse.grammar.exprRuleRef(meta, ids.stringLit), ws])) return false;
-	if (!setRuleSeq(meta, ids.classTerm, [parse.grammar.exprRuleRef(meta, ids.charClass), ws])) return false;
-	if (!setRuleSeq(meta, ids.unicodeTerm, [parse.grammar.exprRuleRef(meta, ids.unicodeClass), ws])) return false;
-	return setRuleSeq(meta, ids.ruleRef, [parse.grammar.exprRuleRef(meta, ids.ident), ws]);
+	return defineMetaPrimaryRules(meta, ids, ws);
 }
 
 private bool defineMetaActionRules(ref parse.grammar.Grammar meta, MetaRuleIds ids, parse.grammar.ExprId ws) {
@@ -693,6 +859,19 @@ private bool defineMetaActionRules(ref parse.grammar.Grammar meta, MetaRuleIds i
 private void configureMetaAnnotations(ref parse.grammar.Grammar meta, MetaRuleIds ids) {
 	parse.grammar.setRuleTopLevel(meta, ids.ruleDef, parse.grammar.TopLevelPolicy.topLevelItem);
 	parse.grammar.setRuleRole(meta, ids.ruleDef, parse.grammar.RuleRole.symbol);
+	parse.grammar.setRuleDelimiter(meta, ids.ruleParams, parse.grammar.DelimiterKind.parens);
+	parse.grammar.setRuleRole(meta, ids.ruleArrow, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.ruleArrow, parse.grammar.SemanticKind.operator_);
+	parse.grammar.setRuleRole(meta, ids.directiveName, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.directiveName, parse.grammar.SemanticKind.keyword);
+	parse.grammar.setRuleRole(meta, ids.repeatNum, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.repeatNum, parse.grammar.SemanticKind.number);
+	parse.grammar.setRuleRole(meta, ids.builtinName, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.builtinName, parse.grammar.SemanticKind.keyword);
+	parse.grammar.setRuleRole(meta, ids.keywordLit, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.keywordLit, parse.grammar.SemanticKind.keyword);
+	parse.grammar.setRuleRole(meta, ids.caseFlag, parse.grammar.RuleRole.token);
+	parse.grammar.setRuleSemantic(meta, ids.caseFlag, parse.grammar.SemanticKind.keyword);
 	parse.grammar.setRuleTopLevel(meta, ids.fixitDef, parse.grammar.TopLevelPolicy.topLevelItem);
 	parse.grammar.setRuleDelimiter(meta, ids.fixitDef, parse.grammar.DelimiterKind.braces);
 	parse.grammar.setRuleDelimiter(meta, ids.fixitHeader, parse.grammar.DelimiterKind.parens);
@@ -733,13 +912,37 @@ private void configureMetaAnnotations(ref parse.grammar.Grammar meta, MetaRuleId
 
 // --- helpers: lowering ECRS CST -> Grammar IR --------------------------------
 
+private enum size_t maxTemplateParams = 8;
+private enum size_t maxTemplateDepth = 16;
+
+private struct TemplateDef {
+	const(char)[] name = null;
+	const(char)[][maxTemplateParams] parameters;
+	size_t paramCount = 0;
+	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
+	const(char)[] skipRuleName = null;
+	bool useDefaultSkip = false;
+	bool disableSkip = false;
+}
+
+private struct ParamBinding {
+	const(char)[] name = null;
+	parse.grammar.ExprId exprId = parse.grammar.invalidExpr;
+}
+
 private struct LowerContext {
-	parse.grammar.Grammar* target;
-	const(parse.grammar.CompiledGrammar)* meta;
-	const(ecrs.context.Context)* store;
-	ecrs.registry.EntityId root;
+	parse.grammar.Grammar* target = null;
+	const(parse.grammar.CompiledGrammar)* meta = null;
+	const(ecrs.context.Context)* store = null;
+	ecrs.registry.EntityId root = ecrs.registry.invalidEntity;
 	MetaRuleIds ids;
-	bool failed;
+	fp.dynarray.DynamicArray!TemplateDef templates;
+	const(ParamBinding)[] paramBindings = null;
+	size_t templateDepth = 0;
+	parse.grammar.RuleId defaultSkipRule = parse.grammar.invalidRule;
+	parse.grammar.RuleId activeSkipRule = parse.grammar.invalidRule;
+	parse.grammar.ExprId superExpr = parse.grammar.invalidExpr;
+	bool failed = false;
 }
 
 private struct RuleAttributes {
@@ -747,6 +950,11 @@ private struct RuleAttributes {
 	const(char)[] prattTriviaRuleName = null;
 	const(char)[] extendTargetRule = null;
 	const(char)[] extendAnchorName = null;
+	const(char)[] expectRaw = null;
+	const(char)[] hookName = null;
+	const(char)[] skipRuleName = null;
+	const(char)[] flagName = null;
+	size_t expectOffset = 0;
 	parse.grammar.RuleRole role = parse.grammar.RuleRole.syntax;
 	parse.grammar.SemanticKind semanticKind = parse.grammar.SemanticKind.none;
 	parse.grammar.DelimiterKind delimiter = parse.grammar.DelimiterKind.none;
@@ -754,6 +962,8 @@ private struct RuleAttributes {
 	parse.grammar.PrattTriviaMode prattTriviaMode = parse.grammar.PrattTriviaMode.useGrammarTrivia;
 	parse.grammar.OperatorKind extendFixity = parse.grammar.OperatorKind.infixLeft;
 	parse.grammar.PrattAnchorKind extendAnchor = parse.grammar.PrattAnchorKind.top;
+	parse.grammar.LayoutScopeKind layoutScope = parse.grammar.LayoutScopeKind.none;
+	parse.grammar.FlagScopeMode flagScopeMode = parse.grammar.FlagScopeMode.none;
 	bool hasRole = false;
 	bool hasSemantic = false;
 	bool hasDelimiter = false;
@@ -761,11 +971,18 @@ private struct RuleAttributes {
 	bool hasAction = false;
 	bool hasPratt = false;
 	bool hasExtend = false;
+	bool hasExpect = false;
+	bool hasHook = false;
+	bool hasSkip = false;
+	bool skipNone = false;
+	bool hasKeyword = false;
 }
 
 private struct AttrArgument {
 	const(char)[] key = null;
 	const(char)[] value = null;
+	size_t offset = 0;
+	bool isString = false;
 }
 
 private void setLoadError(ref PegLoadResult result, size_t offset, const(char)[] message) {
@@ -827,7 +1044,7 @@ private ParsedValue!(parse.grammar.SemanticKind) parseSemanticKindName(const(cha
 }
 
 private bool applyZeroArgAttribute(const(char)[] tag, ref RuleAttributes attributes) {
-	if (tag == "trivia") {
+	if (tag == "skipped") {
 		attributes.role = parse.grammar.RuleRole.trivia;
 		attributes.hasRole = true;
 	} else if (tag == "token") {
@@ -854,6 +1071,12 @@ private bool applyZeroArgAttribute(const(char)[] tag, ref RuleAttributes attribu
 	} else if (tag == "brackets") {
 		attributes.delimiter = parse.grammar.DelimiterKind.brackets;
 		attributes.hasDelimiter = true;
+	} else if (tag == "keyword") {
+		attributes.hasKeyword = true;
+	} else if (tag == "align") {
+		attributes.layoutScope = parse.grammar.LayoutScopeKind.align_;
+	} else if (tag == "indent") {
+		attributes.layoutScope = parse.grammar.LayoutScopeKind.indent;
 	} else {
 		return false;
 	}
@@ -866,6 +1089,7 @@ private ParsedValue!(parse.grammar.OperatorKind) parseFixityName(const(char)[] v
 	if (value == "left") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.infixLeft, true);
 	if (value == "right") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.infixRight, true);
 	if (value == "nonassoc") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.infixNonAssoc, true);
+	if (value == "ternary") return ParsedValue!(parse.grammar.OperatorKind)(parse.grammar.OperatorKind.ternary, true);
 	return ParsedValue!(parse.grammar.OperatorKind).init;
 }
 
@@ -886,9 +1110,27 @@ private CollectedAttrArgs collectAttrArgs(ref LowerContext lower, ecrs.registry.
 		immutable pairNode = findChildByRule(*lower.store, child, lower.ids.attrKeyValue);
 		if (pairNode != ecrs.registry.invalidEntity) {
 			item.key = directToken(lower, pairNode, lower.ids.attrKey).text;
-			item.value = directToken(lower, pairNode, lower.ids.attrValue).text;
+			const strTok = directToken(lower, pairNode, lower.ids.stringLit);
+			if (strTok.text.length > 0) {
+				item.value = strTok.text;
+				item.offset = strTok.startByte;
+				item.isString = true;
+			} else {
+				const valTok = directToken(lower, pairNode, lower.ids.attrValue);
+				item.value = valTok.text;
+				item.offset = valTok.startByte;
+			}
 		} else {
-			item.value = directToken(lower, child, lower.ids.attrValue).text;
+			const strTok = directToken(lower, child, lower.ids.stringLit);
+			if (strTok.text.length > 0) {
+				item.value = strTok.text;
+				item.offset = strTok.startByte;
+				item.isString = true;
+			} else {
+				const valTok = directToken(lower, child, lower.ids.attrValue);
+				item.value = valTok.text;
+				item.offset = valTok.startByte;
+			}
 		}
 		collected.items[collected.count++] = item;
 	}
@@ -947,6 +1189,54 @@ private bool applyExtendAttribute(ref LowerContext lower, size_t offset, const(A
 	return true;
 }
 
+private bool applyExtraAttribute(ref LowerContext lower, const(char)[] tag, size_t offset, const(AttrArgument)[] arguments, ref RuleAttributes attributes, ref PegLoadResult result) {
+	if (tag == "expect") {
+		if (arguments.length != 1 || arguments[0].key.length > 0 || !arguments[0].isString) {
+			failLower(lower, result, offset, "expected quoted string in `@expect(\"...\")`");
+			return false;
+		}
+		attributes.expectRaw = arguments[0].value;
+		attributes.expectOffset = arguments[0].offset;
+		attributes.hasExpect = true;
+		return true;
+	}
+	if (tag == "hook") {
+		if (arguments.length != 1 || arguments[0].key.length > 0 || arguments[0].isString || arguments[0].value.length == 0) {
+			failLower(lower, result, offset, "expected `@hook(name)` identifier argument");
+			return false;
+		}
+		attributes.hookName = arguments[0].value;
+		attributes.hasHook = true;
+		return true;
+	}
+	if (tag == "skip") {
+		if (arguments.length == 0) {
+			attributes.hasSkip = true;
+			attributes.skipNone = false;
+			attributes.skipRuleName = null;
+			return true;
+		}
+		if (arguments.length != 1 || arguments[0].key.length > 0 || arguments[0].isString || arguments[0].value.length == 0) {
+			failLower(lower, result, offset, "expected `@skip`, `@skip(rule)`, or `@skip(none)`");
+			return false;
+		}
+		attributes.hasSkip = true;
+		attributes.skipNone = arguments[0].value == "none";
+		attributes.skipRuleName = attributes.skipNone ? null : arguments[0].value;
+		return true;
+	}
+	if (tag == "with" || tag == "without") {
+		if (arguments.length != 1 || arguments[0].key.length > 0 || arguments[0].isString || arguments[0].value.length == 0) {
+			failLower(lower, result, offset, "expected flag name in `@with(flag)` / `@without(flag)`");
+			return false;
+		}
+		attributes.flagName = arguments[0].value;
+		attributes.flagScopeMode = tag == "with" ? parse.grammar.FlagScopeMode.enable : parse.grammar.FlagScopeMode.disable;
+		return true;
+	}
+	return false;
+}
+
 private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrEntity, ref RuleAttributes attributes, ref PegLoadResult result) @trusted {
 	const(char)[] tag = directToken(lower, attrEntity, lower.ids.attrName).text;
 	CollectedAttrArgs collected;
@@ -964,7 +1254,7 @@ private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrE
 	}
 	const arguments = collected.items[0 .. collected.count];
 	if (tag == "semantic") {
-		if (arguments.length != 1 || arguments[0].key.length > 0) {
+		if (arguments.length != 1 || arguments[0].key.length > 0 || arguments[0].isString) {
 			failLower(lower, result, offset, "expected valid `@semantic(kind)` annotation argument");
 			return false;
 		}
@@ -978,7 +1268,7 @@ private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrE
 		return true;
 	}
 	if (tag == "action") {
-		if (arguments.length != 1 || arguments[0].key.length > 0 || arguments[0].value.length == 0) {
+		if (arguments.length != 1 || arguments[0].key.length > 0 || arguments[0].isString || arguments[0].value.length == 0) {
 			failLower(lower, result, offset, "expected `@action(name)` annotation argument");
 			return false;
 		}
@@ -988,6 +1278,8 @@ private bool applyAttribute(ref LowerContext lower, ecrs.registry.EntityId attrE
 	}
 	if (tag == "pratt") return applyPrattAttribute(lower, offset, arguments, attributes, result);
 	if (tag == "extend") return applyExtendAttribute(lower, offset, arguments, attributes, result);
+	if (tag == "expect" || tag == "hook" || tag == "skip" || tag == "with" || tag == "without")
+		return applyExtraAttribute(lower, tag, offset, arguments, attributes, result);
 	if (tag == "fixit") {
 		failLower(lower, result, offset, "`@fixit` requires a `{ ... }` body and stands alone rather than annotating a rule");
 		return false;
@@ -1010,8 +1302,35 @@ private bool applyRuleMetadata(ref LowerContext lower, parse.grammar.RuleId rule
 			parse.grammar.setTriviaRule(*lower.target, ruleId);
 	}
 	if (attributes.hasSemantic) parse.grammar.setRuleSemantic(*lower.target, ruleId, attributes.semanticKind);
+	else if (attributes.hasKeyword) parse.grammar.setRuleSemantic(*lower.target, ruleId, parse.grammar.SemanticKind.keyword);
 	if (attributes.hasDelimiter) parse.grammar.setRuleDelimiter(*lower.target, ruleId, attributes.delimiter);
 	if (attributes.hasTopLevel) parse.grammar.setRuleTopLevel(*lower.target, ruleId, attributes.topLevel);
+	if (attributes.layoutScope != parse.grammar.LayoutScopeKind.none)
+		parse.grammar.setRuleLayoutScope(*lower.target, ruleId, attributes.layoutScope);
+	if (attributes.flagScopeMode != parse.grammar.FlagScopeMode.none) {
+		immutable flagId = parse.grammar.internFlag(*lower.target, attributes.flagName);
+		if (flagId == parse.grammar.invalidFlag) {
+			failLower(lower, result, parse.cst.spanOf(*lower.store, entity).startByte, "allocation refused while interning mode flag");
+			return false;
+		}
+		parse.grammar.setRuleFlagScope(*lower.target, ruleId, flagId, attributes.flagScopeMode);
+	}
+	if (attributes.hasExpect) {
+		fp.string.String decodedExpect;
+		scope(exit) fp.string.free(decodedExpect);
+		if (!decodeStringLiteral(lower, attributes.expectRaw, attributes.expectOffset, decodedExpect, result))
+			return false;
+		if (!parse.grammar.setRuleExpect(*lower.target, ruleId, fp.string.slice(decodedExpect))) {
+			failLower(lower, result, attributes.expectOffset, "allocation refused while storing `@expect` label");
+			return false;
+		}
+	}
+	if (attributes.hasHook) {
+		if (!parse.grammar.setRuleHookName(*lower.target, ruleId, attributes.hookName)) {
+			failLower(lower, result, parse.cst.spanOf(*lower.store, entity).startByte, "allocation refused while storing `@hook` name");
+			return false;
+		}
+	}
 	if (actionBlockEntity != ecrs.registry.invalidEntity) {
 		immutable bodyNode = findChildByRule(*lower.store, actionBlockEntity, lower.ids.actionBody);
 		const actionText = bodyNode != ecrs.registry.invalidEntity ? parse.cst.textOf(*lower.store, lower.root, bodyNode) : "";
@@ -1099,6 +1418,14 @@ private bool lowerPrattArm(ref LowerContext lower, parse.grammar.RuleId ownerRul
 		return false;
 	}
 	if (!applyRuleMetadata(lower, armRuleId, armAttrs, armEntity, actionBlockEntity, result)) return false;
+	const arrowText = lower.ids.ruleArrow != parse.grammar.invalidRule ? directToken(lower, armEntity, lower.ids.ruleArrow).text : "<-";
+	if (arrowText != "<-") {
+		failLower(lower, result, offset, "Pratt operator arms must use `<-`");
+		return false;
+	}
+	immutable savedSkip = lower.activeSkipRule;
+	scope(exit) lower.activeSkipRule = savedSkip;
+	if (!resolveAndActivateSkip(lower, armAttrs, offset, result)) return false;
 	immutable opExpr = lowerChoice(lower, choiceEntity, result, 0);
 	if (lower.failed || opExpr == parse.grammar.invalidExpr) return false;
 	parse.grammar.setRuleBody(*lower.target, armRuleId, opExpr);
@@ -1344,9 +1671,295 @@ private bool lowerFixitDef(ref LowerContext lower, ecrs.registry.EntityId entity
 	return true;
 }
 
+private ParsedValue!size_t parseDecimalUint(const(char)[] text) {
+	if (text.length == 0) return ParsedValue!size_t.init;
+	size_t value = 0;
+	foreach (character; text) {
+		if (character < '0' || character > '9') return ParsedValue!size_t.init;
+		if (value > (size_t.max - 9) / 10) return ParsedValue!size_t.init;
+		value = value * 10 + cast(size_t)(character - '0');
+	}
+	return ParsedValue!size_t(value, true);
+}
+
+private bool lowerIndentPolicyDirective(ref LowerContext lower, size_t offset, const(AttrArgument)[] arguments, ref PegLoadResult result) {
+	if (arguments.length == 0) {
+		failLower(lower, result, offset, "expected `tabs:` or `width:` arguments in `@indent_policy(...)`");
+		return false;
+	}
+	auto policy = lower.target.indentPolicy;
+	foreach (argument; arguments) {
+		if (argument.isString || argument.key.length == 0) {
+			failLower(lower, result, offset, "expected `key: value` arguments in `@indent_policy(...)`");
+			return false;
+		}
+		if (argument.key == "tabs") {
+			if (argument.value == "spaces") policy.tabs = parse.grammar.TabPolicy.spaces;
+			else if (argument.value == "tabstop") policy.tabs = parse.grammar.TabPolicy.tabstop;
+			else if (argument.value == "reject") policy.tabs = parse.grammar.TabPolicy.reject;
+			else {
+				failLower(lower, result, offset, "expected `spaces`, `tabstop`, or `reject` for `@indent_policy(tabs: ...)`");
+				return false;
+			}
+		} else if (argument.key == "width") {
+			immutable parsed = parseDecimalUint(argument.value);
+			if (!parsed.ok || parsed.value == 0 || parsed.value > 32) {
+				failLower(lower, result, offset, "expected tab width between 1 and 32 in `@indent_policy(width: ...)`");
+				return false;
+			}
+			policy.tabWidth = cast(ubyte) parsed.value;
+		} else {
+			failLower(lower, result, offset, "unknown key in `@indent_policy(...)` (expected `tabs` or `width`)");
+			return false;
+		}
+	}
+	parse.grammar.setIndentPolicy(*lower.target, policy);
+	return true;
+}
+
+private bool lowerDirective(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
+	const name = directToken(lower, entity, lower.ids.directiveName).text;
+	immutable offset = parse.cst.spanOf(*lower.store, entity).startByte;
+	immutable argsEntity = findChildByRule(*lower.store, entity, lower.ids.attrArgs);
+	if (name.length == 0 || argsEntity == ecrs.registry.invalidEntity) {
+		failLower(lower, result, offset, "malformed top-level directive");
+		return false;
+	}
+	const collected = collectAttrArgs(lower, argsEntity);
+	if (!collected.ok) {
+		failLower(lower, result, offset, "too many arguments in top-level directive");
+		return false;
+	}
+	const arguments = collected.items[0 .. collected.count];
+	if (name == "indent_policy") return lowerIndentPolicyDirective(lower, offset, arguments, result);
+	if (arguments.length != 1 || arguments[0].key.length > 0 || arguments[0].isString || arguments[0].value.length == 0) {
+		failLower(lower, result, offset, "expected single rule name argument in top-level directive");
+		return false;
+	}
+	if (name == "word") {
+		immutable ruleId = parse.grammar.addRule(*lower.target, arguments[0].value);
+		if (ruleId == parse.grammar.invalidRule) {
+			failLower(lower, result, offset, "allocation refused while registering `@word` rule");
+			return false;
+		}
+		parse.grammar.setWordContinueRule(*lower.target, ruleId);
+		return true;
+	}
+	if (name == "default_skip") {
+		if (arguments[0].value == "none") {
+			lower.defaultSkipRule = parse.grammar.invalidRule;
+			lower.target.defaultSkipRule = parse.grammar.invalidRule;
+			return true;
+		}
+		immutable ruleId = parse.grammar.addRule(*lower.target, arguments[0].value);
+		if (ruleId == parse.grammar.invalidRule) {
+			failLower(lower, result, offset, "allocation refused while registering `@default_skip` rule");
+			return false;
+		}
+		lower.defaultSkipRule = ruleId;
+		lower.target.defaultSkipRule = ruleId;
+		return true;
+	}
+	failLower(lower, result, offset, "unknown top-level directive");
+	return false;
+}
+
+private bool registerTemplateDef(ref LowerContext lower, ecrs.registry.EntityId entity, ecrs.registry.EntityId paramsEntity, ref PegLoadResult result) @trusted {
+	TemplateDef tmpl;
+	immutable offset = parse.cst.spanOf(*lower.store, entity).startByte;
+	tmpl.name = directToken(lower, entity, lower.ids.ident).text;
+	RuleAttributes attributes;
+	foreach (child; parse.cst.childrenOf(*lower.store, entity)) {
+		immutable childRule = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
+		if (childRule == lower.ids.attribute) {
+			if (!applyAttribute(lower, child, attributes, result)) return false;
+		} else if (childRule == lower.ids.choice) {
+			tmpl.choiceEntity = child;
+		}
+	}
+	const arrowText = lower.ids.ruleArrow != parse.grammar.invalidRule ? directToken(lower, entity, lower.ids.ruleArrow).text : "<-";
+	if (arrowText != "<-") {
+		failLower(lower, result, offset, "parameterized template rules must use `<-`");
+		return false;
+	}
+	if (tmpl.name.length == 0 || tmpl.choiceEntity == ecrs.registry.invalidEntity) {
+		failLower(lower, result, offset, "malformed parameterized template rule");
+		return false;
+	}
+	for (size_t occ = 0; ; ++occ) {
+		immutable tokIdx = parse.cst.findDirectTokenByRule(*lower.store, lower.root, paramsEntity, lower.ids.ident, occ);
+		if (tokIdx == fp.pointer.notFound) break;
+		if (tmpl.paramCount >= maxTemplateParams) {
+			failLower(lower, result, offset, "template rule exceeds maximum parameter count");
+			return false;
+		}
+		immutable entry = parse.cst.documentTokensOf(*lower.store, lower.root)[tokIdx];
+		tmpl.parameters[tmpl.paramCount++] = parse.cst.tokenTextOf(*lower.store, lower.root, entry);
+	}
+	if (tmpl.paramCount == 0) {
+		failLower(lower, result, offset, "template rule requires at least one parameter");
+		return false;
+	}
+	if (attributes.hasSkip) {
+		tmpl.disableSkip = attributes.skipNone;
+		tmpl.skipRuleName = attributes.skipRuleName;
+		tmpl.useDefaultSkip = !attributes.skipNone && attributes.skipRuleName.length == 0;
+	}
+	foreach (i; 0 .. fp.dynarray.size(lower.templates)) {
+		if (lower.templates[i].name == tmpl.name) {
+			lower.templates[i] = tmpl;
+			return true;
+		}
+	}
+	if (!fp.dynarray.pushBack(lower.templates, tmpl)) {
+		failLower(lower, result, offset, "allocation refused while storing template rule");
+		return false;
+	}
+	return true;
+}
+
+private bool prescanPegTopLevel(ref LowerContext lower, ref size_t directivesLoaded, ref PegLoadResult result) @trusted {
+	foreach (child; parse.cst.childrenOf(*lower.store, lower.root)) {
+		immutable ruleId = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
+		if (lower.ids.directive != parse.grammar.invalidRule && ruleId == lower.ids.directive) {
+			if (!lowerDirective(lower, child, result)) return false;
+			++directivesLoaded;
+			continue;
+		}
+		if (ruleId != lower.ids.ruleDef) continue;
+		immutable paramsEntity = lower.ids.ruleParams != parse.grammar.invalidRule
+			? findChildByRule(*lower.store, child, lower.ids.ruleParams) : ecrs.registry.invalidEntity;
+		if (paramsEntity != ecrs.registry.invalidEntity) {
+			if (!registerTemplateDef(lower, child, paramsEntity, result)) return false;
+			continue;
+		}
+		if (lower.target.triviaRule == parse.grammar.invalidRule) {
+			foreach (attributeEntity; parse.cst.childrenOf(*lower.store, child)) {
+				if (parse.cst.syntaxNodeOf(*lower.store, attributeEntity).ruleId == lower.ids.attribute && directToken(lower, attributeEntity, lower.ids.attrName).text == "skipped") {
+					const name = directToken(lower, child, lower.ids.ident).text;
+					if (name.length > 0) {
+						immutable triviaId = parse.grammar.addRule(*lower.target, name);
+						if (triviaId != parse.grammar.invalidRule)
+							parse.grammar.setTriviaRule(*lower.target, triviaId);
+					}
+					break;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+private bool resolveAndActivateSkip(ref LowerContext lower, ref const RuleAttributes attributes, size_t offset, ref PegLoadResult result) @trusted {
+	if (attributes.hasSkip) {
+		if (attributes.skipNone) {
+			lower.activeSkipRule = parse.grammar.invalidRule;
+			return true;
+		}
+		if (attributes.skipRuleName.length == 0) {
+			immutable resolved = lower.defaultSkipRule != parse.grammar.invalidRule ? lower.defaultSkipRule : lower.target.triviaRule;
+			if (resolved == parse.grammar.invalidRule) {
+				failLower(lower, result, offset, "`@skip` requires an active `@skipped` or `@default_skip` rule");
+				return false;
+			}
+			lower.activeSkipRule = resolved;
+			return true;
+		}
+		immutable skipId = parse.grammar.addRule(*lower.target, attributes.skipRuleName);
+		if (skipId == parse.grammar.invalidRule) {
+			failLower(lower, result, offset, "allocation refused while resolving `@skip` rule");
+			return false;
+		}
+		lower.activeSkipRule = skipId;
+		return true;
+	}
+	if (lower.defaultSkipRule != parse.grammar.invalidRule && attributes.role != parse.grammar.RuleRole.token && attributes.role != parse.grammar.RuleRole.trivia)
+		lower.activeSkipRule = lower.defaultSkipRule;
+	else
+		lower.activeSkipRule = parse.grammar.invalidRule;
+	return true;
+}
+
+private parse.grammar.ExprId buildWordBoundaryNot(ref LowerContext lower, size_t offset, ref PegLoadResult result) @trusted {
+	parse.grammar.ExprId contExpr = parse.grammar.invalidExpr;
+	if (lower.target.wordContinueRule != parse.grammar.invalidRule) {
+		contExpr = parse.grammar.exprRuleRef(*lower.target, lower.target.wordContinueRule);
+	} else {
+		static immutable uint[2][4] defaultWord = [['0', '9'], ['A', 'Z'], ['_', '_'], ['a', 'z']];
+		contExpr = parse.grammar.exprCharClass(*lower.target, defaultWord[]);
+	}
+	if (contExpr == parse.grammar.invalidExpr) {
+		failLower(lower, result, offset, "allocation refused");
+		return parse.grammar.invalidExpr;
+	}
+	immutable boundary = parse.grammar.exprNot(*lower.target, contExpr);
+	if (boundary == parse.grammar.invalidExpr) failLower(lower, result, offset, "allocation refused");
+	return boundary;
+}
+
+private bool registerKeywordLiterals(ref LowerContext lower, parse.grammar.ExprId exprId, size_t offset, ref PegLoadResult result) @trusted {
+	const node = lower.target.expressions[exprId];
+	if (node.kind == parse.grammar.ExprKind.literal) {
+		const text = fp.string.slice(lower.target.literals[node.first]);
+		if (!parse.grammar.addReservedKeyword(*lower.target, text)) {
+			failLower(lower, result, offset, "allocation refused while registering reserved keyword");
+			return false;
+		}
+		return true;
+	}
+	if (node.kind == parse.grammar.ExprKind.choice) {
+		foreach (i; 0 .. node.second) {
+			const alt = lower.target.expressions[lower.target.children[node.first + i]];
+			if (alt.kind == parse.grammar.ExprKind.literal) {
+				const text = fp.string.slice(lower.target.literals[alt.first]);
+				if (!parse.grammar.addReservedKeyword(*lower.target, text)) {
+					failLower(lower, result, offset, "allocation refused while registering reserved keyword");
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+private bool finalizeRuleBody(ref LowerContext lower, parse.grammar.RuleId ruleId, const(char)[] ruleName, ref const RuleAttributes attributes, const(char)[] arrowText, ecrs.registry.EntityId entity, parse.grammar.ExprId prevBody, parse.grammar.ExprId bodyExpr, size_t offset, ref PegLoadResult result) @trusted {
+	if (attributes.hasKeyword) {
+		if (!registerKeywordLiterals(lower, bodyExpr, offset, result)) return false;
+		immutable boundary = buildWordBoundaryNot(lower, offset, result);
+		if (boundary == parse.grammar.invalidExpr) return false;
+		immutable parse.grammar.ExprId[2] kwSeq = [bodyExpr, boundary];
+		bodyExpr = parse.grammar.exprSequence(*lower.target, kwSeq[]);
+		if (bodyExpr == parse.grammar.invalidExpr) {
+			failLower(lower, result, offset, "allocation refused");
+			return false;
+		}
+	}
+	if (attributes.hasPratt)
+		return lowerPrattRule(lower, ruleId, ruleName, attributes, entity, bodyExpr, result);
+	if ((arrowText == "/=" || arrowText == "=/") && prevBody != parse.grammar.invalidExpr) {
+		immutable parse.grammar.ExprId[2] pair = arrowText == "/=" ? [prevBody, bodyExpr] : [bodyExpr, prevBody];
+		bodyExpr = parse.grammar.exprChoice(*lower.target, pair[]);
+		if (bodyExpr == parse.grammar.invalidExpr) {
+			failLower(lower, result, offset, "allocation refused");
+			return false;
+		}
+	}
+	parse.grammar.setRuleBody(*lower.target, ruleId, bodyExpr);
+	if (attributes.hasExtend) {
+		immutable targetRule = parse.grammar.addRule(*lower.target, attributes.extendTargetRule);
+		if (targetRule == parse.grammar.invalidRule) {
+			failLower(lower, result, offset, "allocation refused while resolving `@extend` target rule");
+			return false;
+		}
+		return registerPrattOpFromExpr(lower, targetRule, ruleId, bodyExpr, attributes.extendFixity, attributes.extendAnchor, uint.max, attributes.extendAnchorName, offset, result);
+	}
+	return true;
+}
+
 private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
 	RuleAttributes attributes;
 	const(char)[] ruleName = directToken(lower, entity, lower.ids.ident).text;
+	const(char)[] arrowText = lower.ids.ruleArrow != parse.grammar.invalidRule ? directToken(lower, entity, lower.ids.ruleArrow).text : "<-";
 	ecrs.registry.EntityId choiceEntity = ecrs.registry.invalidEntity;
 	ecrs.registry.EntityId actionBlockEntity = ecrs.registry.invalidEntity;
 	bool hasPrattItems = false;
@@ -1384,21 +1997,19 @@ private bool lowerRuleDef(ref LowerContext lower, ecrs.registry.EntityId entity,
 		parse.grammar.setStartRule(*lower.target, ruleId);
 	if (!applyRuleMetadata(lower, ruleId, attributes, entity, actionBlockEntity, result)) return false;
 
+	immutable prevBody = lower.target.rules[ruleId].bodyExpr;
+	immutable savedSkip = lower.activeSkipRule;
+	immutable savedSuper = lower.superExpr;
+	scope(exit) {
+		lower.activeSkipRule = savedSkip;
+		lower.superExpr = savedSuper;
+	}
+	lower.superExpr = prevBody;
+	if (!resolveAndActivateSkip(lower, attributes, offset, result)) return false;
+
 	immutable bodyExpr = lowerChoice(lower, choiceEntity, result, 0);
 	if (lower.failed || bodyExpr == parse.grammar.invalidExpr) return false;
-	if (attributes.hasPratt)
-		return lowerPrattRule(lower, ruleId, ruleName, attributes, entity, bodyExpr, result);
-
-	parse.grammar.setRuleBody(*lower.target, ruleId, bodyExpr);
-	if (attributes.hasExtend) {
-		immutable targetRule = parse.grammar.addRule(*lower.target, attributes.extendTargetRule);
-		if (targetRule == parse.grammar.invalidRule) {
-			failLower(lower, result, offset, "allocation refused while resolving `@extend` target rule");
-			return false;
-		}
-		return registerPrattOpFromExpr(lower, targetRule, ruleId, bodyExpr, attributes.extendFixity, attributes.extendAnchor, uint.max, attributes.extendAnchorName, offset, result);
-	}
-	return true;
+	return finalizeRuleBody(lower, ruleId, ruleName, attributes, arrowText, entity, prevBody, bodyExpr, offset, result);
 }
 
 // bounded: depth is capped at `maxPegDepth`
@@ -1428,6 +2039,22 @@ private parse.grammar.ExprId lowerChoice(ref LowerContext lower, ecrs.registry.E
 	return created;
 }
 
+private bool isSkipSuppressorAfter(ref const parse.grammar.Grammar grammar, parse.grammar.ExprId exprId) @trusted {
+	immutable kind = grammar.expressions[exprId].kind;
+	return kind == parse.grammar.ExprKind.layoutOp || kind == parse.grammar.ExprKind.andPredicate || kind == parse.grammar.ExprKind.notPredicate;
+}
+
+private bool isSkipSuppressorBefore(ref const parse.grammar.Grammar grammar, parse.grammar.ExprId exprId) @trusted {
+	immutable kind = grammar.expressions[exprId].kind;
+	return kind == parse.grammar.ExprKind.cut || kind == parse.grammar.ExprKind.failMessage;
+}
+
+private parse.grammar.ExprId makeActiveSkipExpr(ref LowerContext lower, ref PegLoadResult result) @trusted {
+	immutable skipRef = parse.grammar.exprRuleRef(*lower.target, lower.activeSkipRule);
+	if (skipRef == parse.grammar.invalidExpr) failLower(lower, result, 0, "allocation refused");
+	return skipRef;
+}
+
 // bounded: depth is capped at `maxPegDepth`
 private parse.grammar.ExprId lowerSequence(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result, size_t depth) @trusted {
 	fp.dynarray.DynamicArray!(parse.grammar.ExprId) items;
@@ -1436,6 +2063,17 @@ private parse.grammar.ExprId lowerSequence(ref LowerContext lower, ecrs.registry
 		if (parse.cst.syntaxNodeOf(*lower.store, child).ruleId != lower.ids.prefix) continue;
 		immutable item = lowerPrefix(lower, child, result, depth + 1);
 		if (lower.failed || item == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+		if (lower.activeSkipRule != parse.grammar.invalidRule && fp.dynarray.size(items) > 0) {
+			immutable previous = items[fp.dynarray.size(items) - 1];
+			if (!isSkipSuppressorAfter(*lower.target, previous) && !isSkipSuppressorBefore(*lower.target, item)) {
+				immutable skipRef = makeActiveSkipExpr(lower, result);
+				if (skipRef == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+				if (!fp.dynarray.pushBack(items, skipRef)) {
+					failLower(lower, result, 0, "allocation refused");
+					return parse.grammar.invalidExpr;
+				}
+			}
+		}
 		if (!fp.dynarray.pushBack(items, item)) {
 			failLower(lower, result, 0, "allocation refused");
 			return parse.grammar.invalidExpr;
@@ -1463,6 +2101,32 @@ private parse.grammar.ExprId lowerPrefix(ref LowerContext lower, ecrs.registry.E
 			return created;
 		}
 		if (ruleId == lower.ids.cutExpr) return lowerCut(lower, child, result);
+		if (ruleId == lower.ids.captureExpr) {
+			const slotName = directToken(lower, child, lower.ids.ident).text;
+			immutable slotId = parse.grammar.internCaptureSlot(*lower.target, slotName);
+			if (slotId == parse.grammar.invalidCaptureSlot) {
+				failLower(lower, result, parse.cst.spanOf(*lower.store, child).startByte, "capture slot limit exceeded or allocation refused");
+				return parse.grammar.invalidExpr;
+			}
+			immutable inner = lowerPrefix(lower, findChildByRule(*lower.store, child, lower.ids.prefix), result, depth + 1);
+			if (lower.failed || inner == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+			immutable created = parse.grammar.exprCapture(*lower.target, inner, slotId, parse.grammar.CaptureScopeKind.local);
+			if (created == parse.grammar.invalidExpr) failLower(lower, result, 0, "allocation refused");
+			return created;
+		}
+		if (ruleId == lower.ids.fieldExpr) {
+			const fieldName = directToken(lower, child, lower.ids.ident).text;
+			immutable fieldId = parse.grammar.internField(*lower.target, fieldName);
+			if (fieldId == parse.grammar.invalidField) {
+				failLower(lower, result, parse.cst.spanOf(*lower.store, child).startByte, "field limit exceeded or allocation refused");
+				return parse.grammar.invalidExpr;
+			}
+			immutable inner = lowerPrefix(lower, findChildByRule(*lower.store, child, lower.ids.prefix), result, depth + 1);
+			if (lower.failed || inner == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+			immutable created = parse.grammar.exprField(*lower.target, inner, fieldId);
+			if (created == parse.grammar.invalidExpr) failLower(lower, result, 0, "allocation refused");
+			return created;
+		}
 		if (ruleId == lower.ids.postfix) return lowerPostfix(lower, child, result, depth + 1);
 	}
 	failLower(lower, result, parse.cst.spanOf(*lower.store, entity).startByte, "empty prefix node");
@@ -1479,9 +2143,84 @@ private parse.grammar.ExprId lowerCut(ref LowerContext lower, ecrs.registry.Enti
 			return parse.grammar.invalidExpr;
 		}
 	}
+	const msgTok = directToken(lower, entity, lower.ids.stringLit);
+	if (msgTok.text.length > 0) {
+		fp.string.String decoded;
+		scope(exit) fp.string.free(decoded);
+		if (!decodeStringLiteral(lower, msgTok.text, msgTok.startByte, decoded, result))
+			return parse.grammar.invalidExpr;
+		immutable created = parse.grammar.exprFailMessage(*lower.target, fp.string.slice(decoded), label);
+		if (created == parse.grammar.invalidExpr) failLower(lower, result, msgTok.startByte, "allocation refused");
+		return created;
+	}
 	immutable created = parse.grammar.exprCut(*lower.target, label);
 	if (created == parse.grammar.invalidExpr) failLower(lower, result, 0, "allocation refused");
 	return created;
+}
+
+private parse.grammar.ExprId buildSkippedStar(ref LowerContext lower, parse.grammar.ExprId item, bool requireOne, ref PegLoadResult result) @trusted {
+	if (lower.activeSkipRule == parse.grammar.invalidRule)
+		return requireOne ? parse.grammar.exprOneOrMore(*lower.target, item) : parse.grammar.exprZeroOrMore(*lower.target, item);
+	immutable skipRef = makeActiveSkipExpr(lower, result);
+	if (skipRef == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+	immutable step = seqOf(*lower.target, [skipRef, item]);
+	immutable tail = step == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprZeroOrMore(*lower.target, step);
+	immutable onePlus = tail == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : seqOf(*lower.target, [item, tail]);
+	if (onePlus == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+	return requireOne ? onePlus : parse.grammar.exprOptional(*lower.target, onePlus);
+}
+
+private parse.grammar.ExprId lowerRepeatOp(ref LowerContext lower, ecrs.registry.EntityId opEntity, parse.grammar.ExprId item, ref PegLoadResult result) @trusted {
+	immutable offset = parse.cst.spanOf(*lower.store, opEntity).startByte;
+	immutable firstTok = parse.cst.findDirectTokenByRule(*lower.store, lower.root, opEntity, lower.ids.repeatNum, 0);
+	if (firstTok == fp.pointer.notFound) {
+		failLower(lower, result, offset, "malformed repetition count `{...}`");
+		return parse.grammar.invalidExpr;
+	}
+	const minText = parse.cst.tokenTextOf(*lower.store, lower.root, parse.cst.documentTokensOf(*lower.store, lower.root)[firstTok]);
+	immutable minParsed = parseDecimalUint(minText);
+	if (!minParsed.ok || minParsed.value > parse.grammar.maxRepetitionCount) {
+		failLower(lower, result, offset, "repetition lower bound exceeds limit");
+		return parse.grammar.invalidExpr;
+	}
+	const rawText = parse.cst.textOf(*lower.store, lower.root, opEntity);
+	immutable hasComma = fp.string.contains(rawText, ",", 0);
+	immutable secondTok = parse.cst.findDirectTokenByRule(*lower.store, lower.root, opEntity, lower.ids.repeatNum, 1);
+	immutable openEnded = hasComma && secondTok == fp.pointer.notFound;
+	size_t maxCount = minParsed.value;
+	if (secondTok != fp.pointer.notFound) {
+		const maxText = parse.cst.tokenTextOf(*lower.store, lower.root, parse.cst.documentTokensOf(*lower.store, lower.root)[secondTok]);
+		immutable maxParsed = parseDecimalUint(maxText);
+		if (!maxParsed.ok || maxParsed.value > parse.grammar.maxRepetitionCount || maxParsed.value < minParsed.value) {
+			failLower(lower, result, offset, "invalid repetition upper bound in `{m,n}`");
+			return parse.grammar.invalidExpr;
+		}
+		maxCount = maxParsed.value;
+	}
+	if (minParsed.value == 0 && openEnded) return buildSkippedStar(lower, item, false, result);
+	if (minParsed.value == 0 && maxCount == 0) return parse.grammar.exprEmpty(*lower.target);
+	fp.dynarray.DynamicArray!(parse.grammar.ExprId) parts;
+	scope(exit) fp.dynarray.free(parts);
+	immutable useSkip = lower.activeSkipRule != parse.grammar.invalidRule;
+	foreach (k; 0 .. minParsed.value) {
+		if (useSkip && k > 0 && !fp.dynarray.pushBack(parts, makeActiveSkipExpr(lower, result))) return parse.grammar.invalidExpr;
+		if (!fp.dynarray.pushBack(parts, item)) return parse.grammar.invalidExpr;
+	}
+	if (openEnded) {
+		immutable step = useSkip ? seqOf(*lower.target, [makeActiveSkipExpr(lower, result), item]) : item;
+		immutable tail = step == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprZeroOrMore(*lower.target, step);
+		if (tail == parse.grammar.invalidExpr || !fp.dynarray.pushBack(parts, tail)) return parse.grammar.invalidExpr;
+	} else if (maxCount > minParsed.value) {
+		parse.grammar.ExprId optChain = parse.grammar.invalidExpr;
+		foreach_reverse (k; minParsed.value .. maxCount) {
+			immutable unit = (useSkip && k > 0) ? seqOf(*lower.target, [makeActiveSkipExpr(lower, result), item]) : item;
+			immutable combined = optChain == parse.grammar.invalidExpr ? unit : seqOf(*lower.target, [unit, optChain]);
+			optChain = combined == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprOptional(*lower.target, combined);
+			if (optChain == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+		}
+		if (!fp.dynarray.pushBack(parts, optChain)) return parse.grammar.invalidExpr;
+	}
+	return parse.grammar.exprSequence(*lower.target, fp.dynarray.slice(parts));
 }
 
 // bounded: depth is capped at `maxPegDepth`
@@ -1496,12 +2235,13 @@ private parse.grammar.ExprId lowerPostfix(ref LowerContext lower, ecrs.registry.
 		if (opKids.length == 0) continue;
 		immutable opEntity = opKids[0];
 		immutable opRule = parse.cst.syntaxNodeOf(*lower.store, opEntity).ruleId;
-		if (opRule == lower.ids.starOp) current = parse.grammar.exprZeroOrMore(*lower.target, current);
-		else if (opRule == lower.ids.plusOp) current = parse.grammar.exprOneOrMore(*lower.target, current);
+		if (opRule == lower.ids.starOp) current = buildSkippedStar(lower, current, false, result);
+		else if (opRule == lower.ids.plusOp) current = buildSkippedStar(lower, current, true, result);
 		else if (opRule == lower.ids.optOp) current = parse.grammar.exprOptional(*lower.target, current);
+		else if (opRule == lower.ids.repeatOp) current = lowerRepeatOp(lower, opEntity, current, result);
 		else if (opRule == lower.ids.recoverOp) current = lowerRecover(lower, opEntity, current, result, depth + 1);
 		if (lower.failed || current == parse.grammar.invalidExpr) {
-			failLower(lower, result, 0, "allocation refused");
+			if (!lower.failed) failLower(lower, result, 0, "allocation refused");
 			return parse.grammar.invalidExpr;
 		}
 	}
@@ -1531,22 +2271,271 @@ private parse.grammar.ExprId lowerRecover(ref LowerContext lower, ecrs.registry.
 	return parse.grammar.exprRecover(*lower.target, bodyExpr, label, recovery);
 }
 
+private ecrs.registry.EntityId extractBarePrimaryFromChoice(ref const LowerContext lower, ecrs.registry.EntityId choiceEnt) @trusted {
+	if (choiceEnt == ecrs.registry.invalidEntity) return ecrs.registry.invalidEntity;
+	const seqKids = parse.cst.childrenOf(*lower.store, choiceEnt);
+	if (seqKids.length != 1) return ecrs.registry.invalidEntity;
+	const prefKids = parse.cst.childrenOf(*lower.store, seqKids[0]);
+	if (prefKids.length != 1) return ecrs.registry.invalidEntity;
+	immutable postEnt = findChildByRule(*lower.store, prefKids[0], lower.ids.postfix);
+	if (postEnt == ecrs.registry.invalidEntity || parse.cst.childrenOf(*lower.store, postEnt).length != 1) return ecrs.registry.invalidEntity;
+	return findChildByRule(*lower.store, postEnt, lower.ids.primary);
+}
+
+private const(char)[] extractBareIdentFromChoice(ref const LowerContext lower, ecrs.registry.EntityId choiceEnt) @trusted {
+	immutable primEnt = extractBarePrimaryFromChoice(lower, choiceEnt);
+	if (primEnt == ecrs.registry.invalidEntity) return null;
+	immutable refEnt = findChildByRule(*lower.store, primEnt, lower.ids.ruleRef);
+	if (refEnt == ecrs.registry.invalidEntity) return null;
+	return directToken(lower, refEnt, lower.ids.ident).text;
+}
+
+private const(char)[] extractBareSlotFromChoice(ref const LowerContext lower, ecrs.registry.EntityId choiceEnt) @trusted {
+	immutable primEnt = extractBarePrimaryFromChoice(lower, choiceEnt);
+	if (primEnt == ecrs.registry.invalidEntity) return null;
+	immutable backrefEnt = findChildByRule(*lower.store, primEnt, lower.ids.backrefTerm);
+	if (backrefEnt == ecrs.registry.invalidEntity) return null;
+	const rawText = parse.cst.textOf(*lower.store, lower.root, backrefEnt);
+	if (!fp.string.startsWith(rawText, "$")) return null;
+	return directToken(lower, backrefEnt, lower.ids.ident).text;
+}
+
+private parse.grammar.ExprId lowerZeroArgBuiltin(ref LowerContext lower, const(char)[] name, size_t offset, ref PegLoadResult result) @trusted {
+	if (name == "never") return parse.grammar.exprNever(*lower.target);
+	if (name == "reserved") return parse.grammar.exprReservedWord(*lower.target);
+	if (name == "super") {
+		if (lower.superExpr == parse.grammar.invalidExpr) {
+			failLower(lower, result, offset, "`<super>` used in rule with no prior definition");
+			return parse.grammar.invalidExpr;
+		}
+		return lower.superExpr;
+	}
+	if (name == "sol") return parse.grammar.exprLayoutOp(*lower.target, parse.grammar.LayoutOpKind.sol);
+	if (name == "same") return parse.grammar.exprLayoutOp(*lower.target, parse.grammar.LayoutOpKind.checkSame);
+	if (name == "more" || name == "gt") return parse.grammar.exprLayoutOp(*lower.target, parse.grammar.LayoutOpKind.checkMore);
+	if (name == "ge") return parse.grammar.exprLayoutOp(*lower.target, parse.grammar.LayoutOpKind.checkGe);
+	if (name == "dedent" || name == "lt") return parse.grammar.exprLayoutOp(*lower.target, parse.grammar.LayoutOpKind.checkLt);
+	if (name == "align") return parse.grammar.exprLayoutOp(*lower.target, parse.grammar.LayoutOpKind.alignCol);
+	if (name == "indent") return parse.grammar.exprLayoutOp(*lower.target, parse.grammar.LayoutOpKind.indentMore);
+	failLower(lower, result, offset, "unknown zero-argument `<...>` built-in");
+	return parse.grammar.invalidExpr;
+}
+
+// bounded: depth is capped at `maxPegDepth`
+private parse.grammar.ExprId lowerOneArgBuiltin(ref LowerContext lower, const(char)[] name, ecrs.registry.EntityId arg0, size_t offset, ref PegLoadResult result, size_t depth) @trusted {
+	if (name == "if" || name == "unless" || name == "hook") {
+		const identName = extractBareIdentFromChoice(lower, arg0);
+		if (identName.length == 0) {
+			failLower(lower, result, offset, "expected identifier argument in `<if>` / `<unless>` / `<hook>`");
+			return parse.grammar.invalidExpr;
+		}
+		if (name == "hook") return parse.grammar.exprNamedHook(*lower.target, identName);
+		immutable flagId = parse.grammar.internFlag(*lower.target, identName);
+		if (flagId == parse.grammar.invalidFlag) return parse.grammar.invalidExpr;
+		immutable operation = name == "if" ? parse.grammar.LayoutOpKind.checkFlag : parse.grammar.LayoutOpKind.checkNotFlag;
+		return parse.grammar.exprLayoutOp(*lower.target, operation, flagId);
+	}
+	if (arg0 == ecrs.registry.invalidEntity || parse.cst.syntaxNodeOf(*lower.store, arg0).byteLength == 0) {
+		failLower(lower, result, offset, "expected non-empty expression argument in `<...>` built-in");
+		return parse.grammar.invalidExpr;
+	}
+	immutable inner = lowerChoice(lower, arg0, result, depth + 1);
+	if (lower.failed || inner == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+	if (name == "scope") return parse.grammar.exprContextScope(*lower.target, inner);
+	if (name == "align" || name == "indent") {
+		immutable operation = name == "align" ? parse.grammar.LayoutOpKind.alignCol : parse.grammar.LayoutOpKind.indentMore;
+		immutable opExpr = parse.grammar.exprLayoutOp(*lower.target, operation);
+		immutable body = opExpr == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : seqOf(*lower.target, [opExpr, inner]);
+		return body == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprContextScope(*lower.target, body);
+	}
+	if (name == "until" || name == "sync") {
+		immutable step = seqOf(*lower.target, [parse.grammar.exprNot(*lower.target, inner), parse.grammar.exprAnyChar(*lower.target)]);
+		immutable loop = step == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprZeroOrMore(*lower.target, step);
+		if (name == "until" || loop == parse.grammar.invalidExpr) return loop;
+		immutable stopOpt = parse.grammar.exprOptional(*lower.target, inner);
+		return stopOpt == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : seqOf(*lower.target, [loop, stopOpt]);
+	}
+	failLower(lower, result, offset, "unknown one-argument `<...>` built-in");
+	return parse.grammar.invalidExpr;
+}
+
+// bounded: depth is capped at `maxPegDepth`
+private parse.grammar.ExprId lowerTwoArgBuiltin(ref LowerContext lower, const(char)[] name, ecrs.registry.EntityId arg0, ecrs.registry.EntityId arg1, size_t offset, ref PegLoadResult result, size_t depth) @trusted {
+	if (arg1 == ecrs.registry.invalidEntity || parse.cst.syntaxNodeOf(*lower.store, arg1).byteLength == 0) {
+		failLower(lower, result, offset, "expected non-empty expression as second argument in `<...>` built-in");
+		return parse.grammar.invalidExpr;
+	}
+	if (name == "push") {
+		const slotName = extractBareSlotFromChoice(lower, arg0);
+		if (slotName.length == 0) {
+			failLower(lower, result, offset, "expected `$slot` as first argument of `<push($slot, expr)>`");
+			return parse.grammar.invalidExpr;
+		}
+		immutable slotId = parse.grammar.internCaptureSlot(*lower.target, slotName);
+		if (slotId == parse.grammar.invalidCaptureSlot) return parse.grammar.invalidExpr;
+		immutable inner = lowerChoice(lower, arg1, result, depth + 1);
+		if (lower.failed || inner == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+		return parse.grammar.exprCapture(*lower.target, inner, slotId, parse.grammar.CaptureScopeKind.dynamic);
+	}
+	if (name == "with" || name == "without") {
+		const flagName = extractBareIdentFromChoice(lower, arg0);
+		if (flagName.length == 0) {
+			failLower(lower, result, offset, "expected flag name as first argument of `<with(flag, expr)>`");
+			return parse.grammar.invalidExpr;
+		}
+		immutable flagId = parse.grammar.internFlag(*lower.target, flagName);
+		if (flagId == parse.grammar.invalidFlag) return parse.grammar.invalidExpr;
+		immutable inner = lowerChoice(lower, arg1, result, depth + 1);
+		if (lower.failed || inner == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+		immutable operation = name == "with" ? parse.grammar.LayoutOpKind.setFlag : parse.grammar.LayoutOpKind.clearFlag;
+		immutable opExpr = parse.grammar.exprLayoutOp(*lower.target, operation, flagId);
+		immutable body = opExpr == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : seqOf(*lower.target, [opExpr, inner]);
+		return body == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : parse.grammar.exprContextScope(*lower.target, body);
+	}
+	failLower(lower, result, offset, "unknown two-argument `<...>` built-in");
+	return parse.grammar.invalidExpr;
+}
+
+// bounded: depth is capped at `maxPegDepth`
+private parse.grammar.ExprId lowerBuiltinExpr(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result, size_t depth) @trusted {
+	const name = directToken(lower, entity, lower.ids.builtinName).text;
+	immutable offset = parse.cst.spanOf(*lower.store, entity).startByte;
+	immutable listEnt = findChildByRule(*lower.store, entity, lower.ids.builtinArgList);
+	ecrs.registry.EntityId[3] arguments;
+	size_t argCount = 0;
+	if (listEnt != ecrs.registry.invalidEntity) {
+		foreach (argChild; parse.cst.childrenOf(*lower.store, listEnt)) {
+			if (parse.cst.syntaxNodeOf(*lower.store, argChild).ruleId != lower.ids.choice) continue;
+			if (argCount >= arguments.length) {
+				failLower(lower, result, offset, "too many arguments in `<...>` built-in");
+				return parse.grammar.invalidExpr;
+			}
+			arguments[argCount++] = argChild;
+		}
+	}
+	parse.grammar.ExprId created = parse.grammar.invalidExpr;
+	if (argCount == 0) created = lowerZeroArgBuiltin(lower, name, offset, result);
+	else if (argCount == 1) created = lowerOneArgBuiltin(lower, name, arguments[0], offset, result, depth);
+	else if (argCount == 2) created = lowerTwoArgBuiltin(lower, name, arguments[0], arguments[1], offset, result, depth);
+	else failLower(lower, result, offset, "too many arguments in `<...>` built-in");
+	if (!lower.failed && created == parse.grammar.invalidExpr) failLower(lower, result, offset, "allocation refused");
+	return created;
+}
+
+// bounded: depth is capped at `maxPegDepth` and `maxTemplateDepth`
+private parse.grammar.ExprId lowerTemplateCall(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result, size_t depth) @trusted {
+	immutable offset = parse.cst.spanOf(*lower.store, entity).startByte;
+	if (lower.templateDepth >= maxTemplateDepth) {
+		failLower(lower, result, offset, "parameterized template rule recursion exceeds limit");
+		return parse.grammar.invalidExpr;
+	}
+	const name = directToken(lower, entity, lower.ids.ident).text;
+	const(TemplateDef)* tmpl = null;
+	foreach (i; 0 .. fp.dynarray.size(lower.templates)) {
+		if (lower.templates[i].name == name) {
+			tmpl = &lower.templates[i];
+			break;
+		}
+	}
+	if (tmpl is null) {
+		failLower(lower, result, offset, "call to undefined parameterized template rule");
+		return parse.grammar.invalidExpr;
+	}
+	ParamBinding[maxTemplateParams] newBindings;
+	size_t argCount = 0;
+	foreach (argChild; parse.cst.childrenOf(*lower.store, entity)) {
+		if (parse.cst.syntaxNodeOf(*lower.store, argChild).ruleId != lower.ids.choice) continue;
+		if (argCount >= maxTemplateParams) {
+			failLower(lower, result, offset, "template call exceeds argument limit");
+			return parse.grammar.invalidExpr;
+		}
+		immutable argExpr = lowerChoice(lower, argChild, result, depth + 1);
+		if (lower.failed || argExpr == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+		newBindings[argCount].exprId = argExpr;
+		++argCount;
+	}
+	if (argCount != tmpl.paramCount) {
+		failLower(lower, result, offset, "wrong number of arguments in template rule call");
+		return parse.grammar.invalidExpr;
+	}
+	foreach (i; 0 .. argCount) newBindings[i].name = tmpl.parameters[i];
+
+	const savedBindings = lower.paramBindings;
+	immutable savedSkip = lower.activeSkipRule;
+	immutable savedDepth = lower.templateDepth;
+	scope(exit) {
+		lower.paramBindings = savedBindings;
+		lower.activeSkipRule = savedSkip;
+		lower.templateDepth = savedDepth;
+	}
+	lower.paramBindings = newBindings[0 .. argCount];
+	lower.templateDepth = savedDepth + 1;
+	if (tmpl.disableSkip) {
+		lower.activeSkipRule = parse.grammar.invalidRule;
+	} else if (tmpl.skipRuleName.length > 0) {
+		lower.activeSkipRule = parse.grammar.addRule(*lower.target, tmpl.skipRuleName);
+	} else if (tmpl.useDefaultSkip) {
+		lower.activeSkipRule = lower.defaultSkipRule != parse.grammar.invalidRule ? lower.defaultSkipRule : lower.target.triviaRule;
+		if (lower.activeSkipRule == parse.grammar.invalidRule) {
+			failLower(lower, result, offset, "template rule uses `@skip` without an active `@skipped` or `@default_skip` rule");
+			return parse.grammar.invalidExpr;
+		}
+	} else {
+		lower.activeSkipRule = lower.defaultSkipRule;
+	}
+	return lowerChoice(lower, tmpl.choiceEntity, result, depth + 1);
+}
+
+private parse.grammar.ExprId lowerKeywordTerm(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result) @trusted {
+	const raw = directToken(lower, entity, lower.ids.keywordLit);
+	fp.string.String decoded;
+	scope(exit) fp.string.free(decoded);
+	if (!decodeStringLiteral(lower, raw.text, raw.startByte, decoded, result))
+		return parse.grammar.invalidExpr;
+	const word = fp.string.slice(decoded);
+	if (!parse.grammar.addReservedKeyword(*lower.target, word)) {
+		failLower(lower, result, raw.startByte, "allocation refused while registering reserved keyword");
+		return parse.grammar.invalidExpr;
+	}
+	immutable litExpr = parse.grammar.exprLiteral(*lower.target, word);
+	immutable boundary = buildWordBoundaryNot(lower, raw.startByte, result);
+	if (litExpr == parse.grammar.invalidExpr || boundary == parse.grammar.invalidExpr)
+		return parse.grammar.invalidExpr;
+	immutable created = seqOf(*lower.target, [litExpr, boundary]);
+	if (created == parse.grammar.invalidExpr) failLower(lower, result, raw.startByte, "allocation refused");
+	return created;
+}
+
 // bounded: depth is capped at `maxPegDepth`
 private parse.grammar.ExprId lowerPrimary(ref LowerContext lower, ecrs.registry.EntityId entity, ref PegLoadResult result, size_t depth) @trusted {
 	foreach (child; parse.cst.childrenOf(*lower.store, entity)) {
 		immutable ruleId = parse.cst.syntaxNodeOf(*lower.store, child).ruleId;
-		if (ruleId == lower.ids.group) {
-			immutable choiceEntity = findChildByRule(*lower.store, child, lower.ids.choice);
-			return lowerChoice(lower, choiceEntity, result, depth + 1);
-		}
+		if (ruleId == lower.ids.group)
+			return lowerChoice(lower, findChildByRule(*lower.store, child, lower.ids.choice), result, depth + 1);
 		if (ruleId == lower.ids.anyDot) {
 			immutable anyId = parse.grammar.exprAnyChar(*lower.target);
 			if (anyId == parse.grammar.invalidExpr) failLower(lower, result, 0, "allocation refused");
 			return anyId;
 		}
+		if (ruleId == lower.ids.backrefTerm) {
+			const rawText = parse.cst.textOf(*lower.store, lower.root, child);
+			const slotName = directToken(lower, child, lower.ids.ident).text;
+			immutable slotId = parse.grammar.internCaptureSlot(*lower.target, slotName);
+			if (slotId == parse.grammar.invalidCaptureSlot) {
+				failLower(lower, result, parse.cst.spanOf(*lower.store, child).startByte, "capture slot limit exceeded");
+				return parse.grammar.invalidExpr;
+			}
+			immutable mode = fp.string.startsWith(rawText, "i$") ? parse.grammar.BackrefMode.caseInsensitive : parse.grammar.BackrefMode.exact;
+			immutable created = parse.grammar.exprBackref(*lower.target, slotId, mode);
+			if (created == parse.grammar.invalidExpr) failLower(lower, result, 0, "allocation refused");
+			return created;
+		}
+		if (ruleId == lower.ids.builtinExpr) return lowerBuiltinExpr(lower, child, result, depth + 1);
+		if (ruleId == lower.ids.keywordTerm) return lowerKeywordTerm(lower, child, result);
 		if (ruleId == lower.ids.stringTerm) {
 			const raw = directToken(lower, child, lower.ids.stringLit);
-			return lowerStringLiteral(lower, raw.text, raw.startByte, result);
+			immutable caseInsensitive = lower.ids.caseFlag != parse.grammar.invalidRule && directToken(lower, child, lower.ids.caseFlag).text.length > 0;
+			return lowerStringLiteral(lower, raw.text, raw.startByte, result, caseInsensitive);
 		}
 		if (ruleId == lower.ids.classTerm) {
 			const raw = directToken(lower, child, lower.ids.charClass);
@@ -1556,8 +2545,11 @@ private parse.grammar.ExprId lowerPrimary(ref LowerContext lower, ecrs.registry.
 			const raw = directToken(lower, child, lower.ids.unicodeClass);
 			return lowerUnicodeClass(lower, raw.text, raw.startByte, result);
 		}
+		if (ruleId == lower.ids.templateCall) return lowerTemplateCall(lower, child, result, depth + 1);
 		if (ruleId == lower.ids.ruleRef) {
 			const ruleName = directToken(lower, child, lower.ids.ident).text;
+			foreach (binding; lower.paramBindings)
+				if (binding.name == ruleName) return binding.exprId;
 			immutable refRuleId = parse.grammar.addRule(*lower.target, ruleName);
 			if (refRuleId == parse.grammar.invalidRule) {
 				failLower(lower, result, 0, "allocation refused");
@@ -1674,11 +2666,48 @@ private bool decodeStringLiteral(ref LowerContext lower, const(char)[] raw, size
 	return true;
 }
 
-private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result) @trusted {
+private parse.grammar.ExprId lowerCaseInsensitiveLiteral(ref LowerContext lower, const(char)[] text, size_t baseOffset, ref PegLoadResult result) @trusted {
+	if (text.length == 0) return parse.grammar.exprEmpty(*lower.target);
+	fp.dynarray.DynamicArray!(parse.grammar.ExprId) parts;
+	scope(exit) fp.dynarray.free(parts);
+	size_t chunkStart = 0;
+	foreach (i, character; text) {
+		if (!fp.string.ascii.isLetter(character)) continue;
+		if (i > chunkStart) {
+			immutable lit = parse.grammar.exprLiteral(*lower.target, text[chunkStart .. i]);
+			if (lit == parse.grammar.invalidExpr || !fp.dynarray.pushBack(parts, lit)) {
+				failLower(lower, result, baseOffset, "allocation refused");
+				return parse.grammar.invalidExpr;
+			}
+		}
+		immutable upper = cast(uint) fp.string.ascii.toUpper(character);
+		immutable lowerCh = cast(uint) fp.string.ascii.toLower(character);
+		immutable uint[2][2] pair = [[upper, upper], [lowerCh, lowerCh]];
+		immutable cls = parse.grammar.exprCharClass(*lower.target, pair[]);
+		if (cls == parse.grammar.invalidExpr || !fp.dynarray.pushBack(parts, cls)) {
+			failLower(lower, result, baseOffset, "allocation refused");
+			return parse.grammar.invalidExpr;
+		}
+		chunkStart = i + 1;
+	}
+	if (chunkStart < text.length) {
+		immutable lit = parse.grammar.exprLiteral(*lower.target, text[chunkStart .. $]);
+		if (lit == parse.grammar.invalidExpr || !fp.dynarray.pushBack(parts, lit)) {
+			failLower(lower, result, baseOffset, "allocation refused");
+			return parse.grammar.invalidExpr;
+		}
+	}
+	immutable created = parse.grammar.exprSequence(*lower.target, fp.dynarray.slice(parts));
+	if (created == parse.grammar.invalidExpr) failLower(lower, result, baseOffset, "allocation refused");
+	return created;
+}
+
+private parse.grammar.ExprId lowerStringLiteral(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result, bool caseInsensitive = false) @trusted {
 	fp.string.String literal;
 	scope(exit) fp.string.free(literal);
 	if (!decodeStringLiteral(lower, raw, baseOffset, literal, result))
 		return parse.grammar.invalidExpr;
+	if (caseInsensitive) return lowerCaseInsensitiveLiteral(lower, fp.string.slice(literal), baseOffset, result);
 	immutable created = parse.grammar.exprLiteral(*lower.target, fp.string.slice(literal));
 	if (created == parse.grammar.invalidExpr) failLower(lower, result, baseOffset, "allocation refused");
 	return created;
@@ -1746,37 +2775,50 @@ private parse.grammar.ExprId lowerUnicodeClass(ref LowerContext lower, const(cha
 	return created;
 }
 
-private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result) @trusted {
-	if (raw.length < 2) {
-		failLower(lower, result, baseOffset, "unterminated character class");
-		return parse.grammar.invalidExpr;
-	}
-	const(char)[] inner = raw[1 .. $ - 1];
-	parse.grammar.NegationMode negation = parse.grammar.NegationMode.positive;
-	if (inner.length > 0 && inner[0] == '^') {
-		negation = parse.grammar.NegationMode.negated;
-		inner = inner[1 .. $];
-	}
+private struct ParsedCharClassBody {
 	fp.dynarray.DynamicArray!(uint[2]) ranges;
-	scope(exit) fp.dynarray.free(ranges);
 	ushort unicodePosMask = 0;
 	ushort unicodeNegMask = 0;
+	parse.grammar.NegationMode negation = parse.grammar.NegationMode.positive;
+	bool ok = false;
+}
+
+private size_t findTopLevelClassSubtract(const(char)[] inner) {
+	size_t i = 0;
+	while (i + 1 < inner.length) {
+		if (inner[i] == '\\') {
+			i += 2;
+			continue;
+		}
+		if (inner[i] == '-' && inner[i + 1] == '-') return i;
+		++i;
+	}
+	return fp.pointer.notFound;
+}
+
+private ParsedCharClassBody parseCharClassBody(ref LowerContext lower, const(char)[] rawInner, size_t baseOffset, ref PegLoadResult result) @trusted {
+	ParsedCharClassBody parsed;
+	const(char)[] inner = rawInner;
+	if (inner.length > 0 && inner[0] == '^') {
+		parsed.negation = parse.grammar.NegationMode.negated;
+		inner = inner[1 .. $];
+	}
 	size_t cursor = 0;
 	while (cursor < inner.length) {
 		if (cursor + 1 < inner.length && inner[cursor] == '\\' && (inner[cursor + 1] == 'p' || inner[cursor + 1] == 'P')) {
-			immutable parsed = parseUnicodeEscape(inner, cursor);
-			if (!parsed.ok) {
-				failLower(lower, result, baseOffset + cursor, parsed.errorText);
-				return parse.grammar.invalidExpr;
+			immutable unicode = parseUnicodeEscape(inner, cursor);
+			if (!unicode.ok) {
+				failLower(lower, result, baseOffset + cursor, unicode.errorText);
+				return parsed;
 			}
-			if (parsed.negated) unicodeNegMask |= parsed.property;
-			else unicodePosMask |= parsed.property;
+			if (unicode.negated) parsed.unicodeNegMask |= unicode.property;
+			else parsed.unicodePosMask |= unicode.property;
 			continue;
 		}
 		immutable lowUnit = readClassUnit(inner, cursor);
 		if (!lowUnit.ok) {
 			failLower(lower, result, baseOffset + cursor, "invalid escape in PEG character class");
-			return parse.grammar.invalidExpr;
+			return parsed;
 		}
 		immutable low = lowUnit.value;
 		uint high = low;
@@ -1785,24 +2827,108 @@ private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[
 			immutable highUnit = readClassUnit(inner, cursor);
 			if (!highUnit.ok) {
 				failLower(lower, result, baseOffset + cursor, "invalid range end in PEG character class");
-				return parse.grammar.invalidExpr;
+				return parsed;
 			}
 			high = highUnit.value;
 			if (high < low) {
 				failLower(lower, result, baseOffset + cursor, "reversed range in PEG character class");
-				return parse.grammar.invalidExpr;
+				return parsed;
 			}
 		}
-		if (!fp.dynarray.pushBack(ranges, [low, high])) {
+		if (!fp.dynarray.pushBack(parsed.ranges, [low, high])) {
 			failLower(lower, result, baseOffset, "allocation refused");
-			return parse.grammar.invalidExpr;
+			return parsed;
 		}
 	}
-	if (fp.dynarray.size(ranges) > parse.grammar.maxCharClassRanges) {
+	if (fp.dynarray.size(parsed.ranges) > parse.grammar.maxCharClassRanges) {
 		failLower(lower, result, baseOffset, "character class exceeds range limit");
+		return parsed;
+	}
+	parsed.ok = true;
+	return parsed;
+}
+
+private bool subtractCodepointRanges(const(uint[2])[] leftRanges, const(uint[2])[] rightRanges, ref fp.dynarray.DynamicArray!(uint[2]) output) @trusted {
+	fp.dynarray.DynamicArray!(uint[2]) current;
+	scope(exit) fp.dynarray.free(current);
+	foreach (range; leftRanges)
+		if (!fp.dynarray.pushBack(current, range)) return false;
+	fp.dynarray.DynamicArray!(uint[2]) next;
+	scope(exit) fp.dynarray.free(next);
+	foreach (sub; rightRanges) {
+		cast(void) fp.dynarray.resize(next, 0);
+		foreach (i; 0 .. fp.dynarray.size(current)) {
+			immutable item = current[i];
+			if (sub[1] < item[0] || sub[0] > item[1]) {
+				if (!fp.dynarray.pushBack(next, item)) return false;
+			} else {
+				if (sub[0] > item[0] && !fp.dynarray.pushBack(next, [item[0], sub[0] - 1])) return false;
+				if (sub[1] < item[1] && !fp.dynarray.pushBack(next, [sub[1] + 1, item[1]])) return false;
+			}
+		}
+		cast(void) fp.dynarray.resize(current, 0);
+		foreach (i; 0 .. fp.dynarray.size(next))
+			if (!fp.dynarray.pushBack(current, next[i])) return false;
+	}
+	foreach (i; 0 .. fp.dynarray.size(current))
+		if (!fp.dynarray.pushBack(output, current[i])) return false;
+	return true;
+}
+
+// bounded: depth is capped at `maxPegDepth`
+private parse.grammar.ExprId lowerSubtractedCharClass(ref LowerContext lower, const(char)[] inner, size_t subPos, size_t baseOffset, ref PegLoadResult result, size_t depth) @trusted {
+	size_t lhsEnd = subPos;
+	while (lhsEnd > 0 && (inner[lhsEnd - 1] == ' ' || inner[lhsEnd - 1] == '\t')) --lhsEnd;
+	size_t rhsStart = subPos + 2;
+	while (rhsStart < inner.length && (inner[rhsStart] == ' ' || inner[rhsStart] == '\t')) ++rhsStart;
+	const rhsText = inner[rhsStart .. $];
+	auto leftClass = parseCharClassBody(lower, inner[0 .. lhsEnd], baseOffset + 1, result);
+	scope(exit) fp.dynarray.free(leftClass.ranges);
+	if (!leftClass.ok) return parse.grammar.invalidExpr;
+
+	immutable rhsBracketed = rhsText.length >= 2 && rhsText[0] == '[' && rhsText[$ - 1] == ']';
+	const rhsInner = rhsBracketed ? rhsText[1 .. $ - 1] : rhsText;
+	immutable rhsBase = baseOffset + 1 + rhsStart + (rhsBracketed ? 1 : 0);
+	parse.grammar.ExprId rhsExpr = parse.grammar.invalidExpr;
+	if (rhsBracketed && findTopLevelClassSubtract(rhsInner) != fp.pointer.notFound) {
+		rhsExpr = lowerCharClass(lower, rhsText, baseOffset + 1 + rhsStart, result, depth + 1);
+	} else {
+		auto rightClass = parseCharClassBody(lower, rhsInner, rhsBase, result);
+		scope(exit) fp.dynarray.free(rightClass.ranges);
+		if (!rightClass.ok) return parse.grammar.invalidExpr;
+		immutable purePositiveRanges = leftClass.negation == parse.grammar.NegationMode.positive && rightClass.negation == parse.grammar.NegationMode.positive
+			&& leftClass.unicodePosMask == 0 && leftClass.unicodeNegMask == 0 && rightClass.unicodePosMask == 0 && rightClass.unicodeNegMask == 0;
+		if (purePositiveRanges) {
+			fp.dynarray.DynamicArray!(uint[2]) diff;
+			scope(exit) fp.dynarray.free(diff);
+			if (!subtractCodepointRanges(fp.dynarray.slice(leftClass.ranges), fp.dynarray.slice(rightClass.ranges), diff)) {
+				failLower(lower, result, baseOffset, "allocation refused");
+				return parse.grammar.invalidExpr;
+			}
+			return fp.dynarray.size(diff) == 0 ? parse.grammar.exprNever(*lower.target) : parse.grammar.exprCharClass(*lower.target, fp.dynarray.slice(diff));
+		}
+		rhsExpr = parse.grammar.exprCharClass(*lower.target, fp.dynarray.slice(rightClass.ranges), rightClass.negation, rightClass.unicodePosMask, rightClass.unicodeNegMask);
+	}
+	if (lower.failed || rhsExpr == parse.grammar.invalidExpr) return parse.grammar.invalidExpr;
+	immutable lhsExpr = parse.grammar.exprCharClass(*lower.target, fp.dynarray.slice(leftClass.ranges), leftClass.negation, leftClass.unicodePosMask, leftClass.unicodeNegMask);
+	return lhsExpr == parse.grammar.invalidExpr ? parse.grammar.invalidExpr : seqOf(*lower.target, [parse.grammar.exprNot(*lower.target, rhsExpr), lhsExpr]);
+}
+
+// bounded: depth is capped at `maxPegDepth`
+private parse.grammar.ExprId lowerCharClass(ref LowerContext lower, const(char)[] raw, size_t baseOffset, ref PegLoadResult result, size_t depth = 0) @trusted {
+	if (raw.length < 2 || depth >= maxPegDepth) {
+		failLower(lower, result, baseOffset, "unterminated character class");
 		return parse.grammar.invalidExpr;
 	}
-	immutable created = parse.grammar.exprCharClass(*lower.target, fp.dynarray.slice(ranges), negation, unicodePosMask, unicodeNegMask);
+	const inner = raw[1 .. $ - 1];
+	immutable subPos = findTopLevelClassSubtract(inner);
+	if (subPos != fp.pointer.notFound)
+		return lowerSubtractedCharClass(lower, inner, subPos, baseOffset, result, depth);
+
+	auto body = parseCharClassBody(lower, inner, baseOffset + 1, result);
+	scope(exit) fp.dynarray.free(body.ranges);
+	if (!body.ok) return parse.grammar.invalidExpr;
+	immutable created = parse.grammar.exprCharClass(*lower.target, fp.dynarray.slice(body.ranges), body.negation, body.unicodePosMask, body.unicodeNegMask);
 	if (created == parse.grammar.invalidExpr) failLower(lower, result, baseOffset, "allocation refused");
 	return created;
 }
@@ -1904,7 +3030,7 @@ version(unittest) static import fp.testing;
 	auto stage1Loaded = parsePegInto(stage1Grammar, pegGrammarText);
 	scope(exit) free(stage1Loaded);
 	assert(stage1Loaded.ok, "Stage 0 parses peg.peg cleanly");
-	assert(stage1Loaded.rulesLoaded == 54, "peg.peg defines all 54 meta-grammar rules");
+	assert(stage1Loaded.rulesLoaded == 70, "peg.peg defines all 70 meta-grammar rules");
 	assert(stage1Loaded.fixitsLoaded == 1, "peg.peg defines its self-hosted PEG001 fix-it");
 	assert(fp.dynarray.size(stage1Grammar.fixits.examples) == 1, "Stage 1 stores PEG001 in Grammar.fixits");
 	assert(fp.string.equal(stage1Grammar.fixits.examples[0].code, "PEG001"), "Stage 1 preserves PEG001 code");
@@ -2026,7 +3152,7 @@ version(unittest) static import fp.testing;
 		"primary <- '(' ws expr ws ')' / num / ident\n" ~
 		"@token\nnum <- [0-9]+\n" ~
 		"@token\nident <- [a-zA-Z_][a-zA-Z0-9_]*\n" ~
-		"@trivia\nws <- [ \\t]*\n";
+		"@skipped\nws <- [ \\t]*\n";
 
 	static immutable string extPeg =
 		"@extend(expr, postfix, top)\n" ~
@@ -2103,7 +3229,7 @@ version(unittest) static import fp.testing;
 	// `@pratt(none)` explicitly disables trivia skipping, and compound atom expression synthesizes an atom rule.
 	parse.grammar.Grammar noTriviaGrammar;
 	scope(exit) parse.grammar.free(noTriviaGrammar);
-	auto noTriviaLoaded = parsePegInto(noTriviaGrammar, "prog <- expr !.\n@pratt(none)\nexpr <- '(' expr ')' / [0-9]+\n  | left add <- '+'\n@trivia\nws <- ' '*\n");
+	auto noTriviaLoaded = parsePegInto(noTriviaGrammar, "prog <- expr !.\n@pratt(none)\nexpr <- '(' expr ')' / [0-9]+\n  | left add <- '+'\n@skipped\nws <- ' '*\n");
 	scope(exit) free(noTriviaLoaded);
 	assert(noTriviaLoaded.ok, "@pratt(none) with compound atom loads cleanly");
 	auto noTriviaCompiled = parse.grammar.compileGrammar(noTriviaGrammar);
@@ -2142,7 +3268,7 @@ version(unittest) static import fp.testing;
 		"num <- \\p{Nd}+\n" ~
 		"@token\n" ~
 		"word <- \\P{White_Space}+\n" ~
-		"@trivia\n" ~
+		"@skipped\n" ~
 		"ws <- \\p{White_Space}*\n";
 
 	parse.grammar.Grammar grammar;
@@ -2207,7 +3333,7 @@ version(unittest) static import fp.testing;
 		"stmt <- 'let' ws ident ws '=' ws expr ws ';' ws\n" ~
 		"@token\nident <- [a-zA-Z_][a-zA-Z0-9_]*\n" ~
 		"@token\nnum <- [0-9]+\n" ~
-		"@trivia\nws <- [ \\t\\r\\n]*\n";
+		"@skipped\nws <- [ \\t\\r\\n]*\n";
 
 	static immutable string extraFixitsOnly =
 		"@fixit(\"E-002\") {\n" ~
@@ -2269,6 +3395,219 @@ version(unittest) static import fp.testing;
 		parse.grammar.Grammar trial;
 		immutable previous = fp.testing.limitAllocations(budget);
 		auto lowered = lowerPegCst(trial, compiledMeta, parsedFixit.tree.store, parsedFixit.tree.root);
+		fp.testing.restoreAllocator(previous);
+		immutable ok = lowered.ok;
+		free(lowered);
+		parse.grammar.free(trial);
+		if (ok) break;
+	}
+}
+
+@system unittest {
+	// Compile-time `.peg` extensions: templates, auto-skip, keywords, overlays, bounded repeats, case-insensitive literals, and subtracted classes.
+	static immutable string basePeg =
+		"@word(IdentCont)\n" ~
+		"@default_skip(ws)\n" ~
+		"sepBy(item, sep) <- item (sep item)*\n" ~
+		"sepByTrail(item, sep) <- item (sep item)* sep?\n" ~
+		"prog <- stmt+ !.\n" ~
+		"stmt <- `select` sepBy(ident, ',') ';' / `let` ident '=' hex4 ';' / list_stmt\n" ~
+		"list_stmt <- '[' sepBy(ident, ',') ']' ';' / '(' sepByTrail(ident, ',') ')' ';'\n" ~
+		"@skip(none)\n" ~
+		"hex4 <- [0-9a-fA-F]{2,4} / 'ok'i [a-z -- aeiou]{3}\n" ~
+		"@keyword\n" ~
+		"extra_kw <- 'yield'\n" ~
+		"@token\n" ~
+		"ident <- !<reserved> [a-zA-Z_][a-zA-Z0-9_]*\n" ~
+		"@token\n" ~
+		"IdentCont <- [a-zA-Z0-9_]\n" ~
+		"ext <- 'base'\n" ~
+		"dead <- <never>\n" ~
+		"@skipped\n" ~
+		"ws <- [ \\t\\r\\n]*\n";
+
+	static immutable string overlayPeg =
+		"ext /= 'after'\n" ~
+		"ext =/ 'before'\n" ~
+		"stmt /= 'ext' ext ';' / 'kw' <reserved> ';'\n" ~
+		"dead <- <super> / 'alive'\n";
+
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto baseLoaded = parsePegInto(grammar, basePeg);
+	scope(exit) free(baseLoaded);
+	assert(baseLoaded.ok, "extended base PEG grammar loads cleanly");
+	auto extLoaded = parsePegInto(grammar, overlayPeg);
+	scope(exit) free(extLoaded);
+	assert(extLoaded.ok, "overlay grammar with /=, =/, <super>, and <never> loads cleanly");
+
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "extended + overlay PEG grammar compiles cleanly");
+
+	static immutable string sample =
+		"select alpha, beta;\n" ~
+		"let select_var = ab12;\n" ~
+		"let x = OKbcd;\n" ~
+		"[a, b, c];\n" ~
+		"(x, y,);\n" ~
+		"ext before;\n" ~
+		"ext base;\n" ~
+		"ext after;\n" ~
+		"kw yield;\n";
+	auto parsed = parse.vm.parseDocument(compiled, sample);
+	scope(exit) parse.vm.free(parsed);
+	assert(parsed.ok, "all compile-time PEG extensions parse cleanly");
+
+	// Reserved keyword rejected as identifier; vowel rejected by [a-z -- aeiou]{3}; `<never>` never matches.
+	static immutable string[3] badSamples = [
+		"let yield = ab;\n",
+		"let x = okabc;\n",
+		"let x = 1;\n",
+	];
+	foreach (bad; badSamples) {
+		auto failed = parse.vm.parseDocument(compiled, bad);
+		scope(exit) parse.vm.free(failed);
+		assert(!failed.ok, "invalid extended PEG input is rejected");
+	}
+}
+
+@system unittest {
+	// Named CST child fields (`field:expr`), `@expect`, `^"msg"` / `^label("msg")`, `<until>` / `<sync>`, and Pratt `ternary` fixity.
+	static immutable string pegSrc =
+		"@skip\n" ~
+		"prog <- stmt+ !.\n" ~
+		"@skip(ws)\n" ~
+		"stmt <- target:ident '=' value:expr ';' (tag:ident)* / bad_stmt\n" ~
+		"@skip\n" ~
+		"bad_stmt <- ('bad' ^my_err(\"invalid statement\"))~my_err(<sync(';')>)\n" ~
+		"@pratt\n" ~
+		"expr <- primary\n" ~
+		"  -- additive:\n" ~
+		"  | left add <- '+'\n" ~
+		"  -- ternary:\n" ~
+		"  @skip\n" ~
+		"  | ternary cond <- '?' expr ':'\n" ~
+		"primary <- ident / num\n" ~
+		"@expect(\"an identifier\")\n" ~
+		"@token\n" ~
+		"ident <- [a-z]+\n" ~
+		"@token\n" ~
+		"num <- [0-9]+\n" ~
+		"@skipped\n" ~
+		"ws <- [ \\t\\r\\n]*\n";
+
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parsePegInto(grammar, pegSrc);
+	scope(exit) free(loaded);
+	assert(loaded.ok, "fields + diagnostics + ternary Pratt grammar loads");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "fields + diagnostics + ternary Pratt grammar compiles");
+	assert(compiled.hasFields, "compiled grammar marks hasFields");
+
+	immutable targetField = parse.grammar.findCompiledField(compiled, "target");
+	immutable valueField = parse.grammar.findCompiledField(compiled, "value");
+	immutable tagField = parse.grammar.findCompiledField(compiled, "tag");
+	assert(targetField != parse.grammar.invalidField, "target field id interns");
+	assert(valueField != parse.grammar.invalidField, "value field id interns");
+	assert(tagField != parse.grammar.invalidField, "tag field id interns");
+
+	// Verify fields in both compact and expanded CST modes, plus right-associative ternary chaining.
+	static immutable string sample = "x = a ? b : c ? d : e + 1; foo bar\n";
+	foreach (mode; [parse.cst.CstStorageMode.compact, parse.cst.CstStorageMode.expanded]) {
+		parse.vm.ParseOptions options;
+		options.storageMode = mode;
+		auto parsed = parse.vm.parseDocument(compiled, sample, options);
+		scope(exit) parse.vm.free(parsed);
+		assert(parsed.ok, "fields + ternary input parses cleanly");
+		immutable stmtNode = parse.cst.childrenOf(parsed.tree.store, parsed.tree.root)[0];
+		immutable targetChild = parse.cst.findChildByField(parsed.tree.store, stmtNode, targetField);
+		immutable valueChild = parse.cst.findChildByField(parsed.tree.store, stmtNode, valueField);
+		assert(targetChild != ecrs.registry.invalidEntity, "target field child found");
+		assert(valueChild != ecrs.registry.invalidEntity, "value field child found");
+		assert(parse.cst.textOf(parsed.tree.store, parsed.tree.root, targetChild) == "x", "target field captures `x`");
+		assert(parse.cst.fieldOf(parsed.tree.store, targetChild) == targetField, "fieldOf returns targetField");
+		assert(parse.cst.countChildrenByField(parsed.tree.store, stmtNode, tagField) == 2, "repeated tag field finds both tags");
+		immutable secondTag = parse.cst.findChildByField(parsed.tree.store, stmtNode, tagField, 1);
+		assert(parse.cst.textOf(parsed.tree.store, parsed.tree.root, secondTag) == "bar", "second tag occurrence is `bar`");
+		immutable exprRule = parse.grammar.findRule(grammar, "expr");
+		immutable condRule = parse.grammar.findRule(grammar, "cond");
+		assert(parse.cst.syntaxNodeOf(parsed.tree.store, valueChild).ruleId == exprRule, "value field captures expr wrapper node");
+		immutable condNode = parse.cst.childrenOf(parsed.tree.store, valueChild)[0];
+		assert(parse.cst.syntaxNodeOf(parsed.tree.store, condNode).ruleId == condRule, "top-level expression inside expr is ternary cond");
+		const condChildren = parse.cst.childrenOf(parsed.tree.store, condNode);
+		size_t operandCount = 0;
+		ecrs.registry.EntityId thirdOperand = ecrs.registry.invalidEntity;
+		foreach (child; condChildren) {
+			immutable childNode = parse.cst.syntaxNodeOf(parsed.tree.store, child);
+			if (childNode.kind == parse.cst.NodeKind.trivia || childNode.ruleId == parse.grammar.invalidRule) continue;
+			if (compiled.rules[childNode.ruleId].role == parse.grammar.RuleRole.trivia) continue;
+			if (operandCount == 2) thirdOperand = child;
+			operandCount++;
+		}
+		assert(operandCount == 3, "ternary Pratt node has 3 syntax operands");
+		assert(thirdOperand != ecrs.registry.invalidEntity, "ternary third operand exists");
+		assert(parse.cst.syntaxNodeOf(parsed.tree.store, thirdOperand).ruleId == condRule, "ternary Pratt is right-associative");
+	}
+
+	// Custom failure message + `<sync(';')>` recovery and `@expect("an identifier")` diagnostic.
+	auto customErr = parse.vm.parseDocument(compiled, "bad broken stuff; y = 1;\n");
+	scope(exit) parse.vm.free(customErr);
+	assert(!customErr.ok, "custom ^label(\"msg\") reports parse failure");
+	assert(customErr.errorCount == 1, "custom ^label(\"msg\") reports one recovered error");
+	const diags = parse.cst.diagnosticsOf(customErr.tree.store, customErr.tree.root);
+	assert(diags.length == 1, "one diagnostic entity attached");
+	const diagComp = ecrs.context.getComponent!(parse.cst.DiagnosticInfo)(customErr.tree.store, diags[0]);
+	assert(fp.string.contains(diagComp.message, "invalid statement", 0), "custom error message propagates verbatim");
+
+	auto expectErr = parse.vm.parseDocument(compiled, "x = 1; 999");
+	scope(exit) parse.vm.free(expectErr);
+	assert(!expectErr.ok, "unexpected number reports error");
+}
+
+@system unittest {
+	// Malformed extended PEG constructs report clean errors, and allocation refusal cleans up without leaking.
+	static immutable string[9] badExtended = [
+		"sepBy(a, b) <- a b\nstart <- sepBy('x')\n",
+		"loop(x) <- loop(x)\nstart <- loop('a')\n",
+		"start <- <super>\n",
+		"start <- 'a'{5,2}\n",
+		"@indent_policy(tabs: bogus)\nstart <- 'a'\n",
+		"start <- <unknown_builtin>\n",
+		"start <- <until()>\n",
+		"start ::= 'a'\n",
+		"start <- 'a' % ','\n",
+	];
+	foreach (bad; badExtended) {
+		parse.grammar.Grammar grammar;
+		scope(exit) parse.grammar.free(grammar);
+		auto loaded = parsePegInto(grammar, bad);
+		scope(exit) free(loaded);
+		assert(!loaded.ok, "invalid extended PEG syntax is rejected");
+		assert(fp.string.size(loaded.errorMessage) > 0, "rejected extended PEG sets errorMessage");
+	}
+
+	static immutable string oomPeg =
+		"@word(wc)\n@default_skip(ws)\n" ~
+		"pair(a, b) <- left:a ':' right:b\n" ~
+		"prog <- `kw` pair(ident, [a-z -- aeiou]{2}) !.\n" ~
+		"@token\nident <- !<reserved> [a-z]+\n" ~
+		"@token\nwc <- [a-z]\n" ~
+		"@skipped\nws <- [ \\t]*\n";
+	auto meta = buildPegMetaGrammar();
+	scope(exit) parse.grammar.free(meta);
+	auto compiledMeta = parse.grammar.compileGrammar(meta);
+	scope(exit) parse.grammar.free(compiledMeta);
+	auto parsedPeg = parse.vm.parseDocument(compiledMeta, oomPeg);
+	scope(exit) parse.vm.free(parsedPeg);
+	assert(parsedPeg.ok, "OOM extended PEG parses cleanly");
+
+	for (size_t budget = 0; budget < 64; ++budget) {
+		parse.grammar.Grammar trial;
+		immutable previous = fp.testing.limitAllocations(budget);
+		auto lowered = lowerPegCst(trial, compiledMeta, parsedPeg.tree.store, parsedPeg.tree.root);
 		fp.testing.restoreAllocator(previous);
 		immutable ok = lowered.ok;
 		free(lowered);

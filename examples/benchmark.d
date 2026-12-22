@@ -178,7 +178,7 @@ private void benchCompileAndCodegen() @trusted {
 		"  -- multiplicative:\n  | left mul <- '*'\n  | left div <- '/'\n" ~
 		"  -- additive:\n  | left add <- '+'\n  | left sub <- '-'\n" ~
 		"primary <- '(' ws expr ws ')' / num\n" ~
-		"@token\nnum <- [0-9]+\n@trivia\nws <- [ \\t\\r\\n]*\n";
+		"@token\nnum <- [0-9]+\n@skipped\nws <- [ \\t\\r\\n]*\n";
 
 	// 1. peg.peg compile
 	{
@@ -302,7 +302,7 @@ private void benchThroughput() @trusted {
 		"  -- multiplicative:\n  | left mul <- '*'\n  | left div <- '/'\n" ~
 		"  -- additive:\n  | left add <- '+'\n  | left sub <- '-'\n" ~
 		"primary <- '(' ws expr ws ')' / num\n" ~
-		"@token\nnum <- [0-9]+\n@trivia\nws <- [ \\t\\r\\n]*\n";
+		"@token\nnum <- [0-9]+\n@skipped\nws <- [ \\t\\r\\n]*\n";
 
 	// DOIR throughput at 4 KB, 32 KB, 128 KB
 	{
@@ -334,7 +334,7 @@ private void benchThroughput() @trusted {
 		}
 	}
 
-	// DOIR annotated (`@token` + `@trivia`) throughput at 4 KB, 32 KB, 128 KB
+	// DOIR annotated (`@token` + `@skipped`) throughput at 4 KB, 32 KB, 128 KB
 	{
 		parse.grammar.Grammar grammar;
 		scope(exit) parse.grammar.free(grammar);
@@ -369,7 +369,7 @@ private void benchThroughput() @trusted {
 		}
 	}
 
-	// DOIR annotated (`@token` + `@trivia` + `@inline` factoring helpers) throughput at 32 KB and 128 KB
+	// DOIR annotated (`@token` + `@skipped` + `@inline` factoring helpers) throughput at 32 KB and 128 KB
 	{
 		parse.grammar.Grammar grammar;
 		scope(exit) parse.grammar.free(grammar);

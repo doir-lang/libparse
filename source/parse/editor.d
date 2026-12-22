@@ -617,7 +617,7 @@ private bool collectFoldsRecursive(ref const parse.grammar.CompiledGrammar gramm
 		const rule = &grammar.rules[node.ruleId];
 		bool isFoldable = false;
 		FoldingKind foldKind = FoldingKind.block;
-		if (rule.delimiterKind != parse.grammar.DelimiterKind.none) {
+		if (rule.delimiterKind != parse.grammar.DelimiterKind.none || rule.layoutScope != parse.grammar.LayoutScopeKind.none) {
 			isFoldable = true;
 			foldKind = FoldingKind.block;
 		} else if (rule.role == parse.grammar.RuleRole.foldable) {
@@ -760,4 +760,76 @@ version(unittest) {
 	scope(exit) fp.string.free(rendered.get);
 	assert(fp.string.contains(rendered.get, "D001", 0), "rendered output includes diagnostic code");
 	assert(fp.string.contains(rendered.get, "broken.doir", 0), "rendered output includes filename");
+}
+
+@system unittest { // recursive @skipped @semantic(comment) emits one semantic token and fold across nested block comments
+	static import parse.peg;
+	static immutable string text = "@top\ndoc <- _ ident _ !.\n@token\n@semantic(identifier)\nident <- [a-z]+\n@skipped\n_ <- ([ \\t\\r\\n] / block_comment)*\n@skipped\n@semantic(comment)\nblock_comment <- '/*' (block_comment / (!'/*' !'*/' .))* '*/'\n";
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, text);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "recursive comment PEG parses");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "recursive comment grammar compiles");
+	static immutable string source = "/* outer /* inner\n   still inner */ end */\nalpha\n";
+	auto parsed = parse.vm.parseDocument(compiled, source);
+	scope(exit) parse.vm.free(parsed);
+	assert(parsed.ok, "nested block comment parses cleanly");
+	auto tokens = collectSemanticTokens(compiled, parsed.tree.store, parsed.tree.root);
+	scope(exit) fp.dynarray.free(tokens);
+	assert(fp.dynarray.size(tokens) == 2, "one comment token and one identifier token");
+	assert(tokens[0].kind == parse.grammar.SemanticKind.comment, "first token is nested block comment");
+	assert(tokens[0].startByte == 0, "comment token starts at byte 0");
+	assert(tokens[0].byteLength == 42, "comment token spans entire nested block comment");
+	assert(tokens[1].kind == parse.grammar.SemanticKind.identifier, "second token is identifier");
+	auto folds = collectFoldingRanges(compiled, parsed.tree.store, parsed.tree.root);
+	scope(exit) fp.dynarray.free(folds);
+	assert(fp.dynarray.size(folds) == 1, "one multiline fold emitted");
+	assert(folds[0].kind == FoldingKind.comment, "multiline nested comment folds");
+}
+
+@system unittest { // `@indent` and `@align` layout rules automatically emit FoldingKind.block folding ranges
+	static import parse.peg;
+	static immutable string pegText =
+		"doc <- item+ !.\n" ~
+		"item <- 'def' ' ' ident ':' '\\n' hws block '\\n'? / 'let' ' ' aligned '\\n'?\n" ~
+		"@indent\n" ~
+		"block <- stmt ('\\n' hws <same> stmt)*\n" ~
+		"stmt <- ident\n" ~
+		"@align\n" ~
+		"aligned <- stmt ('\\n' hws <same> stmt)*\n" ~
+		"@token\n" ~
+		"ident <- [a-z]+\n" ~
+		"@skipped\n" ~
+		"hws <- [ \\t]*\n";
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, pegText);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "layout folding grammar loads");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "layout folding grammar compiles");
+
+	static immutable string source =
+		"def foo:\n" ~
+		"  one\n" ~
+		"  two\n" ~
+		"let alpha\n" ~
+		"    beta\n";
+	auto parsed = parse.vm.parseDocument(compiled, source);
+	scope(exit) parse.vm.free(parsed);
+	assert(parsed.ok, "indented and aligned source parses cleanly");
+
+	auto folds = collectFoldingRanges(compiled, parsed.tree.store, parsed.tree.root);
+	scope(exit) fp.dynarray.free(folds);
+	assert(fp.dynarray.size(folds) == 2, "both @indent block and @align block emit folding ranges");
+	assert(folds[0].kind == FoldingKind.block, "@indent rule folds as FoldingKind.block");
+	assert(folds[1].kind == FoldingKind.block, "@align rule folds as FoldingKind.block");
+	assert(folds[0].startLine == 2, "@indent fold starts on first indented line");
+	assert(folds[0].endLine == 3, "@indent fold ends on last indented line");
+	assert(folds[1].startLine == 4, "@align fold starts on first aligned line");
+	assert(folds[1].endLine == 5, "@align fold ends on last aligned line");
 }

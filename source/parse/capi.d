@@ -941,6 +941,61 @@ export extern(C) int parse_tree_render_diagnostics(const(ParseTree)* tree, const
 	return exportHeapString(fp.string.slice(rendered.get), out_text, out_len);
 }
 
+/// Looks up a compiled named CST child field id by name, returning `ushort.max` (`UINT16_MAX`) if absent.
+///
+/// Params:
+///   compiled = Compiled grammar handle.
+///   field_name = Field name pointer.
+///   field_name_len = Byte length of `field_name` (`0` measures via NUL terminator).
+///
+/// Returns: Compiled field id, or `ushort.max`.
+///
+/// Examples:
+/// ---
+/// assert(parse_compiled_field_id(null, "name".ptr, 4) == ushort.max);
+/// ---
+export extern(C) ushort parse_compiled_field_id(const(ParseCompiled)* compiled, const(char)* field_name, size_t field_name_len) @trusted {
+	if (compiled is null || field_name is null) return parse.grammar.invalidField;
+	return parse.grammar.findCompiledField(compiled.compiled, sliceInput(field_name, field_name_len));
+}
+
+/// Returns the named child field id attached to `entity_id` in `tree`, or `ushort.max` if unlabeled.
+///
+/// Params:
+///   tree = Tree handle to inspect.
+///   entity_id = CST node entity id.
+///
+/// Returns: Field id on `entity_id`, or `ushort.max`.
+///
+/// Examples:
+/// ---
+/// assert(parse_tree_node_field(null, 0) == ushort.max);
+/// ---
+export extern(C) ushort parse_tree_node_field(const(ParseTree)* tree, uint entity_id) @trusted {
+	if (tree is null) return parse.grammar.invalidField;
+	return parse.cst.fieldOf(tree.result.tree.store, cast(ecrs.registry.EntityId) entity_id);
+}
+
+/// Returns the `occurrence`-th direct child of `entity_id` labeled with `field_id`, or `uint.max` (`UINT32_MAX`) if absent.
+///
+/// Params:
+///   tree = Tree handle to inspect.
+///   entity_id = Parent CST node entity id.
+///   field_id = Field id returned by `parse_compiled_field_id`.
+///   occurrence = Zero-based match index when repeated.
+///
+/// Returns: Child entity id, or `uint.max`.
+///
+/// Examples:
+/// ---
+/// assert(parse_tree_child_by_field(null, 0, 0, 0) == uint.max);
+/// ---
+export extern(C) uint parse_tree_child_by_field(const(ParseTree)* tree, uint entity_id, ushort field_id, size_t occurrence) @trusted {
+	if (tree is null) return uint.max;
+	immutable child = parse.cst.findChildByField(tree.result.tree.store, cast(ecrs.registry.EntityId) entity_id, field_id, occurrence);
+	return child == ecrs.registry.invalidEntity ? uint.max : cast(uint) child;
+}
+
 /// Frees a heap string returned by `parse_tree_print_lossless` or `parse_tree_render_diagnostics`.
 ///
 /// Params:
@@ -1136,4 +1191,39 @@ private bool copyFixitSet(ref const parse.fixit.FixitSet source, ref parse.fixit
 	assert(pegFixDiag.has_fix == 1, "declarative @fixit carries quick-fix");
 	assert(pegFixDiag.code[0 .. pegFixDiag.code_len] == "C001", "declarative @fixit code matches");
 	assert(pegFixDiag.fix_replacement[0 .. pegFixDiag.fix_replacement_len] == "let item = 7", "declarative @fixit splices metavariables verbatim");
+
+	// Named CST child field queries through the C ABI (`parse_compiled_field_id`, `parse_tree_node_field`, `parse_tree_child_by_field`).
+	auto fieldGrammar = parse_grammar_create();
+	assert(fieldGrammar !is null, "field C grammar creates");
+	scope(exit) parse_grammar_destroy(fieldGrammar);
+	static immutable string fieldPeg =
+		"assign <- target:ident '=' value:num (',' value:num)* !.\n" ~
+		"@token\nident <- [a-z]+\n" ~
+		"@token\nnum <- [0-9]+\n";
+	assert(parse_grammar_load_peg(fieldGrammar, fieldPeg.ptr, fieldPeg.length) == ParseStatus.PARSE_OK, "field PEG loads via C ABI");
+	ParseCompiled* fieldCompiled = null;
+	assert(parse_grammar_compile(fieldGrammar, &fieldCompiled) == ParseStatus.PARSE_OK, "field grammar compiles via C ABI");
+	scope(exit) parse_compiled_destroy(fieldCompiled);
+
+	immutable targetField = parse_compiled_field_id(fieldCompiled, "target".ptr, 6);
+	immutable valueField = parse_compiled_field_id(fieldCompiled, "value".ptr, 5);
+	assert(targetField != ushort.max, "target field id resolves via C ABI");
+	assert(valueField != ushort.max, "value field id resolves via C ABI");
+	assert(parse_compiled_field_id(fieldCompiled, "missing".ptr, 7) == ushort.max, "unknown field returns ushort.max");
+
+	ParseTree* fieldTree = null;
+	assert(parse_run(fieldCompiled, "foo=10,20".ptr, 9, &fieldTree) == ParseStatus.PARSE_OK, "field input parses via C ABI");
+	scope(exit) parse_tree_destroy(fieldTree);
+	assert(parse_tree_is_ok(fieldTree) == 1, "field input parses cleanly");
+	immutable fieldRoot = parse_tree_root(fieldTree);
+	immutable targetEntity = parse_tree_child_by_field(fieldTree, fieldRoot, targetField, 0);
+	immutable firstValue = parse_tree_child_by_field(fieldTree, fieldRoot, valueField, 0);
+	immutable secondValue = parse_tree_child_by_field(fieldTree, fieldRoot, valueField, 1);
+	assert(targetEntity != uint.max, "target field child locates via C ABI");
+	assert(firstValue != uint.max, "first value field child locates via C ABI");
+	assert(secondValue != uint.max, "second value field child locates via C ABI");
+	assert(parse_tree_child_by_field(fieldTree, fieldRoot, valueField, 2) == uint.max, "out-of-range field occurrence returns uint.max");
+	assert(parse_tree_node_field(fieldTree, targetEntity) == targetField, "target child carries targetField");
+	assert(parse_tree_node_field(fieldTree, secondValue) == valueField, "second value child carries valueField");
+	assert(parse_tree_node_field(fieldTree, fieldRoot) == ushort.max, "root has no field");
 }

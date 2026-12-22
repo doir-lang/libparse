@@ -39,8 +39,6 @@ version(unittest) {
 	scope(exit) parse.peg.free(plusLoaded);
 	assert(plusLoaded.ok, "doir_plus.peg extends doir.peg");
 
-	immutable rawHook = parse.grammar.registerLexicalHook(grammar, "raw_string", &parse.grammar.matchMultiQuoteRawString);
-	assert(parse.grammar.bindRuleToHook(grammar, "RawString", rawHook), "RawString binds to multi-quote lexical hook");
 	parse.grammar.setStartRule(grammar, parse.grammar.findRule(grammar, "plus_program"));
 	parse.grammar.setRuleDelimiter(grammar, parse.grammar.findRule(grammar, "plus_block"), parse.grammar.DelimiterKind.braces);
 	parse.grammar.setRuleTopLevel(grammar, parse.grammar.findRule(grammar, "statement"), parse.grammar.TopLevelPolicy.topLevelItem);

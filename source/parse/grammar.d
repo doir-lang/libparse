@@ -36,6 +36,15 @@ alias HookId = ushort;
 /// Identifier of a Pratt expression table.
 alias PrattId = ushort;
 
+/// Identifier of a named capture slot (`$name`) in the backtrackable context arena.
+alias CaptureSlotId = ushort;
+
+/// Identifier of a named CST child field (`field:expr`).
+alias FieldId = ushort;
+
+/// Identifier of a scoped boolean layout/mode flag (`@with(flag)` / `<if(flag)>`).
+alias FlagId = ushort;
+
 /// Sentinel indicating no rule.
 enum RuleId invalidRule = uint.max;
 
@@ -53,6 +62,15 @@ enum HookId noHook = ushort.max;
 
 /// Sentinel indicating no Pratt table.
 enum PrattId invalidPratt = ushort.max;
+
+/// Sentinel indicating no capture slot.
+enum CaptureSlotId invalidCaptureSlot = ushort.max;
+
+/// Sentinel indicating no CST field label.
+enum FieldId invalidField = ushort.max;
+
+/// Sentinel indicating no scoped mode flag.
+enum FlagId invalidFlag = ushort.max;
 
 /// Sentinel indicating no predictive jump target in a `PredictTable`.
 enum uint noTarget = uint.max;
@@ -78,6 +96,18 @@ enum size_t maxCharClassRanges = 4096;
 /// Maximum number of interned failure labels in a single grammar (`ushort.max` reserved for `invalidLabel`).
 enum size_t maxLabelCount = ushort.max;
 
+/// Maximum number of interned capture slots in a single grammar.
+enum size_t maxCaptureSlots = 4096;
+
+/// Maximum number of interned CST field labels in a single grammar.
+enum size_t maxFieldCount = 4096;
+
+/// Maximum number of interned scoped mode flags in a single grammar.
+enum size_t maxFlagCount = 4096;
+
+/// Maximum explicit repetition count permitted by bounded `{m,n}` syntax.
+enum size_t maxRepetitionCount = 64;
+
 /// Expression node tag inside a `Grammar`.
 enum ExprKind : ubyte {
 	empty, /// Epsilon: succeeds consuming zero bytes.
@@ -98,6 +128,69 @@ enum ExprKind : ubyte {
 	pratt, /// Built-in Pratt precedence-climbing expression.
 	lexicalHook, /// Invokes a registered context-sensitive lexical hook callback.
 	token, /// Wraps a child expression as an explicit leaf token.
+	never, /// Always fails consuming zero bytes (`<never>`).
+	capture, /// Captures matched byte span of `first` (`ExprId`) into slot `second` (`CaptureSlotId`).
+	backref, /// Matches active captured slice of slot `first` (`CaptureSlotId`) under `second` (`BackrefMode`).
+	contextScope, /// Saves and restores the VM context stack head around `first` (`ExprId`).
+	layoutOp, /// Column, indentation, or scoped flag operation `first` (`LayoutOpKind`) with optional `second` (`FlagId`).
+	field, /// Attaches CST field label `second` (`FieldId`) to the child matched by `first` (`ExprId`).
+	failMessage, /// Commits and raises failure with `customErrors[first]` and optional label `second` (`LabelId`).
+	namedHook, /// Deferred `@hook(name)` referencing `hookNames[first]`, resolved to `HookId` during `compileGrammar`.
+	reservedWord, /// Deferred `<reserved>` matching any registered keyword in `Grammar.reservedKeywords` at a word boundary.
+}
+
+/// Lifetime scope policy for a `capture` expression.
+enum CaptureScopeKind : ubyte {
+	local, /// Scoped automatically to the enclosing rule or explicit `contextScope`.
+	dynamic, /// Persists across rule calls until an enclosing `contextScope` exits or backtracks.
+}
+
+/// Byte comparison policy for a `backref` expression.
+enum BackrefMode : ubyte {
+	exact, /// Exact byte-for-byte comparison (`$name`).
+	caseInsensitive, /// ASCII case-insensitive comparison (`i$name`).
+}
+
+/// Column, indentation, or scoped mode-flag operation executed by `ExprKind.layoutOp`.
+enum LayoutOpKind : ubyte {
+	sol, /// Start of line (`offset == 0 || source[offset - 1] == '\n'`).
+	alignCol, /// Pushes the current visual column onto the indentation stack.
+	indentMore, /// Requires current visual column to exceed the active indentation and pushes it.
+	checkSame, /// Zero-width predicate requiring current visual column to equal the active indentation.
+	checkMore, /// Zero-width predicate requiring current visual column to exceed the active indentation.
+	checkGe, /// Zero-width predicate requiring current visual column to be at least the active indentation.
+	checkLt, /// Zero-width predicate requiring current visual column to be strictly less than the active indentation.
+	setFlag, /// Enables scoped boolean mode flag `second` (`FlagId`).
+	clearFlag, /// Disables scoped boolean mode flag `second` (`FlagId`).
+	checkFlag, /// Zero-width predicate succeeding when scoped mode flag `second` is enabled.
+	checkNotFlag, /// Zero-width predicate succeeding when scoped mode flag `second` is disabled.
+}
+
+/// Rule-level layout scope policy configured by `@align` or `@indent`.
+enum LayoutScopeKind : ubyte {
+	none, /// No automatic rule-level indentation scope.
+	align_, /// Pushes current visual column on rule entry and pops it on exit (`@align`).
+	indent, /// Requires column > active indent on rule entry, pushes it, and pops on exit (`@indent`).
+}
+
+/// Rule-level scoped mode flag policy configured by `@with(flag)` or `@without(flag)`.
+enum FlagScopeMode : ubyte {
+	none, /// No automatic flag change on rule entry.
+	enable, /// Enables the rule's `withFlag` for the duration of the rule (`@with(flag)`).
+	disable, /// Disables the rule's `withFlag` for the duration of the rule (`@without(flag)`).
+}
+
+/// Tab measurement policy used by layout column computations.
+enum TabPolicy : ubyte {
+	spaces, /// Counts each `\t` as 1 column.
+	tabstop, /// Advances `\t` to the next multiple of `tabWidth`.
+	reject, /// Fails layout predicates whenever a `\t` appears in the line prefix.
+}
+
+/// Grammar-wide indentation measurement policy (`@indent_policy(...)`).
+struct IndentPolicy {
+	TabPolicy tabs = TabPolicy.tabstop; /// How `\t` characters advance the visual column.
+	ubyte tabWidth = 8; /// Tab stop width when `tabs == TabPolicy.tabstop`.
 }
 
 /// Structural role of a rule for CST classification and editor queries.
@@ -161,6 +254,7 @@ enum OperatorKind : ubyte {
 	infixRight, /// Right-associative binary operator.
 	infixNonAssoc, /// Non-associative binary operator (rejects unparenthesized chaining at the same precedence level).
 	postfix, /// Unary postfix operator with `leftPower`.
+	ternary, /// Right-associative mixfix/ternary operator (such as `? expr :`) with arity 3.
 }
 
 /// How a `PrattSpec` selects the trivia rule skipped around operators.
@@ -193,6 +287,8 @@ enum WarningKind : ubyte {
 	leftRecursion, /// A rule can invoke itself without consuming input.
 	undefinedRule, /// A rule reference targets a rule with no body.
 	invalidPratt, /// A Pratt extension references an unknown target rule or anchor, or exceeds the tier limit.
+	undefinedHook, /// A `@hook(name)` annotation references a lexical hook that was not registered.
+	unboundBackref, /// A backreference `$name` references a capture slot that is never captured in the grammar.
 }
 
 /// Compilation strategy for a `FixitExample`.
@@ -278,6 +374,18 @@ enum OpCode : ubyte {
 	closeToken, /// Closes the active leaf token.
 	captureMetaStart, /// Starts capturing metavariable slot `operand` in an error production.
 	captureMetaEnd, /// Ends capturing metavariable slot `operand` in an error production.
+	failNever, /// Fails unconditionally without advancing (`ExprKind.never`).
+	failMessage, /// Commits and raises failure with `customErrors[operand]` and optional label `aux` (`ushort.max` = `invalidLabel`).
+	scopeEnter, /// Pushes a backtrackable context scope marker onto `contextArena`.
+	scopeExit, /// Restores the VM context stack head to the matching `scopeEnter` marker.
+	captureBegin, /// Records the current input offset before capturing slot `operand`.
+	captureEnd, /// Commits the span since `captureBegin` into slot `operand` on `contextArena`.
+	matchBackref, /// Matches the active captured slice of slot `operand` (`flags`: `BackrefMode`).
+	scanUntilBackref, /// Scans bytes until the active captured slice of slot `operand` (`flags`: bit 0 = exact-run guard byte in `aux`, bit 1 = case-insensitive).
+	layoutOp, /// Executes `LayoutOpKind` in `aux` with optional `FlagId` in `operand`.
+	fieldBegin, /// Records the event stream mark before labeled child field `operand` (`FieldId`).
+	fieldEnd, /// Attaches `FieldId` in `operand` to the CST child emitted since `fieldBegin`.
+	matchKeywordSet, /// Matches any keyword in `keywordSets[operand]` (longest-first) respecting its optional word boundary.
 }
 
 /// 256-bit byte set tracking `FIRST` or `FOLLOW` lead bytes alongside nullability and end-of-input membership.
@@ -297,10 +405,24 @@ struct LexicalMatch {
 /// Context-sensitive lexical hook callback invoked by `OpCode.lexicalHook`.
 alias LexicalHookFn = LexicalMatch function(const(char)[] source, size_t offset, void* userData) @nogc nothrow;
 
+/// Backtrack-safe read/push view into the VM context arena passed to `ContextHookFn` callbacks.
+struct ContextHookView {
+	void* vmState = null; /// Opaque VM state handle forwarded to the helper callbacks below.
+	const(char)[] function(void* vmState, CaptureSlotId slot) @nogc nothrow peekCapture = null; /// Returns the active captured slice for `slot`, or null if unbound.
+	bool function(void* vmState, CaptureSlotId slot, size_t startByte, size_t endByte) @nogc nothrow pushCapture = null; /// Pushes a backtrackable capture span onto `slot`.
+	size_t function(void* vmState) @nogc nothrow currentIndent = null; /// Returns the active top indentation column (`0` when empty).
+	size_t function(void* vmState, size_t offset) @nogc nothrow columnAt = null; /// Computes the visual column at `offset` under `CompiledGrammar.indentPolicy`.
+	bool function(void* vmState, FlagId flag) @nogc nothrow isFlagSet = null; /// Reports whether scoped mode `flag` is active.
+}
+
+/// Backtrack-safe context-sensitive lexical hook callback receiving a `ContextHookView`.
+alias ContextHookFn = LexicalMatch function(const(char)[] source, size_t offset, void* userData, ref ContextHookView context) @nogc nothrow;
+
 /// Registered lexical hook entry stored in a `Grammar` or `CompiledGrammar`.
 struct LexicalHookEntry {
-	LexicalHookFn callback = null; /// Matcher function pointer.
-	void* userData = null; /// Opaque caller pointer passed to `callback`.
+	LexicalHookFn callback = null; /// Stateless matcher function pointer (or null when `contextCallback` is set).
+	ContextHookFn contextCallback = null; /// Backtrack-safe context-aware matcher function pointer (or null when `callback` is set).
+	void* userData = null; /// Opaque caller pointer passed to `callback` or `contextCallback`.
 	fp.string.String name; /// Owned hook name.
 	TokenKind tokenKind = invalidToken; /// Default token kind when the callback leaves `tokenKind` unset.
 }
@@ -369,14 +491,19 @@ struct RuleDef {
 	fp.string.String name; /// Owned rule name.
 	fp.string.String actionName; /// Owned `@action(name)` identifier or optional inline dialect tag.
 	fp.string.String actionSource; /// Owned verbatim inline `{ ... }` action source text, if any.
+	fp.string.String expectLabel; /// Optional human-readable `@expect("...")` name for diagnostics.
+	fp.string.String hookName; /// Optional deferred `@hook(name)` lexical hook name resolved during compilation.
 	ExprId bodyExpr = invalidExpr; /// Root expression id of the rule body.
 	LabelId recoveryLabel = invalidLabel; /// Optional rule-level recovery label.
 	ExprId recoveryExpr = invalidExpr; /// Optional rule-level recovery expression.
+	FlagId withFlag = invalidFlag; /// Optional scoped mode flag modified on rule entry (`@with`/`@without`).
 	RuleRole role = RuleRole.syntax; /// Structural role of the rule.
 	SemanticKind semanticKind = SemanticKind.none; /// Editor semantic token classification.
 	DelimiterKind delimiterKind = DelimiterKind.none; /// Balanced delimiter pair, if any.
 	TopLevelPolicy topLevel = TopLevelPolicy.normal; /// Whether this rule is a top-level item anchor.
 	ActionKind actionKind = ActionKind.none; /// Attached semantic action kind.
+	LayoutScopeKind layoutScope = LayoutScopeKind.none; /// Optional rule-level `@align` or `@indent` scope.
+	FlagScopeMode flagScopeMode = FlagScopeMode.none; /// Whether `withFlag` is enabled or disabled during this rule.
 }
 
 /// Static lint warning or fatal error collected while compiling a grammar.
@@ -401,10 +528,19 @@ struct Grammar {
 	fp.dynarray.DynamicArray!PrattTier prattTiers; /// Inline precedence tiers declared on Pratt tables (tightest-first).
 	fp.dynarray.DynamicArray!PrattRuleOp prattRuleOps; /// Declarative tiered and `@extend` Pratt operators resolved at compile time.
 	fp.dynarray.DynamicArray!(fp.string.String) labels; /// Interned failure and recovery label names.
+	fp.dynarray.DynamicArray!(fp.string.String) captureSlots; /// Interned capture slot names (`$name`).
+	fp.dynarray.DynamicArray!(fp.string.String) fields; /// Interned CST child field names (`field:expr`).
+	fp.dynarray.DynamicArray!(fp.string.String) flags; /// Interned scoped mode flag names (`@with(flag)`).
+	fp.dynarray.DynamicArray!(fp.string.String) customErrors; /// Interned explicit `^fail("...")` diagnostic messages.
+	fp.dynarray.DynamicArray!(fp.string.String) hookNames; /// Interned deferred `@hook(name)` names referenced by `ExprKind.namedHook`.
+	fp.dynarray.DynamicArray!(fp.string.String) reservedKeywords; /// Auto-collected keywords for `<reserved>` word-boundary matching.
 	fp.dynarray.DynamicArray!LexicalHookEntry hooks; /// Registered lexical hook callbacks.
 	FixitSet fixits; /// Declarative `bad` -> `good` fix-it examples loaded from `.peg` or added programmatically.
 	RuleId startRule = invalidRule; /// Entry rule id.
 	RuleId triviaRule = invalidRule; /// Optional grammar-wide trivia rule id.
+	RuleId wordContinueRule = invalidRule; /// Optional word-continuation rule set by `@word(rule)`.
+	RuleId defaultSkipRule = invalidRule; /// Optional default auto-skip rule set by `@default_skip(rule)`.
+	IndentPolicy indentPolicy; /// Tab and column measurement policy for layout rules.
 }
 
 /// One compiled 8-byte bytecode instruction executed by `parse.vm`.
@@ -421,7 +557,7 @@ struct PredictTable {
 	uint eofTarget = noTarget; /// Target PC at end-of-input, or `noTarget`.
 }
 
-/// Fast ASCII whitespace scanner descriptor for `@trivia` rules (`OpCode.skipTriviaFast`).
+/// Fast ASCII whitespace scanner descriptor for `@skipped` rules (`OpCode.skipTriviaFast`).
 struct FastTriviaSpec {
 	ulong[2] wsAsciiBits = [0, 0]; /// 128-bit ASCII bitmap for whitespace bytes scanned inline.
 	ulong[2] bailoutAsciiBits = [0, 0]; /// 128-bit ASCII bitmap for comment/secondary branch starters requiring full rule execution.
@@ -456,6 +592,7 @@ struct CompiledRule {
 	fp.string.String name; /// Owned rule name.
 	fp.string.String actionName; /// Copied `@action(name)` identifier or optional inline dialect tag.
 	fp.string.String actionSource; /// Copied verbatim inline `{ ... }` action source text, if any.
+	fp.string.String expectLabel; /// Copied `@expect("...")` human-readable label, if any.
 	ByteSet firstSet; /// Computed `FIRST` byte set.
 	ByteSet followSet; /// Computed `FOLLOW` byte set for panic synchronization.
 	uint entryPc = noTarget; /// Bytecode entry point PC.
@@ -469,10 +606,12 @@ struct CompiledRule {
 	DelimiterKind delimiterKind = DelimiterKind.none; /// Balanced delimiter pair, if any.
 	TopLevelPolicy topLevel = TopLevelPolicy.normal; /// Whether this rule is a top-level item.
 	ActionKind actionKind = ActionKind.none; /// Attached semantic action kind.
+	LayoutScopeKind layoutScope = LayoutScopeKind.none; /// Rule-level `@align` or `@indent` scope, if any.
 	ubyte fastFirstByte = 0; /// Optional non-zero ASCII byte when this simple `@token` rule's first choice arm is a single literal byte.
-	bool isLeafTrivia = false; /// True when this trivia rule contains no non-inlined nested rule references.
-	bool isPureTrivia = false; /// True when this trivia rule only references other `@trivia` or `@inline` rules and needs no wrapper CST entity.
+	bool isLeafTrivia = false; /// True when this trivia rule emits one leaf trivia span (no non-inlined nested rules, or carries an explicit `semanticKind`).
+	bool isPureTrivia = false; /// True when this trivia rule only references other `@skipped` or `@inline` rules and needs no wrapper CST entity.
 	bool isSimpleToken = false; /// True when this `@token` rule has no action or rule-level recovery and emits a single `leafToken`.
+	bool isContextDependent = false; /// True when this rule reads enclosing layout, flag, or cross-rule capture state.
 }
 
 /// Self-contained compiled grammar ready for bytecode execution by `parse.vm`.
@@ -494,10 +633,17 @@ struct CompiledGrammar {
 	fp.dynarray.DynamicArray!PrattSpec prattSpecs; /// Copied Pratt tables.
 	fp.dynarray.DynamicArray!PrattOperator prattOperators; /// Copied Pratt operators with compiled entry PCs.
 	fp.dynarray.DynamicArray!(fp.string.String) labels; /// Copied failure label names.
+	fp.dynarray.DynamicArray!(fp.string.String) captureSlots; /// Copied capture slot names (`$name`).
+	fp.dynarray.DynamicArray!(fp.string.String) fields; /// Copied CST child field names (`field:expr`).
+	fp.dynarray.DynamicArray!(fp.string.String) flags; /// Copied scoped mode flag names.
+	fp.dynarray.DynamicArray!(fp.string.String) customErrors; /// Copied explicit `^fail("...")` diagnostic messages.
 	fp.dynarray.DynamicArray!LexicalHookEntry hooks; /// Copied lexical hooks.
 	fp.dynarray.DynamicArray!GrammarWarning warnings; /// Static lint warnings and compile errors.
 	RuleId startRule = invalidRule; /// Entry rule id.
 	RuleId triviaRule = invalidRule; /// Optional trivia rule id.
+	IndentPolicy indentPolicy; /// Copied indentation measurement policy.
+	bool usesContextState = false; /// True if the compiled bytecode uses captures, backreferences, layout ops, mode flags, or context hooks.
+	bool hasFields = false; /// True if the compiled bytecode emits CST child field labels.
 	bool ok = false; /// True if compilation succeeded with no fatal errors or allocation refusals.
 }
 
@@ -528,6 +674,12 @@ void free(ref Grammar grammar) @trusted {
 	fp.dynarray.free(grammar.prattTiers);
 	fp.dynarray.free(grammar.prattRuleOps);
 	fp.dynarray.free(grammar.labels);
+	fp.dynarray.free(grammar.captureSlots);
+	fp.dynarray.free(grammar.fields);
+	fp.dynarray.free(grammar.flags);
+	fp.dynarray.free(grammar.customErrors);
+	fp.dynarray.free(grammar.hookNames);
+	fp.dynarray.free(grammar.reservedKeywords);
 	fp.dynarray.free(grammar.hooks);
 	free(grammar.fixits);
 	grammar = Grammar.init;
@@ -587,6 +739,10 @@ void free(ref CompiledGrammar compiled) @trusted {
 	fp.dynarray.free(compiled.prattSpecs);
 	fp.dynarray.free(compiled.prattOperators);
 	fp.dynarray.free(compiled.labels);
+	fp.dynarray.free(compiled.captureSlots);
+	fp.dynarray.free(compiled.fields);
+	fp.dynarray.free(compiled.flags);
+	fp.dynarray.free(compiled.customErrors);
 	fp.dynarray.free(compiled.hooks);
 	fp.dynarray.free(compiled.warnings);
 	compiled = CompiledGrammar.init;
@@ -1141,6 +1297,368 @@ LabelId internLabel(ref Grammar grammar, const(char)[] name) @trusted {
 	return cast(LabelId)(fp.dynarray.size(grammar.labels) - 1);
 }
 
+/// Interns a named capture slot (`$name`), returning its `CaptureSlotId` or `invalidCaptureSlot` on refusal.
+///
+/// Params:
+///   grammar = Target grammar.
+///   name = Non-empty capture slot name without leading `$`.
+///
+/// Returns: Existing or newly allocated `CaptureSlotId`, or `invalidCaptureSlot` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable slot = internCaptureSlot(grammar, "quote");
+/// assert(slot != invalidCaptureSlot);
+/// assert(internCaptureSlot(grammar, "quote") == slot);
+/// ---
+CaptureSlotId internCaptureSlot(ref Grammar grammar, const(char)[] name) @trusted {
+	assert(name.length > 0, "capture slot name must not be empty");
+
+	foreach (i; 0 .. fp.dynarray.size(grammar.captureSlots))
+		if (fp.string.equal(grammar.captureSlots[i], name)) return cast(CaptureSlotId) i;
+	if (fp.dynarray.size(grammar.captureSlots) >= maxCaptureSlots) return invalidCaptureSlot;
+	fp.string.String copied;
+	if (!cloneStringField(copied, name)) return invalidCaptureSlot;
+	if (!fp.dynarray.pushBack(grammar.captureSlots, copied)) return invalidCaptureSlot;
+	return cast(CaptureSlotId)(fp.dynarray.size(grammar.captureSlots) - 1);
+}
+
+/// Looks up capture slot `name` in `compiled`, returning `invalidCaptureSlot` if absent.
+///
+/// Params:
+///   compiled = Compiled grammar to inspect.
+///   name = Capture slot name without leading `$`.
+///
+/// Returns: Matching `CaptureSlotId`, or `invalidCaptureSlot`.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable slot = internCaptureSlot(grammar, "q");
+/// immutable rule = addRule(grammar, "r");
+/// setRuleBody(grammar, rule, exprCapture(grammar, exprLiteral(grammar, "a"), slot));
+/// setStartRule(grammar, rule);
+/// auto compiled = compileGrammar(grammar);
+/// scope(exit) free(compiled);
+/// assert(findCompiledCaptureSlot(compiled, "q") == slot);
+/// ---
+CaptureSlotId findCompiledCaptureSlot(ref const CompiledGrammar compiled, const(char)[] name) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(compiled.captureSlots))
+		if (fp.string.equal(compiled.captureSlots[i], name)) return cast(CaptureSlotId) i;
+	return invalidCaptureSlot;
+}
+
+/// Interns a named CST child field (`field:expr`), returning its `FieldId` or `invalidField` on refusal.
+///
+/// Params:
+///   grammar = Target grammar.
+///   name = Non-empty field name.
+///
+/// Returns: Existing or newly allocated `FieldId`, or `invalidField` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable field = internField(grammar, "cond");
+/// assert(field != invalidField);
+/// assert(internField(grammar, "cond") == field);
+/// ---
+FieldId internField(ref Grammar grammar, const(char)[] name) @trusted {
+	assert(name.length > 0, "field name must not be empty");
+
+	foreach (i; 0 .. fp.dynarray.size(grammar.fields))
+		if (fp.string.equal(grammar.fields[i], name)) return cast(FieldId) i;
+	if (fp.dynarray.size(grammar.fields) >= maxFieldCount) return invalidField;
+	fp.string.String copied;
+	if (!cloneStringField(copied, name)) return invalidField;
+	if (!fp.dynarray.pushBack(grammar.fields, copied)) return invalidField;
+	return cast(FieldId)(fp.dynarray.size(grammar.fields) - 1);
+}
+
+/// Looks up CST field `name` in `compiled`, returning `invalidField` if absent.
+///
+/// Params:
+///   compiled = Compiled grammar to inspect.
+///   name = Field name to search for.
+///
+/// Returns: Matching `FieldId`, or `invalidField`.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable field = internField(grammar, "lhs");
+/// immutable rule = addRule(grammar, "r");
+/// setRuleBody(grammar, rule, exprField(grammar, exprLiteral(grammar, "a"), field));
+/// setStartRule(grammar, rule);
+/// auto compiled = compileGrammar(grammar);
+/// scope(exit) free(compiled);
+/// assert(findCompiledField(compiled, "lhs") == field);
+/// ---
+FieldId findCompiledField(ref const CompiledGrammar compiled, const(char)[] name) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(compiled.fields))
+		if (fp.string.equal(compiled.fields[i], name)) return cast(FieldId) i;
+	return invalidField;
+}
+
+/// Interns a scoped mode flag (`@with(flag)`), returning its `FlagId` or `invalidFlag` on refusal.
+///
+/// Params:
+///   grammar = Target grammar.
+///   name = Non-empty flag name.
+///
+/// Returns: Existing or newly allocated `FlagId`, or `invalidFlag` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable flag = internFlag(grammar, "free_layout");
+/// assert(flag != invalidFlag);
+/// assert(internFlag(grammar, "free_layout") == flag);
+/// ---
+FlagId internFlag(ref Grammar grammar, const(char)[] name) @trusted {
+	assert(name.length > 0, "flag name must not be empty");
+
+	foreach (i; 0 .. fp.dynarray.size(grammar.flags))
+		if (fp.string.equal(grammar.flags[i], name)) return cast(FlagId) i;
+	if (fp.dynarray.size(grammar.flags) >= maxFlagCount) return invalidFlag;
+	fp.string.String copied;
+	if (!cloneStringField(copied, name)) return invalidFlag;
+	if (!fp.dynarray.pushBack(grammar.flags, copied)) return invalidFlag;
+	return cast(FlagId)(fp.dynarray.size(grammar.flags) - 1);
+}
+
+/// Looks up scoped mode flag `name` in `compiled`, returning `invalidFlag` if absent.
+///
+/// Params:
+///   compiled = Compiled grammar to inspect.
+///   name = Flag name to search for.
+///
+/// Returns: Matching `FlagId`, or `invalidFlag`.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable flag = internFlag(grammar, "paren");
+/// immutable rule = addRule(grammar, "r");
+/// setRuleBody(grammar, rule, exprLiteral(grammar, "a"));
+/// setStartRule(grammar, rule);
+/// auto compiled = compileGrammar(grammar);
+/// scope(exit) free(compiled);
+/// assert(findCompiledFlag(compiled, "paren") == flag);
+/// ---
+FlagId findCompiledFlag(ref const CompiledGrammar compiled, const(char)[] name) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(compiled.flags))
+		if (fp.string.equal(compiled.flags[i], name)) return cast(FlagId) i;
+	return invalidFlag;
+}
+
+/// Interns an explicit `^fail("...")` error message, returning its index or `uint.max` on refusal.
+///
+/// Params:
+///   grammar = Target grammar.
+///   message = Non-empty diagnostic message.
+///
+/// Returns: Index into `grammar.customErrors`, or `uint.max` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable idx = internCustomError(grammar, "use 0o for octal");
+/// assert(idx == 0);
+/// assert(internCustomError(grammar, "use 0o for octal") == 0);
+/// ---
+uint internCustomError(ref Grammar grammar, const(char)[] message) @trusted {
+	assert(message.length > 0, "custom error message must not be empty");
+
+	foreach (i; 0 .. fp.dynarray.size(grammar.customErrors))
+		if (fp.string.equal(grammar.customErrors[i], message)) return cast(uint) i;
+	fp.string.String copied;
+	if (!cloneStringField(copied, message)) return uint.max;
+	if (!fp.dynarray.pushBack(grammar.customErrors, copied)) return uint.max;
+	return cast(uint)(fp.dynarray.size(grammar.customErrors) - 1);
+}
+
+/// Registers `keyword` in `grammar.reservedKeywords` for `<reserved>` matching.
+///
+/// Params:
+///   grammar = Target grammar.
+///   keyword = Non-empty keyword text.
+///
+/// Returns: True on success (or if already present), or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// assert(addReservedKeyword(grammar, "return"));
+/// assert(addReservedKeyword(grammar, "return"));
+/// assert(fp.dynarray.size(grammar.reservedKeywords) == 1);
+/// ---
+bool addReservedKeyword(ref Grammar grammar, const(char)[] keyword) @trusted {
+	assert(keyword.length > 0, "reserved keyword must not be empty");
+
+	foreach (i; 0 .. fp.dynarray.size(grammar.reservedKeywords))
+		if (fp.string.equal(grammar.reservedKeywords[i], keyword)) return true;
+	fp.string.String copied;
+	if (!cloneStringField(copied, keyword)) return false;
+	return fp.dynarray.pushBack(grammar.reservedKeywords, copied);
+}
+
+/// Sets the grammar-wide identifier-continuation rule used for keyword word boundaries (`@word(rule)`).
+///
+/// Params:
+///   grammar = Target grammar.
+///   ruleId = Existing rule id matching one identifier continuation character.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable cont = addRule(grammar, "IdentCont");
+/// setWordContinueRule(grammar, cont);
+/// assert(grammar.wordContinueRule == cont);
+/// ---
+void setWordContinueRule(ref Grammar grammar, RuleId ruleId) @trusted {
+	assert(ruleId < fp.dynarray.size(grammar.rules), "wordContinueRule exists in grammar");
+
+	grammar.wordContinueRule = ruleId;
+}
+
+/// Sets the grammar-wide indentation tab measurement policy (`@indent_policy(...)`).
+///
+/// Params:
+///   grammar = Target grammar.
+///   policy = Tab and column measurement policy.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// setIndentPolicy(grammar, IndentPolicy(TabPolicy.tabstop, 4));
+/// assert(grammar.indentPolicy.tabWidth == 4);
+/// ---
+void setIndentPolicy(ref Grammar grammar, IndentPolicy policy) {
+	grammar.indentPolicy = policy;
+}
+
+/// Attaches a human-readable `@expect("...")` label to `ruleId` for syntax diagnostics, or clears it when empty.
+///
+/// Params:
+///   grammar = Target grammar.
+///   ruleId = Existing rule id.
+///   expectLabel = Human-readable description, or empty to clear.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable rule = addRule(grammar, "hex");
+/// assert(setRuleExpect(grammar, rule, "hexadecimal digit"));
+/// assert(fp.string.equal(grammar.rules[rule].expectLabel, "hexadecimal digit"));
+/// ---
+bool setRuleExpect(ref Grammar grammar, RuleId ruleId, const(char)[] expectLabel) @trusted {
+	assert(ruleId < fp.dynarray.size(grammar.rules), "ruleId exists in grammar");
+
+	if (expectLabel.length == 0) {
+		fp.string.free(grammar.rules[ruleId].expectLabel);
+		return true;
+	}
+	fp.string.String copied;
+	if (!cloneStringField(copied, expectLabel)) return false;
+	fp.string.free(grammar.rules[ruleId].expectLabel);
+	grammar.rules[ruleId].expectLabel = copied;
+	return true;
+}
+
+/// Binds `ruleId` declaratively to a deferred `@hook(name)` lexical hook resolved during `compileGrammar`.
+///
+/// Params:
+///   grammar = Target grammar.
+///   ruleId = Existing rule id.
+///   hookName = Non-empty hook name registered before `compileGrammar`, or empty to clear.
+///
+/// Returns: True on success, or false on allocation refusal.
+///
+/// Examples:
+/// ---
+/// static import fp.string;
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable rule = addRule(grammar, "raw");
+/// assert(setRuleHookName(grammar, rule, "raw_string"));
+/// assert(fp.string.equal(grammar.rules[rule].hookName, "raw_string"));
+/// ---
+bool setRuleHookName(ref Grammar grammar, RuleId ruleId, const(char)[] hookName) @trusted {
+	assert(ruleId < fp.dynarray.size(grammar.rules), "ruleId exists in grammar");
+
+	if (hookName.length == 0) {
+		fp.string.free(grammar.rules[ruleId].hookName);
+		return true;
+	}
+	fp.string.String copied;
+	if (!cloneStringField(copied, hookName)) return false;
+	fp.string.free(grammar.rules[ruleId].hookName);
+	grammar.rules[ruleId].hookName = copied;
+	return true;
+}
+
+/// Sets the rule-level layout scope policy (`@align` or `@indent`) on `ruleId`.
+///
+/// Params:
+///   grammar = Target grammar.
+///   ruleId = Existing rule id.
+///   scopeKind = Layout scope policy.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable rule = addRule(grammar, "suite");
+/// setRuleLayoutScope(grammar, rule, LayoutScopeKind.indent);
+/// assert(grammar.rules[rule].layoutScope == LayoutScopeKind.indent);
+/// ---
+void setRuleLayoutScope(ref Grammar grammar, RuleId ruleId, LayoutScopeKind scopeKind) @trusted {
+	assert(ruleId < fp.dynarray.size(grammar.rules), "ruleId exists in grammar");
+
+	grammar.rules[ruleId].layoutScope = scopeKind;
+}
+
+/// Configures a rule-level scoped mode flag (`@with(flag)` or `@without(flag)`) on `ruleId`.
+///
+/// Params:
+///   grammar = Target grammar.
+///   ruleId = Existing rule id.
+///   flagId = Interned `FlagId`, or `invalidFlag` when clearing.
+///   mode = Whether to enable, disable, or leave the flag unchanged.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable rule = addRule(grammar, "paren");
+/// immutable flag = internFlag(grammar, "free_layout");
+/// setRuleFlagScope(grammar, rule, flag, FlagScopeMode.enable);
+/// assert(grammar.rules[rule].withFlag == flag);
+/// ---
+void setRuleFlagScope(ref Grammar grammar, RuleId ruleId, FlagId flagId, FlagScopeMode mode) @trusted {
+	assert(ruleId < fp.dynarray.size(grammar.rules), "ruleId exists in grammar");
+	assert(mode == FlagScopeMode.none || flagId < fp.dynarray.size(grammar.flags), "flagId exists when mode is active");
+
+	grammar.rules[ruleId].withFlag = flagId;
+	grammar.rules[ruleId].flagScopeMode = mode;
+}
+
 /// Registers a context-sensitive lexical hook callback and returns its `HookId`, or `noHook` on refusal.
 ///
 /// Params:
@@ -1166,6 +1684,7 @@ HookId registerLexicalHook(ref Grammar grammar, const(char)[] name, LexicalHookF
 	foreach (i; 0 .. fp.dynarray.size(grammar.hooks)) {
 		if (fp.string.equal(grammar.hooks[i].name, name)) {
 			grammar.hooks[i].callback = callback;
+			grammar.hooks[i].contextCallback = null;
 			grammar.hooks[i].userData = userData;
 			grammar.hooks[i].tokenKind = tokenKind;
 			return cast(HookId) i;
@@ -1179,6 +1698,54 @@ HookId registerLexicalHook(ref Grammar grammar, const(char)[] name, LexicalHookF
 	entry.callback = callback;
 	entry.userData = userData;
 	entry.name = copied.get;
+	entry.tokenKind = tokenKind;
+	if (!fp.dynarray.pushBack(grammar.hooks, entry)) return noHook;
+	return cast(HookId)(fp.dynarray.size(grammar.hooks) - 1);
+}
+
+/// Registers a backtrack-safe context-aware lexical hook callback and returns its `HookId`, or `noHook` on refusal.
+///
+/// Params:
+///   grammar = Target grammar.
+///   name = Non-empty hook name.
+///   callback = Non-null `ContextHookFn` matcher pointer.
+///   userData = Opaque pointer forwarded to `callback`.
+///   tokenKind = Default token kind when `callback` leaves it unset.
+///
+/// Returns: Registered `HookId`, or `noHook` on refusal.
+///
+/// Examples:
+/// ---
+/// static LexicalMatch matchAnyHook(const(char)[] source, size_t offset, void* userData, ref ContextHookView context) @nogc nothrow {
+/// 	cast(void) userData;
+/// 	cast(void) context;
+/// 	return offset < source.length ? LexicalMatch(offset + 1, invalidToken, true) : LexicalMatch.init;
+/// }
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable hook = registerContextHook(grammar, "ctx_hook", &matchAnyHook);
+/// assert(hook != noHook);
+/// ---
+HookId registerContextHook(ref Grammar grammar, const(char)[] name, ContextHookFn callback, void* userData = null, TokenKind tokenKind = invalidToken) @trusted {
+	assert(name.length > 0, "hook name must not be empty");
+	assert(callback !is null, "context hook callback must not be null");
+
+	foreach (i; 0 .. fp.dynarray.size(grammar.hooks)) {
+		if (fp.string.equal(grammar.hooks[i].name, name)) {
+			grammar.hooks[i].callback = null;
+			grammar.hooks[i].contextCallback = callback;
+			grammar.hooks[i].userData = userData;
+			grammar.hooks[i].tokenKind = tokenKind;
+			return cast(HookId) i;
+		}
+	}
+	if (fp.dynarray.size(grammar.hooks) >= noHook) return noHook;
+	fp.string.String copied;
+	if (!cloneStringField(copied, name)) return noHook;
+	LexicalHookEntry entry;
+	entry.contextCallback = callback;
+	entry.userData = userData;
+	entry.name = copied;
 	entry.tokenKind = tokenKind;
 	if (!fp.dynarray.pushBack(grammar.hooks, entry)) return noHook;
 	return cast(HookId)(fp.dynarray.size(grammar.hooks) - 1);
@@ -1911,6 +2478,208 @@ ExprId exprToken(ref Grammar grammar, ExprId inner, TokenKind tokenKind) {
 	return appendExpr(grammar, ExprNode(inner, tokenKind, 0, ExprKind.token));
 }
 
+/// Creates an always-failing expression (`<never>`).
+///
+/// Params:
+///   grammar = Target grammar.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// assert(exprNever(grammar) != invalidExpr);
+/// ---
+ExprId exprNever(ref Grammar grammar) {
+	assert(validateInvariants(grammar), "grammar invariants hold before exprNever");
+	return appendExpr(grammar, ExprNode(0, 0, 0, ExprKind.never));
+}
+
+/// Creates a capture expression matching `inner` and storing its byte span into `slot`.
+///
+/// Params:
+///   grammar = Target grammar.
+///   inner = Sub-expression whose matched span is captured.
+///   slot = Target `CaptureSlotId`.
+///   scopeKind = Local rule-scoped capture or dynamic cross-rule push.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable slot = internCaptureSlot(grammar, "q");
+/// assert(exprCapture(grammar, exprLiteral(grammar, "\"\"\""), slot) != invalidExpr);
+/// ---
+ExprId exprCapture(ref Grammar grammar, ExprId inner, CaptureSlotId slot, CaptureScopeKind scopeKind = CaptureScopeKind.local) @trusted {
+	assert(inner < fp.dynarray.size(grammar.expressions), "capture inner expression exists");
+	assert(slot < fp.dynarray.size(grammar.captureSlots), "capture slot exists");
+
+	return appendExpr(grammar, ExprNode(inner, slot, scopeKind, ExprKind.capture));
+}
+
+/// Creates a backreference matching the active captured slice in `slot`.
+///
+/// Params:
+///   grammar = Target grammar.
+///   slot = Interned `CaptureSlotId`.
+///   mode = Exact byte match or ASCII case-insensitive comparison.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable slot = internCaptureSlot(grammar, "tag");
+/// assert(exprBackref(grammar, slot) != invalidExpr);
+/// ---
+ExprId exprBackref(ref Grammar grammar, CaptureSlotId slot, BackrefMode mode = BackrefMode.exact) @trusted {
+	assert(slot < fp.dynarray.size(grammar.captureSlots), "backref slot exists");
+
+	return appendExpr(grammar, ExprNode(slot, mode, 0, ExprKind.backref));
+}
+
+/// Wraps `inner` in a backtrackable context scope (`<scope(inner)>`) restoring all captures, indents, and flags pushed inside on exit.
+///
+/// Params:
+///   grammar = Target grammar.
+///   inner = Scoped inner expression id.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// assert(exprContextScope(grammar, exprLiteral(grammar, "a")) != invalidExpr);
+/// ---
+ExprId exprContextScope(ref Grammar grammar, ExprId inner) @trusted {
+	assert(inner < fp.dynarray.size(grammar.expressions), "scoped inner expression exists");
+
+	return appendExpr(grammar, ExprNode(inner, 0, 0, ExprKind.contextScope));
+}
+
+/// Creates a column, indentation, or scoped mode-flag operation (`<sol>`, `<same>`, `<more>`, `<align>`, `<indent>`, `<if(flag)>`).
+///
+/// Params:
+///   grammar = Target grammar.
+///   opKind = Layout or mode-flag operation kind.
+///   flagId = Target `FlagId` for flag operations, or `invalidFlag`.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// assert(exprLayoutOp(grammar, LayoutOpKind.sol) != invalidExpr);
+/// ---
+ExprId exprLayoutOp(ref Grammar grammar, LayoutOpKind opKind, FlagId flagId = invalidFlag) @trusted {
+	assert((opKind < LayoutOpKind.setFlag) || flagId < fp.dynarray.size(grammar.flags), "flagId exists for flag operation");
+
+	return appendExpr(grammar, ExprNode(opKind, flagId, 0, ExprKind.layoutOp));
+}
+
+/// Wraps `inner` with a named CST child field label (`field:inner`).
+///
+/// Params:
+///   grammar = Target grammar.
+///   inner = Child expression id.
+///   fieldId = Interned `FieldId`.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// immutable field = internField(grammar, "name");
+/// assert(exprField(grammar, exprLiteral(grammar, "x"), field) != invalidExpr);
+/// ---
+ExprId exprField(ref Grammar grammar, ExprId inner, FieldId fieldId) @trusted {
+	assert(inner < fp.dynarray.size(grammar.expressions), "field inner expression exists");
+	assert(fieldId < fp.dynarray.size(grammar.fields), "fieldId exists");
+
+	return appendExpr(grammar, ExprNode(inner, fieldId, 0, ExprKind.field));
+}
+
+/// Creates an explicit committed failure reporting `message` (`^"message"` / `^label("message")`).
+///
+/// Params:
+///   grammar = Target grammar.
+///   message = Non-empty diagnostic message.
+///   label = Optional failure label id, or `invalidLabel`.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// assert(exprFailMessage(grammar, "octal requires 0o") != invalidExpr);
+/// ---
+ExprId exprFailMessage(ref Grammar grammar, const(char)[] message, LabelId label = invalidLabel) @trusted {
+	assert(label == invalidLabel || label < fp.dynarray.size(grammar.labels), "fail label exists or is invalid");
+
+	immutable msgIdx = internCustomError(grammar, message);
+	if (msgIdx == uint.max) return invalidExpr;
+	return appendExpr(grammar, ExprNode(msgIdx, label, 0, ExprKind.failMessage));
+}
+
+/// Creates a deferred `@hook(name)` expression resolved to a registered `HookId` during `compileGrammar`.
+///
+/// Params:
+///   grammar = Target grammar.
+///   hookName = Non-empty registered hook name.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// assert(exprNamedHook(grammar, "raw_string") != invalidExpr);
+/// ---
+ExprId exprNamedHook(ref Grammar grammar, const(char)[] hookName) @trusted {
+	assert(hookName.length > 0, "hook name must not be empty");
+
+	uint hookNameIndex = uint.max;
+	foreach (i; 0 .. fp.dynarray.size(grammar.hookNames)) {
+		if (fp.string.equal(grammar.hookNames[i], hookName)) {
+			hookNameIndex = cast(uint) i;
+			break;
+		}
+	}
+	if (hookNameIndex == uint.max) {
+		fp.string.String copied;
+		if (!cloneStringField(copied, hookName)) return invalidExpr;
+		if (!fp.dynarray.pushBack(grammar.hookNames, copied)) return invalidExpr;
+		hookNameIndex = cast(uint)(fp.dynarray.size(grammar.hookNames) - 1);
+	}
+	return appendExpr(grammar, ExprNode(hookNameIndex, 0, 0, ExprKind.namedHook));
+}
+
+/// Creates a deferred `<reserved>` expression matching any registered keyword in `Grammar.reservedKeywords` at a word boundary.
+///
+/// Params:
+///   grammar = Target grammar.
+///
+/// Returns: New `ExprId`, or `invalidExpr` on refusal.
+///
+/// Examples:
+/// ---
+/// Grammar grammar;
+/// scope(exit) free(grammar);
+/// assert(exprReservedWord(grammar) != invalidExpr);
+/// ---
+ExprId exprReservedWord(ref Grammar grammar) {
+	assert(validateInvariants(grammar), "grammar invariants hold before exprReservedWord");
+	return appendExpr(grammar, ExprNode(0, 0, 0, ExprKind.reservedWord));
+}
+
 /// Appends a declarative `bad` -> `good` fix-it example to `set`, returning its index or `fp.pointer.notFound` on refusal.
 ///
 /// Params:
@@ -2013,11 +2782,16 @@ CompiledGrammar compileGrammar(ref const Grammar grammar) @trusted {
 	}
 	if (!verifyRuleBodies(grammar, compiled)) return compiled;
 	if (!compilePrattTables(grammar, compiled)) return compiled;
-	computeFirstSets(grammar, compiled);
-	if (!checkLeftRecursion(grammar, compiled)) return compiled;
-	computeFollowSets(grammar, compiled);
-	lintChoices(grammar, compiled);
-	if (!emitAllBytecode(grammar, compiled)) {
+	fp.dynarray.DynamicArray!ByteSet slotFirsts;
+	scope(exit) fp.dynarray.free(slotFirsts);
+	if (!computeFirstSets(grammar, compiled, slotFirsts)) {
+		free(compiled);
+		return CompiledGrammar.init;
+	}
+	if (!checkLeftRecursion(grammar, compiled, fp.dynarray.slice(slotFirsts))) return compiled;
+	computeFollowSets(grammar, compiled, fp.dynarray.slice(slotFirsts));
+	lintChoices(grammar, compiled, fp.dynarray.slice(slotFirsts));
+	if (!emitAllBytecode(grammar, compiled, fp.dynarray.slice(slotFirsts))) {
 		free(compiled);
 		return CompiledGrammar.init;
 	}
@@ -2044,10 +2818,13 @@ bool validateInvariants(ref const Grammar grammar) @trusted {
 	immutable exprCount = fp.dynarray.size(grammar.expressions);
 	if (grammar.startRule != invalidRule && grammar.startRule >= ruleCount) return false;
 	if (grammar.triviaRule != invalidRule && grammar.triviaRule >= ruleCount) return false;
+	if (grammar.wordContinueRule != invalidRule && grammar.wordContinueRule >= ruleCount) return false;
+	if (grammar.defaultSkipRule != invalidRule && grammar.defaultSkipRule >= ruleCount) return false;
 	foreach (i; 0 .. ruleCount) {
 		const rule = &grammar.rules[i];
 		if (rule.bodyExpr != invalidExpr && rule.bodyExpr >= exprCount) return false;
 		if (rule.recoveryExpr != invalidExpr && rule.recoveryExpr >= exprCount) return false;
+		if (rule.flagScopeMode != FlagScopeMode.none && rule.withFlag >= fp.dynarray.size(grammar.flags)) return false;
 	}
 	foreach (i; 0 .. exprCount) {
 		if (!validateExprNode(grammar, grammar.expressions[i])) return false;
@@ -2056,24 +2833,7 @@ bool validateInvariants(ref const Grammar grammar) @trusted {
 		const span = grammar.charClasses[i];
 		if (span.start + span.count > fp.dynarray.size(grammar.charRanges)) return false;
 	}
-	foreach (i; 0 .. fp.dynarray.size(grammar.prattSpecs)) {
-		const spec = grammar.prattSpecs[i];
-		if (spec.ownerRule != invalidRule && spec.ownerRule >= ruleCount) return false;
-		if (spec.atomRule >= ruleCount) return false;
-		if (spec.triviaRule != invalidRule && spec.triviaRule >= ruleCount) return false;
-		if (spec.operatorStart + spec.operatorCount > fp.dynarray.size(grammar.prattOperators)) return false;
-	}
-	foreach (i; 0 .. fp.dynarray.size(grammar.prattTiers)) {
-		if (grammar.prattTiers[i].prattId >= fp.dynarray.size(grammar.prattSpecs)) return false;
-	}
-	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
-		const entry = &grammar.prattRuleOps[i];
-		if (entry.targetRule >= ruleCount || entry.resultRuleId >= ruleCount) return false;
-		if (entry.literalIndex != uint.max && entry.literalIndex >= fp.dynarray.size(grammar.literals)) return false;
-		if (entry.operatorExpr != invalidExpr && entry.operatorExpr >= exprCount) return false;
-		if (entry.anchor == PrattAnchorKind.inlineTier && entry.tierIndex >= fp.dynarray.size(grammar.prattTiers)) return false;
-	}
-	return true;
+	return validatePrattInvariants(grammar);
 }
 
 /// Checks structural invariants of `compiled`: valid bytecode targets, rule entry points, literal/class/Pratt/hook indices.
@@ -2169,12 +2929,52 @@ private uint internLiteral(ref Grammar grammar, const(char)[] text) @trusted {
 	return cast(uint)(fp.dynarray.size(grammar.literals) - 1);
 }
 
+private bool validatePrattInvariants(ref const Grammar grammar) @trusted {
+	immutable ruleCount = fp.dynarray.size(grammar.rules);
+	immutable exprCount = fp.dynarray.size(grammar.expressions);
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattSpecs)) {
+		const spec = grammar.prattSpecs[i];
+		if (spec.ownerRule != invalidRule && spec.ownerRule >= ruleCount) return false;
+		if (spec.atomRule >= ruleCount) return false;
+		if (spec.triviaRule != invalidRule && spec.triviaRule >= ruleCount) return false;
+		if (spec.operatorStart + spec.operatorCount > fp.dynarray.size(grammar.prattOperators)) return false;
+	}
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattTiers))
+		if (grammar.prattTiers[i].prattId >= fp.dynarray.size(grammar.prattSpecs)) return false;
+	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
+		const entry = &grammar.prattRuleOps[i];
+		if (entry.targetRule >= ruleCount || entry.resultRuleId >= ruleCount) return false;
+		if (entry.literalIndex != uint.max && entry.literalIndex >= fp.dynarray.size(grammar.literals)) return false;
+		if (entry.operatorExpr != invalidExpr && entry.operatorExpr >= exprCount) return false;
+		if (entry.anchor == PrattAnchorKind.inlineTier && entry.tierIndex >= fp.dynarray.size(grammar.prattTiers)) return false;
+	}
+	return true;
+}
+
+private bool validateExtendedExprNode(ref const Grammar grammar, const ExprNode node, size_t exprCount) @trusted {
+	switch (node.kind) {
+		case ExprKind.capture:
+			return node.first < exprCount && node.second < fp.dynarray.size(grammar.captureSlots);
+		case ExprKind.backref:
+			return node.first < fp.dynarray.size(grammar.captureSlots);
+		case ExprKind.layoutOp:
+			return node.first <= LayoutOpKind.max && (node.first < LayoutOpKind.setFlag || node.second < fp.dynarray.size(grammar.flags));
+		case ExprKind.field:
+			return node.first < exprCount && node.second < fp.dynarray.size(grammar.fields);
+		case ExprKind.failMessage:
+			return node.first < fp.dynarray.size(grammar.customErrors) && (node.second == invalidLabel || node.second < fp.dynarray.size(grammar.labels));
+		case ExprKind.namedHook:
+			return node.first < fp.dynarray.size(grammar.hookNames);
+		case ExprKind.contextScope:
+			return node.first < exprCount;
+		default:
+			return true;
+	}
+}
+
 private bool validateExprNode(ref const Grammar grammar, const ExprNode node) @trusted {
 	immutable exprCount = fp.dynarray.size(grammar.expressions);
-	final switch (node.kind) {
-		case ExprKind.empty:
-		case ExprKind.anyChar:
-			return true;
+	switch (node.kind) {
 		case ExprKind.literal:
 			return node.first < fp.dynarray.size(grammar.literals);
 		case ExprKind.charClass:
@@ -2201,6 +3001,8 @@ private bool validateExprNode(ref const Grammar grammar, const ExprNode node) @t
 			return node.first < fp.dynarray.size(grammar.prattSpecs);
 		case ExprKind.lexicalHook:
 			return node.first < fp.dynarray.size(grammar.hooks);
+		default:
+			return validateExtendedExprNode(grammar, node, exprCount);
 	}
 }
 
@@ -2250,20 +3052,38 @@ private bool cloneCompiledRule(ref const RuleDef source, ref CompiledRule target
 		}
 		target.actionSource = copiedSource.get;
 	}
+	if (fp.string.size(source.expectLabel) > 0) {
+		if (!cloneStringField(target.expectLabel, fp.string.slice(source.expectLabel))) {
+			fp.lifecycle.endLifetime(target);
+			return false;
+		}
+	}
 	target.recoveryLabel = source.recoveryLabel;
 	target.role = source.role;
 	target.semanticKind = source.semanticKind;
 	target.delimiterKind = source.delimiterKind;
 	target.topLevel = source.topLevel;
 	target.actionKind = source.actionKind;
+	target.layoutScope = source.layoutScope;
 	return true;
+}
+
+private HookId findHookByName(ref const Grammar grammar, const(char)[] name) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(grammar.hooks))
+		if (fp.string.equal(grammar.hooks[i].name, name)) return cast(HookId) i;
+	return noHook;
 }
 
 private bool copyBaseTables(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
 	compiled.startRule = grammar.startRule;
 	compiled.triviaRule = grammar.triviaRule;
+	compiled.indentPolicy = grammar.indentPolicy;
 	if (!cloneStringList(grammar.literals, compiled.literals)) return false;
 	if (!cloneStringList(grammar.labels, compiled.labels)) return false;
+	if (!cloneStringList(grammar.captureSlots, compiled.captureSlots)) return false;
+	if (!cloneStringList(grammar.fields, compiled.fields)) return false;
+	if (!cloneStringList(grammar.flags, compiled.flags)) return false;
+	if (!cloneStringList(grammar.customErrors, compiled.customErrors)) return false;
 	foreach (i; 0 .. fp.dynarray.size(grammar.charRanges))
 		if (!fp.dynarray.pushBack(compiled.charRanges, grammar.charRanges[i])) return false;
 	foreach (i; 0 .. fp.dynarray.size(grammar.charClasses))
@@ -2276,6 +3096,7 @@ private bool copyBaseTables(ref const Grammar grammar, ref CompiledGrammar compi
 		if (copied.isNull) return false;
 		LexicalHookEntry entry;
 		entry.callback = grammar.hooks[i].callback;
+		entry.contextCallback = grammar.hooks[i].contextCallback;
 		entry.userData = cast(void*) grammar.hooks[i].userData;
 		entry.name = copied.get;
 		entry.tokenKind = grammar.hooks[i].tokenKind;
@@ -2292,8 +3113,23 @@ private bool copyBaseTables(ref const Grammar grammar, ref CompiledGrammar compi
 private bool verifyRuleBodies(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
 	bool allDefined = true;
 	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
-		if (grammar.rules[i].bodyExpr == invalidExpr) {
+		const rule = &grammar.rules[i];
+		if (fp.string.size(rule.hookName) > 0) {
+			if (findHookByName(grammar, fp.string.slice(rule.hookName)) == noHook) {
+				cast(void) pushWarning(compiled, WarningKind.undefinedHook, cast(RuleId) i, invalidExpr, "rule references an unregistered @hook");
+				allDefined = false;
+			}
+			continue;
+		}
+		if (rule.bodyExpr == invalidExpr) {
 			cast(void) pushWarning(compiled, WarningKind.undefinedRule, cast(RuleId) i, invalidExpr, "rule has no body expression");
+			allDefined = false;
+		}
+	}
+	foreach (i; 0 .. fp.dynarray.size(grammar.expressions)) {
+		const node = grammar.expressions[i];
+		if (node.kind == ExprKind.namedHook && findHookByName(grammar, fp.string.slice(grammar.hookNames[node.first])) == noHook) {
+			cast(void) pushWarning(compiled, WarningKind.undefinedHook, invalidRule, cast(ExprId) i, "expression references an unregistered @hook");
 			allDefined = false;
 		}
 	}
@@ -2442,6 +3278,7 @@ private void assignTierPowers(OperatorKind kind, ubyte basePower, ref ubyte left
 			rightPower = cast(ubyte)(basePower + 1);
 			return;
 		case OperatorKind.infixRight:
+		case OperatorKind.ternary:
 			leftPower = basePower;
 			rightPower = basePower;
 			return;
@@ -2566,7 +3403,16 @@ private ByteSet charClassFirst(ref const Grammar grammar, uint classIndex) @trus
 	return result;
 }
 
-private ByteSet prattFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, uint prattIndex) @trusted {
+private ByteSet reservedWordFirst(ref const Grammar grammar) @trusted {
+	ByteSet result;
+	foreach (i; 0 .. fp.dynarray.size(grammar.reservedKeywords)) {
+		const word = fp.string.slice(grammar.reservedKeywords[i]);
+		if (word.length > 0) byteSetAdd(result, cast(ubyte) word[0]);
+	}
+	return result;
+}
+
+private ByteSet prattFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, uint prattIndex, const(ByteSet)[] slotFirsts) @trusted {
 	const spec = compiled.prattSpecs[prattIndex];
 	ByteSet result = compiled.rules[spec.atomRule].firstSet;
 	foreach (i; 0 .. spec.operatorCount) {
@@ -2576,14 +3422,14 @@ private ByteSet prattFirst(ref const Grammar grammar, ref const CompiledGrammar 
 			const text = fp.string.slice(compiled.literals[entry.literalIndex]);
 			if (text.length > 0) byteSetAdd(result, cast(ubyte) text[0]);
 		} else if (entry.operatorExpr != invalidExpr) {
-			immutable opSet = exprFirst(grammar, compiled, entry.operatorExpr, 1);
+			immutable opSet = exprFirst(grammar, compiled, entry.operatorExpr, 1, slotFirsts);
 			cast(void) byteSetUnionBytes(result, opSet);
 		}
 	}
 	return result;
 }
 
-private ByteSet exprSequenceFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, const ExprNode node, size_t depth) @trusted {
+private ByteSet exprSequenceFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, const ExprNode node, size_t depth, const(ByteSet)[] slotFirsts) @trusted {
 	ByteSet result;
 	result.nullable = true;
 	ulong[4] excludedBits = [0, 0, 0, 0];
@@ -2608,14 +3454,14 @@ private ByteSet exprSequenceFirst(ref const Grammar grammar, ref const CompiledG
 				}
 			}
 		} else if (result.nullable && childNode.kind == ExprKind.andPredicate) {
-			immutable predSet = exprFirst(grammar, compiled, childNode.first, depth + 1);
+			immutable predSet = exprFirst(grammar, compiled, childNode.first, depth + 1, slotFirsts);
 			if (!predSet.nullable) {
 				hasRequired = true;
 				foreach (wordIndex; 0 .. 4) requiredBits[wordIndex] &= predSet.bits[wordIndex];
 				if (!predSet.matchesEof) excludeEof = true;
 			}
 		}
-		immutable childSet = exprFirst(grammar, compiled, childId, depth + 1);
+		immutable childSet = exprFirst(grammar, compiled, childId, depth + 1, slotFirsts);
 		cast(void) byteSetUnionBytes(result, childSet);
 		if (!childSet.nullable) {
 			result.nullable = false;
@@ -2630,26 +3476,25 @@ private ByteSet exprSequenceFirst(ref const Grammar grammar, ref const CompiledG
 	return result;
 }
 
-// bounded: depth is capped at `maxExpressionDepth`
-private ByteSet exprFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId, size_t depth) @trusted {
+private ByteSet exprLeafFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, const ExprNode node, const(ByteSet)[] slotFirsts) @trusted {
 	ByteSet result;
-	if (depth >= maxExpressionDepth) {
-		byteSetAddRange(result, 0, 255);
-		result.nullable = true;
-		return result;
-	}
-	const node = grammar.expressions[exprId];
-	final switch (node.kind) {
+	switch (node.kind) {
 		case ExprKind.empty:
 		case ExprKind.cut:
 		case ExprKind.andPredicate:
 		case ExprKind.notPredicate:
+		case ExprKind.layoutOp:
 			result.nullable = true;
-			return result;
-		case ExprKind.labeledFail:
 			return result;
 		case ExprKind.anyChar:
 		case ExprKind.lexicalHook:
+		case ExprKind.namedHook:
+			byteSetAddRange(result, 0, 255);
+			return result;
+		case ExprKind.reservedWord:
+			return reservedWordFirst(grammar);
+		case ExprKind.backref:
+			if (node.first < slotFirsts.length) return slotFirsts[node.first];
 			byteSetAddRange(result, 0, 255);
 			return result;
 		case ExprKind.literal:
@@ -2662,38 +3507,88 @@ private ByteSet exprFirst(ref const Grammar grammar, ref const CompiledGrammar c
 		case ExprKind.ruleRef:
 			return compiled.rules[node.first].firstSet;
 		case ExprKind.pratt:
-			return prattFirst(grammar, compiled, node.first);
-		case ExprKind.token:
-		case ExprKind.oneOrMore:
-			return exprFirst(grammar, compiled, node.first, depth + 1);
-		case ExprKind.zeroOrMore:
-		case ExprKind.optional:
-			result = exprFirst(grammar, compiled, node.first, depth + 1);
-			result.nullable = true;
-			return result;
-		case ExprKind.recover:
-			result = exprFirst(grammar, compiled, node.first, depth + 1);
-			immutable recoverySet = exprFirst(grammar, compiled, node.third, depth + 1);
-			cast(void) byteSetUnionBytes(result, recoverySet);
-			result.nullable = result.nullable || recoverySet.nullable;
-			return result;
-		case ExprKind.sequence:
-			return exprSequenceFirst(grammar, compiled, node, depth);
-		case ExprKind.choice:
-			foreach (i; 0 .. node.second) {
-				immutable childSet = exprFirst(grammar, compiled, grammar.children[node.first + i], depth + 1);
-				cast(void) byteSetUnionBytes(result, childSet);
-				if (childSet.nullable) result.nullable = true;
-			}
+			return prattFirst(grammar, compiled, node.first, slotFirsts);
+		default:
 			return result;
 	}
 }
 
-private void computeFirstSets(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
+// bounded: depth is capped at `maxExpressionDepth`
+private ByteSet exprFirst(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId, size_t depth, const(ByteSet)[] slotFirsts = null) @trusted {
+	ByteSet result;
+	if (exprId == invalidExpr) return result;
+	if (depth >= maxExpressionDepth) {
+		byteSetAddRange(result, 0, 255);
+		result.nullable = true;
+		return result;
+	}
+	const node = grammar.expressions[exprId];
+	switch (node.kind) {
+		case ExprKind.token:
+		case ExprKind.oneOrMore:
+		case ExprKind.capture:
+		case ExprKind.contextScope:
+		case ExprKind.field:
+			return exprFirst(grammar, compiled, node.first, depth + 1, slotFirsts);
+		case ExprKind.zeroOrMore:
+		case ExprKind.optional:
+			result = exprFirst(grammar, compiled, node.first, depth + 1, slotFirsts);
+			result.nullable = true;
+			return result;
+		case ExprKind.recover:
+			result = exprFirst(grammar, compiled, node.first, depth + 1, slotFirsts);
+			immutable recoverySet = exprFirst(grammar, compiled, node.third, depth + 1, slotFirsts);
+			cast(void) byteSetUnionBytes(result, recoverySet);
+			result.nullable = result.nullable || recoverySet.nullable;
+			return result;
+		case ExprKind.sequence:
+			return exprSequenceFirst(grammar, compiled, node, depth, slotFirsts);
+		case ExprKind.choice:
+			foreach (i; 0 .. node.second) {
+				immutable childSet = exprFirst(grammar, compiled, grammar.children[node.first + i], depth + 1, slotFirsts);
+				cast(void) byteSetUnionBytes(result, childSet);
+				if (childSet.nullable) result.nullable = true;
+			}
+			return result;
+		default:
+			return exprLeafFirst(grammar, compiled, node, slotFirsts);
+	}
+}
+
+private bool computeFirstSets(ref const Grammar grammar, ref CompiledGrammar compiled, ref fp.dynarray.DynamicArray!ByteSet slotFirsts) @trusted {
+	immutable slotCount = fp.dynarray.size(grammar.captureSlots);
+	fp.dynarray.DynamicArray!ubyte slotCaptured;
+	scope(exit) fp.dynarray.free(slotCaptured);
+	if (slotCount > 0) {
+		if (fp.dynarray.growToSize(slotFirsts, slotCount) is null) return false;
+		if (fp.dynarray.growToSize(slotCaptured, slotCount) is null) return false;
+		foreach (slotIndex; 0 .. slotCount) {
+			slotFirsts[slotIndex] = ByteSet.init;
+			slotCaptured[slotIndex] = 0;
+		}
+		foreach (i; 0 .. fp.dynarray.size(grammar.expressions)) {
+			const expr = grammar.expressions[i];
+			if (expr.kind == ExprKind.capture) slotCaptured[expr.second] = 1;
+		}
+	}
+	const slotsSlice = fp.dynarray.slice(slotFirsts);
 	foreach (iteration; 0 .. maxFixpointIterations) {
 		bool changed = false;
+		foreach (i; 0 .. fp.dynarray.size(grammar.expressions)) {
+			const expr = grammar.expressions[i];
+			if (expr.kind != ExprKind.capture) continue;
+			immutable capFirst = exprFirst(grammar, compiled, expr.first, 0, slotsSlice);
+			if (byteSetUnionBytes(slotFirsts[expr.second], capFirst)) changed = true;
+			if (capFirst.nullable && !slotFirsts[expr.second].nullable) {
+				slotFirsts[expr.second].nullable = true;
+				changed = true;
+			}
+		}
 		foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
-			immutable computed = exprFirst(grammar, compiled, grammar.rules[i].bodyExpr, 0);
+			const rule = &grammar.rules[i];
+			ByteSet computed;
+			if (fp.string.size(rule.hookName) > 0) byteSetAddRange(computed, 0, 255);
+			else computed = exprFirst(grammar, compiled, rule.bodyExpr, 0, slotsSlice);
 			if (byteSetUnionBytes(compiled.rules[i].firstSet, computed)) changed = true;
 			if (computed.nullable && !compiled.rules[i].firstSet.nullable) {
 				compiled.rules[i].firstSet.nullable = true;
@@ -2702,32 +3597,30 @@ private void computeFirstSets(ref const Grammar grammar, ref CompiledGrammar com
 		}
 		if (!changed) break;
 	}
+	foreach (i; 0 .. fp.dynarray.size(grammar.expressions)) {
+		const expr = grammar.expressions[i];
+		if (expr.kind == ExprKind.backref && expr.first < slotCount && slotCaptured[expr.first] == 0)
+			cast(void) pushWarning(compiled, WarningKind.unboundBackref, invalidRule, cast(ExprId) i, "backreference targets a capture slot that is never captured");
+	}
+	return true;
 }
 
 // bounded: depth is capped at `maxExpressionDepth`
-private bool reachesLeftRule(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId, RuleId target, ref fp.dynarray.DynamicArray!ubyte visited, size_t depth) @trusted {
-	if (depth >= maxExpressionDepth) return false;
+private bool reachesLeftRule(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId, RuleId target, ref fp.dynarray.DynamicArray!ubyte visited, const(ByteSet)[] slotFirsts, size_t depth) @trusted {
+	if (exprId == invalidExpr || depth >= maxExpressionDepth) return false;
 	const node = grammar.expressions[exprId];
-	final switch (node.kind) {
-		case ExprKind.empty:
-		case ExprKind.anyChar:
-		case ExprKind.literal:
-		case ExprKind.charClass:
-		case ExprKind.cut:
-		case ExprKind.labeledFail:
-		case ExprKind.lexicalHook:
-			return false;
+	switch (node.kind) {
 		case ExprKind.ruleRef:
 			if (node.first == target) return true;
 			if (visited[node.first] != 0) return false;
 			visited[node.first] = 1;
-			return reachesLeftRule(grammar, compiled, grammar.rules[node.first].bodyExpr, target, visited, depth + 1);
+			return reachesLeftRule(grammar, compiled, grammar.rules[node.first].bodyExpr, target, visited, slotFirsts, depth + 1);
 		case ExprKind.pratt:
 			immutable atom = grammar.prattSpecs[node.first].atomRule;
 			if (atom == target) return true;
 			if (visited[atom] != 0) return false;
 			visited[atom] = 1;
-			return reachesLeftRule(grammar, compiled, grammar.rules[atom].bodyExpr, target, visited, depth + 1);
+			return reachesLeftRule(grammar, compiled, grammar.rules[atom].bodyExpr, target, visited, slotFirsts, depth + 1);
 		case ExprKind.zeroOrMore:
 		case ExprKind.oneOrMore:
 		case ExprKind.optional:
@@ -2735,32 +3628,38 @@ private bool reachesLeftRule(ref const Grammar grammar, ref const CompiledGramma
 		case ExprKind.notPredicate:
 		case ExprKind.token:
 		case ExprKind.recover:
-			return reachesLeftRule(grammar, compiled, node.first, target, visited, depth + 1);
+		case ExprKind.capture:
+		case ExprKind.contextScope:
+		case ExprKind.field:
+			return reachesLeftRule(grammar, compiled, node.first, target, visited, slotFirsts, depth + 1);
 		case ExprKind.sequence:
 			foreach (i; 0 .. node.second) {
 				immutable childId = grammar.children[node.first + i];
-				if (reachesLeftRule(grammar, compiled, childId, target, visited, depth + 1)) return true;
-				if (!exprFirst(grammar, compiled, childId, 0).nullable) break;
+				if (reachesLeftRule(grammar, compiled, childId, target, visited, slotFirsts, depth + 1)) return true;
+				if (!exprFirst(grammar, compiled, childId, 0, slotFirsts).nullable) break;
 			}
 			return false;
 		case ExprKind.choice:
 			foreach (i; 0 .. node.second) {
-				if (reachesLeftRule(grammar, compiled, grammar.children[node.first + i], target, visited, depth + 1))
+				if (reachesLeftRule(grammar, compiled, grammar.children[node.first + i], target, visited, slotFirsts, depth + 1))
 					return true;
 			}
+			return false;
+		default:
 			return false;
 	}
 }
 
-private bool checkLeftRecursion(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
+private bool checkLeftRecursion(ref const Grammar grammar, ref CompiledGrammar compiled, const(ByteSet)[] slotFirsts) @trusted {
 	immutable ruleCount = fp.dynarray.size(grammar.rules);
 	fp.dynarray.DynamicArray!ubyte visited;
 	scope(exit) fp.dynarray.free(visited);
 	if (fp.dynarray.growToSize(visited, ruleCount) is null) return false;
 	bool clean = true;
 	foreach (i; 0 .. ruleCount) {
+		if (fp.string.size(grammar.rules[i].hookName) > 0) continue;
 		foreach (j; 0 .. ruleCount) visited[j] = 0;
-		if (reachesLeftRule(grammar, compiled, grammar.rules[i].bodyExpr, cast(RuleId) i, visited, 0)) {
+		if (reachesLeftRule(grammar, compiled, grammar.rules[i].bodyExpr, cast(RuleId) i, visited, slotFirsts, 0)) {
 			cast(void) pushWarning(compiled, WarningKind.leftRecursion, cast(RuleId) i, grammar.rules[i].bodyExpr, "rule is left-recursive");
 			clean = false;
 		}
@@ -2769,19 +3668,11 @@ private bool checkLeftRecursion(ref const Grammar grammar, ref CompiledGrammar c
 }
 
 // bounded: depth is capped at `maxExpressionDepth`
-private bool propagateFollow(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId exprId, ByteSet afterSet, size_t depth) @trusted {
-	if (depth >= maxExpressionDepth) return false;
+private bool propagateFollow(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId exprId, ByteSet afterSet, const(ByteSet)[] slotFirsts, size_t depth) @trusted {
+	if (exprId == invalidExpr || depth >= maxExpressionDepth) return false;
 	const node = grammar.expressions[exprId];
 	bool changed = false;
-	final switch (node.kind) {
-		case ExprKind.empty:
-		case ExprKind.anyChar:
-		case ExprKind.literal:
-		case ExprKind.charClass:
-		case ExprKind.cut:
-		case ExprKind.labeledFail:
-		case ExprKind.lexicalHook:
-			return false;
+	switch (node.kind) {
 		case ExprKind.ruleRef:
 			return byteSetUnionBytes(compiled.rules[node.first].followSet, afterSet);
 		case ExprKind.pratt:
@@ -2800,19 +3691,22 @@ private bool propagateFollow(ref const Grammar grammar, ref CompiledGrammar comp
 		case ExprKind.andPredicate:
 		case ExprKind.notPredicate:
 		case ExprKind.token:
-			return propagateFollow(grammar, compiled, node.first, afterSet, depth + 1);
+		case ExprKind.capture:
+		case ExprKind.contextScope:
+		case ExprKind.field:
+			return propagateFollow(grammar, compiled, node.first, afterSet, slotFirsts, depth + 1);
 		case ExprKind.zeroOrMore:
 		case ExprKind.oneOrMore:
 			ByteSet loopAfter = afterSet;
-			cast(void) byteSetUnionBytes(loopAfter, exprFirst(grammar, compiled, node.first, 0));
-			return propagateFollow(grammar, compiled, node.first, loopAfter, depth + 1);
+			cast(void) byteSetUnionBytes(loopAfter, exprFirst(grammar, compiled, node.first, 0, slotFirsts));
+			return propagateFollow(grammar, compiled, node.first, loopAfter, slotFirsts, depth + 1);
 		case ExprKind.recover:
-			if (propagateFollow(grammar, compiled, node.first, afterSet, depth + 1)) changed = true;
-			if (propagateFollow(grammar, compiled, node.third, afterSet, depth + 1)) changed = true;
+			if (propagateFollow(grammar, compiled, node.first, afterSet, slotFirsts, depth + 1)) changed = true;
+			if (propagateFollow(grammar, compiled, node.third, afterSet, slotFirsts, depth + 1)) changed = true;
 			return changed;
 		case ExprKind.choice:
 			foreach (i; 0 .. node.second) {
-				if (propagateFollow(grammar, compiled, grammar.children[node.first + i], afterSet, depth + 1))
+				if (propagateFollow(grammar, compiled, grammar.children[node.first + i], afterSet, slotFirsts, depth + 1))
 					changed = true;
 			}
 			return changed;
@@ -2820,22 +3714,25 @@ private bool propagateFollow(ref const Grammar grammar, ref CompiledGrammar comp
 			ByteSet trailing = afterSet;
 			foreach_reverse (i; 0 .. node.second) {
 				immutable childId = grammar.children[node.first + i];
-				if (propagateFollow(grammar, compiled, childId, trailing, depth + 1)) changed = true;
-				immutable childFirst = exprFirst(grammar, compiled, childId, 0);
+				if (propagateFollow(grammar, compiled, childId, trailing, slotFirsts, depth + 1)) changed = true;
+				immutable childFirst = exprFirst(grammar, compiled, childId, 0, slotFirsts);
 				if (childFirst.nullable) cast(void) byteSetUnionBytes(trailing, childFirst);
 				else trailing = childFirst;
 			}
 			return changed;
+		default:
+			return false;
 	}
 }
 
-private void computeFollowSets(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
+private void computeFollowSets(ref const Grammar grammar, ref CompiledGrammar compiled, const(ByteSet)[] slotFirsts) @trusted {
 	compiled.rules[grammar.startRule].followSet.matchesEof = true;
 	foreach (iteration; 0 .. maxFixpointIterations) {
 		bool changed = false;
 		foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
+			if (fp.string.size(grammar.rules[i].hookName) > 0) continue;
 			immutable ruleFollow = compiled.rules[i].followSet;
-			if (propagateFollow(grammar, compiled, grammar.rules[i].bodyExpr, ruleFollow, 0))
+			if (propagateFollow(grammar, compiled, grammar.rules[i].bodyExpr, ruleFollow, slotFirsts, 0))
 				changed = true;
 		}
 		if (!changed) break;
@@ -2872,32 +3769,32 @@ private bool sequenceHasCut(ref const Grammar grammar, ExprId exprId) @trusted {
 }
 
 // bounded: depth is capped at `maxExpressionDepth`
-private void lintExpr(ref const Grammar grammar, ref CompiledGrammar compiled, RuleId ruleId, ExprId exprId, size_t depth) @trusted {
-	if (depth >= maxExpressionDepth) return;
+private void lintExpr(ref const Grammar grammar, ref CompiledGrammar compiled, RuleId ruleId, ExprId exprId, const(ByteSet)[] slotFirsts, size_t depth) @trusted {
+	if (exprId == invalidExpr || depth >= maxExpressionDepth) return;
 	const node = grammar.expressions[exprId];
 	if (node.kind == ExprKind.choice) {
-		lintChoiceNode(grammar, compiled, ruleId, exprId, node);
+		lintChoiceNode(grammar, compiled, ruleId, exprId, node, slotFirsts);
 		foreach (i; 0 .. node.second)
-			lintExpr(grammar, compiled, ruleId, grammar.children[node.first + i], depth + 1);
+			lintExpr(grammar, compiled, ruleId, grammar.children[node.first + i], slotFirsts, depth + 1);
 		return;
 	}
 	if (node.kind == ExprKind.sequence) {
 		foreach (i; 0 .. node.second)
-			lintExpr(grammar, compiled, ruleId, grammar.children[node.first + i], depth + 1);
+			lintExpr(grammar, compiled, ruleId, grammar.children[node.first + i], slotFirsts, depth + 1);
 		return;
 	}
-	if (node.kind == ExprKind.zeroOrMore || node.kind == ExprKind.oneOrMore || node.kind == ExprKind.optional || node.kind == ExprKind.token || node.kind == ExprKind.andPredicate || node.kind == ExprKind.notPredicate) {
-		lintExpr(grammar, compiled, ruleId, node.first, depth + 1);
+	if (node.kind == ExprKind.zeroOrMore || node.kind == ExprKind.oneOrMore || node.kind == ExprKind.optional || node.kind == ExprKind.token || node.kind == ExprKind.andPredicate || node.kind == ExprKind.notPredicate || node.kind == ExprKind.capture || node.kind == ExprKind.contextScope || node.kind == ExprKind.field) {
+		lintExpr(grammar, compiled, ruleId, node.first, slotFirsts, depth + 1);
 	} else if (node.kind == ExprKind.recover) {
-		lintExpr(grammar, compiled, ruleId, node.first, depth + 1);
-		lintExpr(grammar, compiled, ruleId, node.third, depth + 1);
+		lintExpr(grammar, compiled, ruleId, node.first, slotFirsts, depth + 1);
+		lintExpr(grammar, compiled, ruleId, node.third, slotFirsts, depth + 1);
 	}
 }
 
-private void lintChoiceNode(ref const Grammar grammar, ref CompiledGrammar compiled, RuleId ruleId, ExprId exprId, const ExprNode node) @trusted {
+private void lintChoiceNode(ref const Grammar grammar, ref CompiledGrammar compiled, RuleId ruleId, ExprId exprId, const ExprNode node, const(ByteSet)[] slotFirsts) @trusted {
 	foreach (i; 0 .. node.second) {
 		immutable firstId = grammar.children[node.first + i];
-		immutable firstSet = exprFirst(grammar, compiled, firstId, 0);
+		immutable firstSet = exprFirst(grammar, compiled, firstId, 0, slotFirsts);
 		if (firstSet.nullable && i + 1 < node.second)
 			cast(void) pushWarning(compiled, WarningKind.unreachableAlternative, ruleId, exprId, "nullable alternative shadows later choices");
 		const firstLit = leadingLiteral(grammar, firstId);
@@ -2914,9 +3811,11 @@ private void lintChoiceNode(ref const Grammar grammar, ref CompiledGrammar compi
 	}
 }
 
-private void lintChoices(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
-	foreach (i; 0 .. fp.dynarray.size(grammar.rules))
-		lintExpr(grammar, compiled, cast(RuleId) i, grammar.rules[i].bodyExpr, 0);
+private void lintChoices(ref const Grammar grammar, ref CompiledGrammar compiled, const(ByteSet)[] slotFirsts) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
+		if (fp.string.size(grammar.rules[i].hookName) > 0) continue;
+		lintExpr(grammar, compiled, cast(RuleId) i, grammar.rules[i].bodyExpr, slotFirsts, 0);
+	}
 }
 
 private bool emitInstruction(ref CompiledGrammar compiled, OpCode opcode, uint operand = 0, ushort aux = 0, ubyte flags = 0) @trusted {
@@ -2944,28 +3843,25 @@ private uint addFirstMask(ref CompiledGrammar compiled, ByteSet mask) @trusted {
 private bool exprStartsWithSideEffect(ref const Grammar grammar, ref const CompiledGrammar compiled, ExprId exprId, size_t depth) @trusted {
 	if (exprId == invalidExpr || depth >= maxExpressionDepth) return true;
 	const node = grammar.expressions[exprId];
-	final switch (node.kind) {
+	switch (node.kind) {
 		case ExprKind.cut:
 		case ExprKind.labeledFail:
 		case ExprKind.recover:
+		case ExprKind.failMessage:
+		case ExprKind.layoutOp:
 			return true;
-		case ExprKind.empty:
-		case ExprKind.anyChar:
-		case ExprKind.literal:
-		case ExprKind.charClass:
-		case ExprKind.andPredicate:
-		case ExprKind.notPredicate:
-		case ExprKind.pratt:
-		case ExprKind.lexicalHook:
-			return false;
 		case ExprKind.ruleRef:
 			const target = &grammar.rules[node.first];
-			if (target.recoveryExpr != invalidExpr) return true;
+			if (target.recoveryExpr != invalidExpr || target.layoutScope != LayoutScopeKind.none || target.flagScopeMode != FlagScopeMode.none) return true;
+			if (fp.string.size(target.hookName) > 0) return false;
 			return exprStartsWithSideEffect(grammar, compiled, target.bodyExpr, depth + 1);
 		case ExprKind.token:
 		case ExprKind.oneOrMore:
 		case ExprKind.zeroOrMore:
 		case ExprKind.optional:
+		case ExprKind.capture:
+		case ExprKind.contextScope:
+		case ExprKind.field:
 			return exprStartsWithSideEffect(grammar, compiled, node.first, depth + 1);
 		case ExprKind.sequence:
 			foreach (i; 0 .. node.second) {
@@ -2977,6 +3873,8 @@ private bool exprStartsWithSideEffect(ref const Grammar grammar, ref const Compi
 		case ExprKind.choice:
 			foreach (i; 0 .. node.second)
 				if (exprStartsWithSideEffect(grammar, compiled, grammar.children[node.first + i], depth + 1)) return true;
+			return false;
+		default:
 			return false;
 	}
 }
@@ -3446,7 +4344,88 @@ private bool emitOrderedChoice(ref const Grammar grammar, ref CompiledGrammar co
 	return emitOrderedChoiceAlts(grammar, compiled, fp.dynarray.slice(alts), depth, insideToken, inChoice, leadingPlusClass, committedLabel);
 }
 
-private bool emitAtomExpr(ref CompiledGrammar compiled, const ExprNode node) @trusted {
+private uint internCompiledLiteral(ref CompiledGrammar compiled, const(char)[] text) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(compiled.literals))
+		if (fp.string.equal(compiled.literals[i], text)) return cast(uint) i;
+	fp.string.String copied;
+	if (!cloneStringField(copied, text)) return uint.max;
+	if (!fp.dynarray.pushBack(compiled.literals, copied)) return uint.max;
+	return cast(uint)(fp.dynarray.size(compiled.literals) - 1);
+}
+
+private uint buildDefaultWordBoundaryClass(ref CompiledGrammar compiled) @trusted {
+	static immutable uint[2][4] ranges = [['0', '9'], ['A', 'Z'], ['_', '_'], ['a', 'z']];
+	immutable startIdx = cast(uint) fp.dynarray.size(compiled.charRanges);
+	foreach (range; ranges) {
+		if (!fp.dynarray.pushBack(compiled.charRanges, range)) {
+			cast(void) fp.dynarray.resize(compiled.charRanges, startIdx);
+			return uint.max;
+		}
+	}
+	immutable classIdx = cast(uint) fp.dynarray.size(compiled.charClasses);
+	if (!fp.dynarray.pushBack(compiled.charClasses, makeCharClassSpan(ranges[], startIdx, NegationMode.positive))) {
+		cast(void) fp.dynarray.resize(compiled.charRanges, startIdx);
+		return uint.max;
+	}
+	return classIdx;
+}
+
+private KeywordBuildResult buildReservedKeywordSpec(ref const Grammar grammar, ref CompiledGrammar compiled, bool allowNoBoundary) @trusted {
+	immutable kwCount = fp.dynarray.size(grammar.reservedKeywords);
+	if (kwCount == 0) return KeywordBuildResult.init;
+
+	uint boundaryClass = noTarget;
+	if (grammar.wordContinueRule != invalidRule) {
+		boundaryClass = resolveDirectCharClass(grammar, compiled, grammar.rules[grammar.wordContinueRule].bodyExpr, true, 0);
+		if (boundaryClass == uint.max) {
+			if (!allowNoBoundary) return KeywordBuildResult.init;
+			boundaryClass = noTarget;
+		}
+	} else {
+		boundaryClass = buildDefaultWordBoundaryClass(compiled);
+		if (boundaryClass == uint.max) return KeywordBuildResult(noTarget, EmitOutcome.failed);
+	}
+
+	fp.dynarray.DynamicArray!uint litIndices;
+	scope(exit) fp.dynarray.free(litIndices);
+	foreach (i; 0 .. kwCount) {
+		const word = fp.string.slice(grammar.reservedKeywords[i]);
+		if (word.length == 0) continue;
+		if (!allowNoBoundary && cast(ubyte) word[0] >= 128) return KeywordBuildResult.init;
+		immutable litIdx = internCompiledLiteral(compiled, word);
+		if (litIdx == uint.max) return KeywordBuildResult(noTarget, EmitOutcome.failed);
+		if (!fp.dynarray.pushBack(litIndices, litIdx)) return KeywordBuildResult(noTarget, EmitOutcome.failed);
+	}
+	immutable count = fp.dynarray.size(litIndices);
+	if (count == 0) return KeywordBuildResult.init;
+	// Sort longest-first so longer keywords never get shadowed by shorter prefixes.
+	foreach (i; 1 .. count) {
+		immutable cand = litIndices[i];
+		immutable candLen = fp.string.size(compiled.literals[cand]);
+		size_t pos = i;
+		while (pos > 0 && fp.string.size(compiled.literals[litIndices[pos - 1]]) < candLen) {
+			litIndices[pos] = litIndices[pos - 1];
+			--pos;
+		}
+		litIndices[pos] = cand;
+	}
+	KeywordSetSpec spec;
+	spec.literalStart = cast(uint) fp.dynarray.size(compiled.keywordLiterals);
+	spec.literalCount = cast(uint) count;
+	spec.boundaryClass = boundaryClass;
+	foreach (i; 0 .. count) {
+		immutable firstByte = cast(ubyte) fp.string.slice(compiled.literals[litIndices[i]])[0];
+		if (firstByte < 128) spec.firstAsciiBits[firstByte >> 6] |= 1UL << (firstByte & 63);
+		if (!fp.dynarray.pushBack(compiled.keywordLiterals, litIndices[i]))
+			return KeywordBuildResult(noTarget, EmitOutcome.failed);
+	}
+	immutable specIndex = cast(uint) fp.dynarray.size(compiled.keywordSets);
+	if (!fp.dynarray.pushBack(compiled.keywordSets, spec))
+		return KeywordBuildResult(noTarget, EmitOutcome.failed);
+	return KeywordBuildResult(specIndex, EmitOutcome.emitted);
+}
+
+private bool emitAtomExpr(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node) @trusted {
 	switch (node.kind) {
 		case ExprKind.empty:
 			return true;
@@ -3473,6 +4452,18 @@ private bool emitAtomExpr(ref CompiledGrammar compiled, const ExprNode node) @tr
 			return emitInstruction(compiled, OpCode.pratt, node.first);
 		case ExprKind.lexicalHook:
 			return emitInstruction(compiled, OpCode.lexicalHook, node.first);
+		case ExprKind.never:
+			return emitInstruction(compiled, OpCode.failNever);
+		case ExprKind.backref:
+			return emitInstruction(compiled, OpCode.matchBackref, node.first, 0, cast(ubyte) node.second);
+		case ExprKind.layoutOp:
+			return emitInstruction(compiled, OpCode.layoutOp, node.second, cast(ushort) node.first);
+		case ExprKind.failMessage:
+			immutable compactLabel = node.second == invalidLabel ? ushort.max : cast(ushort) node.second;
+			return emitInstruction(compiled, OpCode.failMessage, node.first, compactLabel);
+		case ExprKind.namedHook:
+			immutable resolved = findHookByName(grammar, fp.string.slice(grammar.hookNames[node.first]));
+			return resolved != noHook && emitInstruction(compiled, OpCode.lexicalHook, resolved);
 		default:
 			return false;
 	}
@@ -3575,13 +4566,20 @@ private bool exprHasNestedRule(ref const Grammar grammar, ExprId exprId, size_t 
 		case ExprKind.cut:
 		case ExprKind.labeledFail:
 		case ExprKind.lexicalHook:
+		case ExprKind.never:
+		case ExprKind.backref:
+		case ExprKind.layoutOp:
+		case ExprKind.failMessage:
+		case ExprKind.namedHook:
+		case ExprKind.reservedWord:
 			return false;
 		case ExprKind.ruleRef:
 			const target = &grammar.rules[node.first];
-			if (target.role == RuleRole.inlined && target.recoveryExpr == invalidExpr)
+			if (target.role == RuleRole.inlined && target.recoveryExpr == invalidExpr && fp.string.size(target.hookName) == 0)
 				return exprHasNestedRule(grammar, target.bodyExpr, depth + 1);
 			return true;
 		case ExprKind.pratt:
+		case ExprKind.field:
 			return true;
 		case ExprKind.optional:
 		case ExprKind.zeroOrMore:
@@ -3589,6 +4587,8 @@ private bool exprHasNestedRule(ref const Grammar grammar, ExprId exprId, size_t 
 		case ExprKind.andPredicate:
 		case ExprKind.notPredicate:
 		case ExprKind.token:
+		case ExprKind.capture:
+		case ExprKind.contextScope:
 			return exprHasNestedRule(grammar, node.first, depth + 1);
 		case ExprKind.recover:
 			return exprHasNestedRule(grammar, node.first, depth + 1) || exprHasNestedRule(grammar, node.third, depth + 1);
@@ -3667,11 +4667,20 @@ private InlineCheck exprCanInlineRule(ref const Grammar grammar, ExprId exprId, 
 		case ExprKind.literal:
 		case ExprKind.charClass:
 		case ExprKind.lexicalHook:
+		case ExprKind.never:
+		case ExprKind.backref:
+		case ExprKind.layoutOp:
+		case ExprKind.reservedWord:
 			return InlineCheck.inlineable;
 		case ExprKind.cut:
 			return (allowCutLabel != invalidLabel && node.first == allowCutLabel) ? InlineCheck.inlineable : InlineCheck.callOnly;
 		case ExprKind.labeledFail:
+		case ExprKind.failMessage:
 		case ExprKind.pratt:
+		case ExprKind.capture:
+		case ExprKind.contextScope:
+		case ExprKind.field:
+		case ExprKind.namedHook:
 			return InlineCheck.callOnly;
 		case ExprKind.recover:
 			if (!allowNestedCalls) return InlineCheck.callOnly;
@@ -3700,6 +4709,8 @@ private InlineCheck exprCanInlineRule(ref const Grammar grammar, ExprId exprId, 
 private bool canBytecodeInlineRule(ref const Grammar grammar, RuleId ruleId, bool insideToken, LabelId allowCutLabel = invalidLabel) @trusted {
 	const target = &grammar.rules[ruleId];
 	if (target.recoveryExpr != invalidExpr || target.bodyExpr == invalidExpr || target.actionKind != ActionKind.none)
+		return false;
+	if (fp.string.size(target.expectLabel) > 0 || fp.string.size(target.hookName) > 0 || target.layoutScope != LayoutScopeKind.none || target.flagScopeMode != FlagScopeMode.none)
 		return false;
 	if (target.role == RuleRole.inlined) {
 		RuleId[6] activeRules = invalidRule;
@@ -3814,6 +4825,28 @@ private bool emitRuleRefExpr(ref const Grammar grammar, ref CompiledGrammar comp
 }
 
 // bounded: depth is capped at `maxExpressionDepth`
+private bool emitContextOrAtomExpr(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode node, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel) @trusted {
+	switch (node.kind) {
+		case ExprKind.capture:
+			if (!emitInstruction(compiled, OpCode.captureBegin, node.second)) return false;
+			if (!emitExpr(grammar, compiled, node.first, depth + 1, insideToken, inChoice, committedLabel)) return false;
+			return emitInstruction(compiled, OpCode.captureEnd, node.second);
+		case ExprKind.contextScope:
+			if (!emitInstruction(compiled, OpCode.scopeEnter)) return false;
+			if (!emitExpr(grammar, compiled, node.first, depth + 1, insideToken, inChoice, committedLabel)) return false;
+			return emitInstruction(compiled, OpCode.scopeExit);
+		case ExprKind.field:
+			if (!emitInstruction(compiled, OpCode.fieldBegin, node.second)) return false;
+			if (!emitExpr(grammar, compiled, node.first, depth + 1, insideToken, inChoice, committedLabel)) return false;
+			return emitInstruction(compiled, OpCode.fieldEnd, node.second);
+		case ExprKind.reservedWord:
+			return emitReservedWordExpr(grammar, compiled, depth, insideToken);
+		default:
+			return emitAtomExpr(grammar, compiled, node);
+	}
+}
+
+// bounded: depth is capped at `maxExpressionDepth`
 private bool emitExpr(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId exprId, size_t depth, bool insideToken, bool inChoice, LabelId committedLabel = invalidLabel) @trusted {
 	if (depth >= maxExpressionDepth) return false;
 	const node = grammar.expressions[exprId];
@@ -3849,8 +4882,41 @@ private bool emitExpr(ref const Grammar grammar, ref CompiledGrammar compiled, E
 				return true;
 			return emitInstruction(compiled, OpCode.cut, node.first);
 		default:
-			return emitAtomExpr(compiled, node);
+			return emitContextOrAtomExpr(grammar, compiled, node, depth, insideToken, inChoice, committedLabel);
 	}
+}
+
+private bool emitReservedWordExpr(ref const Grammar grammar, ref CompiledGrammar compiled, size_t depth, bool insideToken) @trusted {
+	immutable built = buildReservedKeywordSpec(grammar, compiled, true);
+	if (built.outcome == EmitOutcome.failed) return false;
+	if (built.outcome != EmitOutcome.emitted)
+		return emitInstruction(compiled, OpCode.failNever);
+	if (!emitInstruction(compiled, OpCode.matchKeywordSet, built.specIndex)) return false;
+	if (compiled.keywordSets[built.specIndex].boundaryClass == noTarget && grammar.wordContinueRule != invalidRule)
+		return emitLookahead(grammar, compiled, grammar.rules[grammar.wordContinueRule].bodyExpr, depth + 1, false, insideToken);
+	return true;
+}
+
+private EmitOutcome tryEmitScanUntilBackref(ref const Grammar grammar, ref CompiledGrammar compiled, const ExprNode first, const ExprNode second) @trusted {
+	const stopNode = grammar.expressions[first.first];
+	if (second.kind == ExprKind.anyChar && stopNode.kind == ExprKind.backref) {
+		immutable flags = stopNode.second == BackrefMode.caseInsensitive ? cast(ubyte) 2 : cast(ubyte) 0;
+		return emitInstruction(compiled, OpCode.scanUntilBackref, stopNode.first, 0, flags) ? EmitOutcome.emitted : EmitOutcome.failed;
+	}
+	// Peephole-fuse exact-run raw-string loop `(!($q !'c') ('c'+ / .))*` into single `scanUntilBackref`.
+	if (stopNode.kind != ExprKind.sequence || stopNode.second != 2) return EmitOutcome.none;
+	if (second.kind != ExprKind.choice || second.second != 2) return EmitOutcome.none;
+	const stopBackref = grammar.expressions[grammar.children[stopNode.first]];
+	const stopGuard = grammar.expressions[grammar.children[stopNode.first + 1]];
+	if (stopBackref.kind != ExprKind.backref || stopGuard.kind != ExprKind.notPredicate) return EmitOutcome.none;
+	immutable guardByte = singleByteLiteral(grammar, stopGuard.first);
+	if (guardByte < 0 || guardByte >= 128) return EmitOutcome.none;
+	const bodyFirst = grammar.expressions[grammar.children[second.first]];
+	const bodySecond = grammar.expressions[grammar.children[second.first + 1]];
+	if (bodyFirst.kind != ExprKind.oneOrMore || bodySecond.kind != ExprKind.anyChar) return EmitOutcome.none;
+	if (singleByteLiteral(grammar, bodyFirst.first) != guardByte) return EmitOutcome.none;
+	immutable flags = cast(ubyte)(1 | (stopBackref.second == BackrefMode.caseInsensitive ? 2 : 0));
+	return emitInstruction(compiled, OpCode.scanUntilBackref, stopBackref.first, cast(ushort) guardByte, flags) ? EmitOutcome.emitted : EmitOutcome.failed;
 }
 
 private EmitOutcome tryEmitScanUntil(ref const Grammar grammar, ref CompiledGrammar compiled, ExprId childId, bool insideToken) @trusted {
@@ -3858,7 +4924,11 @@ private EmitOutcome tryEmitScanUntil(ref const Grammar grammar, ref CompiledGram
 	if (sequence.kind != ExprKind.sequence || sequence.second != 2) return EmitOutcome.none;
 	const first = grammar.expressions[grammar.children[sequence.first]];
 	const second = grammar.expressions[grammar.children[sequence.first + 1]];
-	if (first.kind != ExprKind.notPredicate || second.kind != ExprKind.anyChar) return EmitOutcome.none;
+	if (first.kind != ExprKind.notPredicate) return EmitOutcome.none;
+
+	immutable backrefOutcome = tryEmitScanUntilBackref(grammar, compiled, first, second);
+	if (backrefOutcome != EmitOutcome.none) return backrefOutcome;
+	if (second.kind != ExprKind.anyChar) return EmitOutcome.none;
 
 	const stopId = first.first;
 	const stopNode = grammar.expressions[stopId];
@@ -4002,6 +5072,8 @@ private KeywordBuildResult tryBuildKeywordSet(ref const Grammar grammar, ref Com
 	ExprId litExpr = currentExpr;
 	uint boundaryClass = noTarget;
 	const curNode = grammar.expressions[currentExpr];
+	if (curNode.kind == ExprKind.reservedWord)
+		return buildReservedKeywordSpec(grammar, compiled, false);
 	if (curNode.kind == ExprKind.sequence && curNode.second == 2) {
 		const secondNode = grammar.expressions[grammar.children[curNode.first + 1]];
 		if (secondNode.kind != ExprKind.notPredicate) return KeywordBuildResult.init;
@@ -4120,6 +5192,8 @@ private std.typecons.Nullable!FastTriviaSpec tryBuildFastTriviaSpec(ref const Gr
 	const rule = &grammar.rules[ruleId];
 	if (rule.role != RuleRole.trivia || rule.recoveryExpr != invalidExpr || rule.actionKind != ActionKind.none || rule.bodyExpr == invalidExpr)
 		return typeof(return).init;
+	if (fp.string.size(rule.expectLabel) > 0 || fp.string.size(rule.hookName) > 0 || rule.layoutScope != LayoutScopeKind.none || rule.flagScopeMode != FlagScopeMode.none)
+		return typeof(return).init;
 	const bodyNode = grammar.expressions[rule.bodyExpr];
 	if (bodyNode.kind != ExprKind.zeroOrMore) return typeof(return).init;
 	const innerId = bodyNode.first;
@@ -4161,15 +5235,22 @@ private bool exprHasNonTriviaRule(ref const Grammar grammar, ExprId exprId, size
 		case ExprKind.cut:
 		case ExprKind.labeledFail:
 		case ExprKind.lexicalHook:
+		case ExprKind.never:
+		case ExprKind.backref:
+		case ExprKind.layoutOp:
+		case ExprKind.failMessage:
+		case ExprKind.namedHook:
+		case ExprKind.reservedWord:
 			return false;
 		case ExprKind.ruleRef:
 			const target = &grammar.rules[node.first];
 			if (target.recoveryExpr != invalidExpr || target.actionKind != ActionKind.none) return true;
 			if (target.role == RuleRole.trivia) return false;
-			if (target.role == RuleRole.inlined)
+			if (target.role == RuleRole.inlined && fp.string.size(target.hookName) == 0)
 				return exprHasNonTriviaRule(grammar, target.bodyExpr, depth + 1);
 			return true;
 		case ExprKind.pratt:
+		case ExprKind.field:
 			return true;
 		case ExprKind.optional:
 		case ExprKind.zeroOrMore:
@@ -4177,6 +5258,8 @@ private bool exprHasNonTriviaRule(ref const Grammar grammar, ExprId exprId, size
 		case ExprKind.andPredicate:
 		case ExprKind.notPredicate:
 		case ExprKind.token:
+		case ExprKind.capture:
+		case ExprKind.contextScope:
 			return exprHasNonTriviaRule(grammar, node.first, depth + 1);
 		case ExprKind.recover:
 			return exprHasNonTriviaRule(grammar, node.first, depth + 1) || exprHasNonTriviaRule(grammar, node.third, depth + 1);
@@ -4296,12 +5379,129 @@ private EmitOutcome tryBuildTokenPairSpec(ref const Grammar grammar, ref Compile
 	return EmitOutcome.emitted;
 }
 
-private bool emitAllBytecode(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
+// bounded: depth is capped at `maxExpressionDepth`
+private bool exprNeedsRuleScope(ref const Grammar grammar, ExprId exprId, size_t depth) @trusted {
+	if (exprId == invalidExpr || depth >= maxExpressionDepth) return false;
+	const node = grammar.expressions[exprId];
+	final switch (node.kind) {
+		case ExprKind.capture:
+			return node.third == CaptureScopeKind.local || exprNeedsRuleScope(grammar, node.first, depth + 1);
+		case ExprKind.contextScope:
+		case ExprKind.empty:
+		case ExprKind.anyChar:
+		case ExprKind.literal:
+		case ExprKind.charClass:
+		case ExprKind.ruleRef:
+		case ExprKind.cut:
+		case ExprKind.labeledFail:
+		case ExprKind.pratt:
+		case ExprKind.lexicalHook:
+		case ExprKind.never:
+		case ExprKind.backref:
+		case ExprKind.layoutOp:
+		case ExprKind.failMessage:
+		case ExprKind.namedHook:
+		case ExprKind.reservedWord:
+			return false;
+		case ExprKind.optional:
+		case ExprKind.zeroOrMore:
+		case ExprKind.oneOrMore:
+		case ExprKind.andPredicate:
+		case ExprKind.notPredicate:
+		case ExprKind.token:
+		case ExprKind.field:
+			return exprNeedsRuleScope(grammar, node.first, depth + 1);
+		case ExprKind.recover:
+			return exprNeedsRuleScope(grammar, node.first, depth + 1) || exprNeedsRuleScope(grammar, node.third, depth + 1);
+		case ExprKind.sequence:
+		case ExprKind.choice:
+			foreach (i; 0 .. node.second)
+				if (exprNeedsRuleScope(grammar, grammar.children[node.first + i], depth + 1)) return true;
+			return false;
+	}
+}
+
+// bounded: depth is capped at `maxExpressionDepth`
+private bool exprReadsEnclosingContext(ref const Grammar grammar, ExprId exprId, size_t depth) @trusted {
+	if (exprId == invalidExpr || depth >= maxExpressionDepth) return false;
+	const node = grammar.expressions[exprId];
+	final switch (node.kind) {
+		case ExprKind.layoutOp:
+			return node.first != LayoutOpKind.sol;
+		case ExprKind.empty:
+		case ExprKind.anyChar:
+		case ExprKind.literal:
+		case ExprKind.charClass:
+		case ExprKind.ruleRef:
+		case ExprKind.cut:
+		case ExprKind.labeledFail:
+		case ExprKind.pratt:
+		case ExprKind.lexicalHook:
+		case ExprKind.never:
+		case ExprKind.backref:
+		case ExprKind.failMessage:
+		case ExprKind.namedHook:
+		case ExprKind.reservedWord:
+			return false;
+		case ExprKind.optional:
+		case ExprKind.zeroOrMore:
+		case ExprKind.oneOrMore:
+		case ExprKind.andPredicate:
+		case ExprKind.notPredicate:
+		case ExprKind.token:
+		case ExprKind.capture:
+		case ExprKind.contextScope:
+		case ExprKind.field:
+			return exprReadsEnclosingContext(grammar, node.first, depth + 1);
+		case ExprKind.recover:
+			return exprReadsEnclosingContext(grammar, node.first, depth + 1) || exprReadsEnclosingContext(grammar, node.third, depth + 1);
+		case ExprKind.sequence:
+		case ExprKind.choice:
+			foreach (i; 0 .. node.second)
+				if (exprReadsEnclosingContext(grammar, grammar.children[node.first + i], depth + 1)) return true;
+			return false;
+	}
+}
+
+private bool emitSingleRuleBody(ref const Grammar grammar, ref CompiledGrammar compiled, size_t ruleIndex, bool insideToken) @trusted {
+	const rule = &grammar.rules[ruleIndex];
+	if (fp.string.size(rule.hookName) > 0) {
+		immutable resolvedHook = findHookByName(grammar, fp.string.slice(rule.hookName));
+		return resolvedHook != noHook && emitInstruction(compiled, OpCode.lexicalHook, resolvedHook);
+	}
+	immutable needsScope = rule.layoutScope != LayoutScopeKind.none || rule.flagScopeMode != FlagScopeMode.none || exprNeedsRuleScope(grammar, rule.bodyExpr, 0);
+	if (needsScope && !emitInstruction(compiled, OpCode.scopeEnter)) return false;
+	if (rule.layoutScope == LayoutScopeKind.align_ && !emitInstruction(compiled, OpCode.layoutOp, invalidFlag, cast(ushort) LayoutOpKind.alignCol)) return false;
+	if (rule.layoutScope == LayoutScopeKind.indent && !emitInstruction(compiled, OpCode.layoutOp, invalidFlag, cast(ushort) LayoutOpKind.indentMore)) return false;
+	if (rule.flagScopeMode == FlagScopeMode.enable && !emitInstruction(compiled, OpCode.layoutOp, rule.withFlag, cast(ushort) LayoutOpKind.setFlag)) return false;
+	if (rule.flagScopeMode == FlagScopeMode.disable && !emitInstruction(compiled, OpCode.layoutOp, rule.withFlag, cast(ushort) LayoutOpKind.clearFlag)) return false;
+	if (!emitExpr(grammar, compiled, rule.bodyExpr, 0, insideToken, false)) return false;
+	if (needsScope && !emitInstruction(compiled, OpCode.scopeExit)) return false;
+	return true;
+}
+
+private void scanCompiledFeatures(ref CompiledGrammar compiled) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(compiled.hooks)) {
+		if (compiled.hooks[i].contextCallback !is null) compiled.usesContextState = true;
+	}
+	foreach (i; 0 .. fp.dynarray.size(compiled.code)) {
+		immutable opcode = compiled.code[i].opcode;
+		if (opcode == OpCode.scopeEnter || opcode == OpCode.captureBegin || opcode == OpCode.matchBackref || opcode == OpCode.scanUntilBackref || opcode == OpCode.layoutOp)
+			compiled.usesContextState = true;
+		if (opcode == OpCode.fieldBegin || opcode == OpCode.fieldEnd)
+			compiled.hasFields = true;
+	}
+}
+
+private bool analyzeCompiledRules(ref const Grammar grammar, ref CompiledGrammar compiled) @trusted {
 	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
 		const rule = &grammar.rules[i];
-		compiled.rules[i].isLeafTrivia = rule.role == RuleRole.trivia && !exprHasNestedRule(grammar, rule.bodyExpr, 0);
-		compiled.rules[i].isPureTrivia = rule.role == RuleRole.trivia && rule.actionKind == ActionKind.none && rule.recoveryExpr == invalidExpr && !exprHasNonTriviaRule(grammar, rule.bodyExpr, 0);
-		compiled.rules[i].isSimpleToken = rule.role == RuleRole.token && rule.actionKind == ActionKind.none && rule.recoveryExpr == invalidExpr;
+		immutable hasSpecial = fp.string.size(rule.expectLabel) > 0 || fp.string.size(rule.hookName) > 0 || rule.layoutScope != LayoutScopeKind.none || rule.flagScopeMode != FlagScopeMode.none;
+		compiled.rules[i].isContextDependent = rule.layoutScope != LayoutScopeKind.none || rule.flagScopeMode != FlagScopeMode.none || exprReadsEnclosingContext(grammar, rule.bodyExpr, 0);
+		compiled.rules[i].isLeafTrivia = rule.role == RuleRole.trivia && !hasSpecial
+			&& (!exprHasNestedRule(grammar, rule.bodyExpr, 0) || rule.semanticKind != SemanticKind.none);
+		compiled.rules[i].isPureTrivia = rule.role == RuleRole.trivia && !hasSpecial && rule.actionKind == ActionKind.none && rule.recoveryExpr == invalidExpr && !exprHasNonTriviaRule(grammar, rule.bodyExpr, 0);
+		compiled.rules[i].isSimpleToken = rule.role == RuleRole.token && !hasSpecial && rule.actionKind == ActionKind.none && rule.recoveryExpr == invalidExpr && !exprHasNestedRule(grammar, rule.bodyExpr, 0);
 		if (compiled.rules[i].isSimpleToken && rule.bodyExpr != invalidExpr) {
 			immutable singleLit = singleByteLiteral(grammar, rule.bodyExpr);
 			if (singleLit >= 0) {
@@ -4328,12 +5528,18 @@ private bool emitAllBytecode(ref const Grammar grammar, ref CompiledGrammar comp
 			compiled.rules[i].fastTriviaIndex = specIndex;
 		}
 	}
+	return true;
+}
+
+private bool emitAllBytecode(ref const Grammar grammar, ref CompiledGrammar compiled, const(ByteSet)[] slotFirsts) @trusted {
+	cast(void) slotFirsts;
+	if (!analyzeCompiledRules(grammar, compiled)) return false;
 	if (!emitInstruction(compiled, OpCode.call, grammar.startRule)) return false;
 	if (!emitInstruction(compiled, OpCode.halt)) return false;
 	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
 		immutable insideToken = grammar.rules[i].role == RuleRole.token || compiled.rules[i].isLeafTrivia;
 		compiled.rules[i].entryPc = cast(uint) fp.dynarray.size(compiled.code);
-		if (!emitExpr(grammar, compiled, grammar.rules[i].bodyExpr, 0, insideToken, false)) return false;
+		if (!emitSingleRuleBody(grammar, compiled, i, insideToken)) return false;
 		if (!emitInstruction(compiled, OpCode.ret)) return false;
 		if (grammar.rules[i].recoveryExpr != invalidExpr) {
 			compiled.rules[i].recoveryPc = cast(uint) fp.dynarray.size(compiled.code);
@@ -4352,6 +5558,7 @@ private bool emitAllBytecode(ref const Grammar grammar, ref CompiledGrammar comp
 		if (compiled.code[i].opcode == OpCode.callToken || compiled.code[i].opcode == OpCode.callTokenTrivia)
 			compiled.code[i].operand = compiled.rules[compiled.code[i].aux].entryPc;
 	}
+	scanCompiledFeatures(compiled);
 	return true;
 }
 
@@ -4428,4 +5635,76 @@ version(unittest) static import fp.testing;
 		free(compiled);
 		if (ok) break;
 	}
+}
+
+@system unittest {
+	// Static checks catch unbound backreferences and undefined `@hook(name)`, while `slotFirsts` keeps `RawString` predictive and triggers `scanUntilBackref`.
+	Grammar grammar;
+	scope(exit) free(grammar);
+	immutable start = addRule(grammar, "start");
+	immutable rawStr = addRule(grammar, "RawString");
+	immutable strLit = addRule(grammar, "StringLit");
+	immutable unboundSlot = internCaptureSlot(grammar, "missing_slot");
+	immutable quoteSlot = internCaptureSlot(grammar, "q");
+	assert(unboundSlot != invalidCaptureSlot, "unbound capture slot interns");
+	assert(quoteSlot != invalidCaptureSlot, "quote capture slot interns");
+
+	// Build RawString <- $q=('"""' '"'*) (!($q !'"') ('"'+ / .))* $q !'"'
+	immutable ExprId[2] openSeq = [exprLiteral(grammar, "\"\"\""), exprZeroOrMore(grammar, exprLiteral(grammar, "\""))];
+	immutable openCapture = exprCapture(grammar, exprSequence(grammar, openSeq[]), quoteSlot);
+	immutable ExprId[2] closeGuardSeq = [exprBackref(grammar, quoteSlot), exprNot(grammar, exprLiteral(grammar, "\""))];
+	immutable ExprId[2] stepAlts = [exprOneOrMore(grammar, exprLiteral(grammar, "\"")), exprAnyChar(grammar)];
+	immutable ExprId[2] loopBodySeq = [exprNot(grammar, exprSequence(grammar, closeGuardSeq[])), exprChoice(grammar, stepAlts[])];
+	immutable ExprId[4] rawSeq = [
+		openCapture,
+		exprZeroOrMore(grammar, exprSequence(grammar, loopBodySeq[])),
+		exprBackref(grammar, quoteSlot),
+		exprNot(grammar, exprLiteral(grammar, "\"")),
+	];
+	setRuleBody(grammar, rawStr, exprSequence(grammar, rawSeq[]));
+	setRuleBody(grammar, strLit, exprLiteral(grammar, "'x'"));
+
+	immutable ExprId[4] startAlts = [
+		exprRuleRef(grammar, rawStr),
+		exprRuleRef(grammar, strLit),
+		exprBackref(grammar, unboundSlot),
+		exprNamedHook(grammar, "unregistered_hook"),
+	];
+	setRuleBody(grammar, start, exprChoice(grammar, startAlts[]));
+	setStartRule(grammar, start);
+
+	auto compiled = compileGrammar(grammar);
+	scope(exit) free(compiled);
+	assert(!compiled.ok, "undefined @hook(name) rejects compilation with an error warning");
+
+	bool sawUndefinedHook = false;
+	foreach (i; 0 .. fp.dynarray.size(compiled.warnings)) {
+		if (compiled.warnings[i].kind == WarningKind.undefinedHook) sawUndefinedHook = true;
+	}
+	assert(sawUndefinedHook, "compiler reports WarningKind.undefinedHook for unregistered @hook(name)");
+
+	// Register the hook so compilation succeeds and verify unboundBackref warning, slotFirsts, and scanUntilBackref peephole.
+	static LexicalMatch dummyHook(const(char)[], size_t, void*) @nogc nothrow {
+		return LexicalMatch.init;
+	}
+	assert(registerLexicalHook(grammar, "unregistered_hook", &dummyHook) != noHook, "hook registers");
+	auto compiledOk = compileGrammar(grammar);
+	scope(exit) free(compiledOk);
+	assert(compiledOk.ok, "grammar compiles once hook is registered");
+	assert(compiledOk.usesContextState, "compiled grammar records usesContextState");
+	assert(!compiledOk.hasFields, "compiled grammar records !hasFields");
+
+	bool sawUnbound = false;
+	foreach (i; 0 .. fp.dynarray.size(compiledOk.warnings)) {
+		if (compiledOk.warnings[i].kind == WarningKind.unboundBackref) sawUnbound = true;
+	}
+	assert(sawUnbound, "static linter reports WarningKind.unboundBackref");
+	assert(byteSetContains(compiledOk.rules[rawStr].firstSet, '"'), "RawString FIRST set contains '\"'");
+	assert(!byteSetContains(compiledOk.rules[rawStr].firstSet, 'a'), "RawString FIRST set excludes unrelated bytes");
+
+	bool sawScanUntil = false;
+	foreach (i; 0 .. fp.dynarray.size(compiledOk.code)) {
+		if (compiledOk.code[i].opcode == OpCode.scanUntilBackref) sawScanUntil = true;
+	}
+	assert(sawScanUntil, "DOIR raw string loop compiles to OpCode.scanUntilBackref peephole");
 }

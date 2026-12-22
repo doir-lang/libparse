@@ -17,16 +17,16 @@ static import std.typecons;
 /// Maximum expression traversal depth while collecting direct child rule references.
 enum size_t maxCollectDepth = 64;
 
-/// Whether generated per-rule child accessors include `@trivia` child rules.
+/// Whether generated per-rule child accessors include `@skipped` child rules.
 enum TriviaAccessorMode : ubyte {
-	skipTrivia, /// Omit `@trivia` child rules from per-rule child accessors (keeps navigation focused on syntax).
-	includeTrivia, /// Emit child accessors for `@trivia` child rules as well.
+	skipTrivia, /// Omit `@skipped` child rules from per-rule child accessors (keeps navigation focused on syntax).
+	includeTrivia, /// Emit child accessors for `@skipped` child rules as well.
 }
 
 /// Configuration for `generateDBindings` and `generateDBindingsFromPeg`.
 struct CodegenOptions {
 	const(char)[] moduleName = "generated.cst"; /// D `module` header name emitted at the top of the file.
-	TriviaAccessorMode triviaAccessors = TriviaAccessorMode.skipTrivia; /// Whether `@trivia` child accessors are generated.
+	TriviaAccessorMode triviaAccessors = TriviaAccessorMode.skipTrivia; /// Whether `@skipped` child accessors are generated.
 }
 
 
@@ -64,7 +64,10 @@ std.typecons.Nullable!(fp.string.String) generateDBindings(ref const parse.gramm
 	scope(exit) fp.dynarray.free(ruleEnumNames);
 	fp.dynarray.DynamicArray!(fp.string.String) nodeTypeNames;
 	scope(exit) fp.dynarray.free(nodeTypeNames);
+	fp.dynarray.DynamicArray!(fp.string.String) fieldEnumNames;
+	scope(exit) fp.dynarray.free(fieldEnumNames);
 	if (!buildRuleIdentifiers(grammar, ruleEnumNames, nodeTypeNames)) return typeof(return).init;
+	if (!buildFieldIdentifiers(grammar, fieldEnumNames)) return typeof(return).init;
 
 	fp.string.String output;
 	if (!emitHeaderAndHelpers(output, options.moduleName)) {
@@ -75,7 +78,11 @@ std.typecons.Nullable!(fp.string.String) generateDBindings(ref const parse.gramm
 		fp.string.free(output);
 		return typeof(return).init;
 	}
-	if (!emitNodeWrappers(output, grammar, options, ruleEnumNames, nodeTypeNames)) {
+	if (!emitFieldEnum(output, grammar, fieldEnumNames)) {
+		fp.string.free(output);
+		return typeof(return).init;
+	}
+	if (!emitNodeWrappers(output, grammar, options, ruleEnumNames, nodeTypeNames, fieldEnumNames)) {
 		fp.string.free(output);
 		return typeof(return).init;
 	}
@@ -263,6 +270,25 @@ private bool buildRuleIdentifiers(ref const parse.grammar.Grammar grammar, ref f
 	return true;
 }
 
+private bool buildFieldIdentifiers(ref const parse.grammar.Grammar grammar, ref fp.dynarray.DynamicArray!(fp.string.String) fieldEnumNames) @trusted {
+	foreach (i; 0 .. fp.dynarray.size(grammar.fields)) {
+		const rawName = fp.string.slice(grammar.fields[i]);
+		if (!pushUniqueName(fieldEnumNames, rawName, false, null)) return false;
+	}
+	return true;
+}
+
+private bool emitFieldEnum(ref fp.string.String output, ref const parse.grammar.Grammar grammar, ref const fp.dynarray.DynamicArray!(fp.string.String) fieldEnumNames) @trusted {
+	immutable count = fp.dynarray.size(grammar.fields);
+	if (count == 0) return true;
+	if (!fp.string.append(output, "/// Strongly-typed named child field identifiers matching `CompiledGrammar.fields`.\nenum FieldId : parse.grammar.FieldId {\n")) return false;
+	foreach (i; 0 .. count) {
+		if (!fp.string.append(output, "\t") || !fp.string.append(output, fp.string.slice(fieldEnumNames[i])) || !fp.string.append(output, " = ") || !appendDecimal(output, i) || !fp.string.append(output, ",\n"))
+			return false;
+	}
+	return fp.string.append(output, "}\n\n");
+}
+
 
 // --- helpers: emitting generated D sections ----------------------------------
 
@@ -355,14 +381,28 @@ private bool emitRuleEnumAndVerify(ref fp.string.String output, ref const parse.
 		if (!fp.string.append(output, "\t\t") || !appendEscapedDString(output, fp.string.slice(grammar.rules[i].name)) || !fp.string.append(output, ",\n"))
 			return false;
 	}
-	return fp.string.append(output,
+	if (!fp.string.append(output,
 		"\t];\n" ~
 		"\tforeach (i, expectedName; expectedNames) {\n" ~
 		"\t\tif (!fp.string.equal(compiled.rules[i].name, expectedName)) return false;\n" ~
-		"\t}\n" ~
-		"\treturn true;\n" ~
-		"}\n\n"
-	);
+		"\t}\n"
+	)) return false;
+	immutable fieldCount = fp.dynarray.size(grammar.fields);
+	if (fieldCount > 0) {
+		if (!fp.string.append(output, "\tif (fp.dynarray.size(compiled.fields) < ") || !appendDecimal(output, fieldCount) || !fp.string.append(output, ") return false;\n\tstatic immutable string[") || !appendDecimal(output, fieldCount) || !fp.string.append(output, "] expectedFields = [\n"))
+			return false;
+		foreach (i; 0 .. fieldCount) {
+			if (!fp.string.append(output, "\t\t") || !appendEscapedDString(output, fp.string.slice(grammar.fields[i])) || !fp.string.append(output, ",\n"))
+				return false;
+		}
+		if (!fp.string.append(output,
+			"\t];\n" ~
+			"\tforeach (i, expectedField; expectedFields) {\n" ~
+			"\t\tif (!fp.string.equal(compiled.fields[i], expectedField)) return false;\n" ~
+			"\t}\n"
+		)) return false;
+	}
+	return fp.string.append(output, "\treturn true;\n}\n\n");
 }
 
 // bounded: depth is capped at `maxCollectDepth`
@@ -377,6 +417,12 @@ private bool collectDirectRuleRefs(ref const parse.grammar.Grammar grammar, pars
 		case parse.grammar.ExprKind.cut:
 		case parse.grammar.ExprKind.labeledFail:
 		case parse.grammar.ExprKind.lexicalHook:
+		case parse.grammar.ExprKind.never:
+		case parse.grammar.ExprKind.backref:
+		case parse.grammar.ExprKind.layoutOp:
+		case parse.grammar.ExprKind.failMessage:
+		case parse.grammar.ExprKind.namedHook:
+		case parse.grammar.ExprKind.reservedWord:
 			return true;
 		case parse.grammar.ExprKind.ruleRef:
 			foreach (i; 0 .. fp.dynarray.size(refs))
@@ -391,6 +437,9 @@ private bool collectDirectRuleRefs(ref const parse.grammar.Grammar grammar, pars
 		case parse.grammar.ExprKind.zeroOrMore:
 		case parse.grammar.ExprKind.oneOrMore:
 		case parse.grammar.ExprKind.token:
+		case parse.grammar.ExprKind.capture:
+		case parse.grammar.ExprKind.contextScope:
+		case parse.grammar.ExprKind.field:
 			return collectDirectRuleRefs(grammar, node.first, refs, depth + 1);
 		case parse.grammar.ExprKind.andPredicate:
 		case parse.grammar.ExprKind.notPredicate:
@@ -408,16 +457,55 @@ private bool collectDirectRuleRefs(ref const parse.grammar.Grammar grammar, pars
 	}
 }
 
+private struct FieldRefEntry {
+	parse.grammar.FieldId fieldId = parse.grammar.invalidField;
+	parse.grammar.RuleId targetRule = parse.grammar.invalidRule;
+	bool homogeneousRule = false;
+}
+
+// bounded: depth is capped at `maxCollectDepth`
+private bool collectDirectFields(ref const parse.grammar.Grammar grammar, parse.grammar.ExprId exprId, ref fp.dynarray.DynamicArray!FieldRefEntry fields, size_t depth) @trusted {
+	if (exprId == parse.grammar.invalidExpr || depth >= maxCollectDepth) return true;
+	const node = grammar.expressions[exprId];
+	if (node.kind == parse.grammar.ExprKind.field) {
+		const inner = grammar.expressions[node.first];
+		immutable directRule = inner.kind == parse.grammar.ExprKind.ruleRef ? inner.first : parse.grammar.invalidRule;
+		foreach (i; 0 .. fp.dynarray.size(fields)) {
+			if (fields[i].fieldId == cast(parse.grammar.FieldId) node.second) {
+				if (!fields[i].homogeneousRule || fields[i].targetRule != directRule) {
+					fields[i].homogeneousRule = false;
+					fields[i].targetRule = parse.grammar.invalidRule;
+				}
+				return true;
+			}
+		}
+		return fp.dynarray.pushBack(fields, FieldRefEntry(cast(parse.grammar.FieldId) node.second, directRule, directRule != parse.grammar.invalidRule));
+	}
+	if (node.kind == parse.grammar.ExprKind.optional || node.kind == parse.grammar.ExprKind.zeroOrMore || node.kind == parse.grammar.ExprKind.oneOrMore || node.kind == parse.grammar.ExprKind.capture || node.kind == parse.grammar.ExprKind.contextScope)
+		return collectDirectFields(grammar, node.first, fields, depth + 1);
+	if (node.kind == parse.grammar.ExprKind.recover)
+		return collectDirectFields(grammar, node.first, fields, depth + 1) && collectDirectFields(grammar, node.third, fields, depth + 1);
+	if (node.kind == parse.grammar.ExprKind.sequence || node.kind == parse.grammar.ExprKind.choice) {
+		foreach (i; 0 .. node.second)
+			if (!collectDirectFields(grammar, grammar.children[node.first + i], fields, depth + 1)) return false;
+	}
+	return true;
+}
+
+private ubyte operatorArity(parse.grammar.OperatorKind kind) {
+	if (kind == parse.grammar.OperatorKind.prefix || kind == parse.grammar.OperatorKind.postfix) return 1;
+	if (kind == parse.grammar.OperatorKind.ternary) return 3;
+	return 2;
+}
+
 private ubyte prattArityForRule(ref const parse.grammar.Grammar grammar, parse.grammar.RuleId ruleId) @trusted {
 	foreach (i; 0 .. fp.dynarray.size(grammar.prattRuleOps)) {
 		if (grammar.prattRuleOps[i].resultRuleId != ruleId) continue;
-		immutable kind = grammar.prattRuleOps[i].kind;
-		return (kind == parse.grammar.OperatorKind.prefix || kind == parse.grammar.OperatorKind.postfix) ? 1 : 2;
+		return operatorArity(grammar.prattRuleOps[i].kind);
 	}
 	foreach (i; 0 .. fp.dynarray.size(grammar.prattOperators)) {
 		if (grammar.prattOperators[i].resultRuleId != ruleId) continue;
-		immutable kind = grammar.prattOperators[i].kind;
-		return (kind == parse.grammar.OperatorKind.prefix || kind == parse.grammar.OperatorKind.postfix) ? 1 : 2;
+		return operatorArity(grammar.prattOperators[i].kind);
 	}
 	return 0;
 }
@@ -428,14 +516,59 @@ private bool appendParts(size_t count)(ref fp.string.String target, const(char)[
 	return true;
 }
 
-private bool emitChildAccessors(ref fp.string.String output, ref const parse.grammar.Grammar grammar, CodegenOptions options, parse.grammar.RuleId ruleId, const(char)[] baseName, ref const fp.dynarray.DynamicArray!(fp.string.String) ruleEnumNames, ref const fp.dynarray.DynamicArray!(fp.string.String) nodeBaseNames) @trusted {
+private bool emitFieldAccessors(ref fp.string.String output, ref const parse.grammar.Grammar grammar, parse.grammar.RuleId ruleId, const(char)[] baseName, ref const fp.dynarray.DynamicArray!(parse.grammar.RuleId) emittedRules, ref const fp.dynarray.DynamicArray!(fp.string.String) ruleEnumNames, ref const fp.dynarray.DynamicArray!(fp.string.String) nodeBaseNames, ref const fp.dynarray.DynamicArray!(fp.string.String) fieldEnumNames) @trusted {
+	fp.dynarray.DynamicArray!FieldRefEntry fields;
+	scope(exit) fp.dynarray.free(fields);
+	if (!collectDirectFields(grammar, grammar.rules[ruleId].bodyExpr, fields, 0)) return false;
+	foreach (i; 0 .. fp.dynarray.size(fields)) {
+		immutable entry = fields[i];
+		const fieldEnum = fp.string.slice(fieldEnumNames[entry.fieldId]);
+		bool collides = false;
+		foreach (j; 0 .. fp.dynarray.size(emittedRules)) {
+			if (fp.string.equal(ruleEnumNames[emittedRules[j]], fieldEnum)) {
+				collides = true;
+				break;
+			}
+		}
+		const(char)[] fnSuffix = collides ? "FieldOf" : "Of";
+		const(char)[] countSuffix = collides ? "FieldCountOf" : "CountOf";
+		if (entry.homogeneousRule && entry.targetRule < fp.dynarray.size(nodeBaseNames)) {
+			const targetBase = fp.string.slice(nodeBaseNames[entry.targetRule]);
+			if (!appendParts(output, [
+				"/// Returns the `occurrence`-th `", fieldEnum, "` field child (`", targetBase, "Node`) of `node`.\n",
+				targetBase, "Node ", fieldEnum, fnSuffix, "(ref const ecrs.context.Context store, ", baseName, "Node node, size_t occurrence = 0) @trusted {\n",
+				"\treturn ", targetBase, "Node(parse.cst.findChildByField(store, node.entity, cast(parse.grammar.FieldId) FieldId.", fieldEnum, ", occurrence));\n",
+				"}\n\n",
+			])) return false;
+		} else {
+			if (!appendParts(output, [
+				"/// Returns the `occurrence`-th `", fieldEnum, "` field child entity of `node`.\n",
+				"ecrs.registry.EntityId ", fieldEnum, fnSuffix, "(ref const ecrs.context.Context store, ", baseName, "Node node, size_t occurrence = 0) @trusted {\n",
+				"\treturn parse.cst.findChildByField(store, node.entity, cast(parse.grammar.FieldId) FieldId.", fieldEnum, ", occurrence);\n",
+				"}\n\n",
+			])) return false;
+		}
+		if (!appendParts(output, [
+			"/// Counts direct `", fieldEnum, "` field children of `node`.\n",
+			"size_t ", fieldEnum, countSuffix, "(ref const ecrs.context.Context store, ", baseName, "Node node) @trusted {\n",
+			"\treturn parse.cst.countChildrenByField(store, node.entity, cast(parse.grammar.FieldId) FieldId.", fieldEnum, ");\n",
+			"}\n\n",
+		])) return false;
+	}
+	return true;
+}
+
+private bool emitChildAccessors(ref fp.string.String output, ref const parse.grammar.Grammar grammar, CodegenOptions options, parse.grammar.RuleId ruleId, const(char)[] baseName, ref const fp.dynarray.DynamicArray!(fp.string.String) ruleEnumNames, ref const fp.dynarray.DynamicArray!(fp.string.String) nodeBaseNames, ref const fp.dynarray.DynamicArray!(fp.string.String) fieldEnumNames) @trusted {
 	fp.dynarray.DynamicArray!(parse.grammar.RuleId) childRefs;
 	scope(exit) fp.dynarray.free(childRefs);
 	if (!collectDirectRuleRefs(grammar, grammar.rules[ruleId].bodyExpr, childRefs, 0)) return false;
+	fp.dynarray.DynamicArray!(parse.grammar.RuleId) emitted;
+	scope(exit) fp.dynarray.free(emitted);
 	foreach (i; 0 .. fp.dynarray.size(childRefs)) {
 		immutable childRule = childRefs[i];
 		if (options.triviaAccessors == TriviaAccessorMode.skipTrivia && grammar.rules[childRule].role == parse.grammar.RuleRole.trivia)
 			continue;
+		if (!fp.dynarray.pushBack(emitted, childRule)) return false;
 		const childBase = fp.string.slice(nodeBaseNames[childRule]);
 		const childEnum = fp.string.slice(ruleEnumNames[childRule]);
 		if (!appendParts(output, [
@@ -449,10 +582,10 @@ private bool emitChildAccessors(ref fp.string.String output, ref const parse.gra
 			"}\n\n",
 		])) return false;
 	}
-	return true;
+	return emitFieldAccessors(output, grammar, ruleId, baseName, emitted, ruleEnumNames, nodeBaseNames, fieldEnumNames);
 }
 
-private bool emitSingleNodeWrapper(ref fp.string.String output, ref const parse.grammar.Grammar grammar, CodegenOptions options, parse.grammar.RuleId ruleId, ref const fp.dynarray.DynamicArray!(fp.string.String) ruleEnumNames, ref const fp.dynarray.DynamicArray!(fp.string.String) nodeBaseNames) @trusted {
+private bool emitSingleNodeWrapper(ref fp.string.String output, ref const parse.grammar.Grammar grammar, CodegenOptions options, parse.grammar.RuleId ruleId, ref const fp.dynarray.DynamicArray!(fp.string.String) ruleEnumNames, ref const fp.dynarray.DynamicArray!(fp.string.String) nodeBaseNames, ref const fp.dynarray.DynamicArray!(fp.string.String) fieldEnumNames) @trusted {
 	const baseName = fp.string.slice(nodeBaseNames[ruleId]);
 	const enumName = fp.string.slice(ruleEnumNames[ruleId]);
 	const rawName = fp.string.slice(grammar.rules[ruleId].name);
@@ -486,15 +619,30 @@ private bool emitSingleNodeWrapper(ref fp.string.String output, ref const parse.
 			"\treturn prattOperandAt(grammar, store, node.entity, 1);\n",
 			"}\n\n",
 		])) return false;
+	} else if (arity == 3) {
+		if (!appendParts(output, [
+			"/// Returns the first operand child entity of ternary `node`.\n",
+			"ecrs.registry.EntityId firstOperandOf(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ", baseName, "Node node) @trusted {\n",
+			"\treturn prattOperandAt(grammar, store, node.entity, 0);\n",
+			"}\n\n",
+			"/// Returns the second operand child entity of ternary `node`.\n",
+			"ecrs.registry.EntityId secondOperandOf(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ", baseName, "Node node) @trusted {\n",
+			"\treturn prattOperandAt(grammar, store, node.entity, 1);\n",
+			"}\n\n",
+			"/// Returns the third operand child entity of ternary `node`.\n",
+			"ecrs.registry.EntityId thirdOperandOf(ref const parse.grammar.CompiledGrammar grammar, ref const ecrs.context.Context store, ", baseName, "Node node) @trusted {\n",
+			"\treturn prattOperandAt(grammar, store, node.entity, 2);\n",
+			"}\n\n",
+		])) return false;
 	}
 	if (arity > 0 || grammar.rules[ruleId].role == parse.grammar.RuleRole.token || grammar.rules[ruleId].role == parse.grammar.RuleRole.trivia)
 		return true;
-	return emitChildAccessors(output, grammar, options, ruleId, baseName, ruleEnumNames, nodeBaseNames);
+	return emitChildAccessors(output, grammar, options, ruleId, baseName, ruleEnumNames, nodeBaseNames, fieldEnumNames);
 }
 
-private bool emitNodeWrappers(ref fp.string.String output, ref const parse.grammar.Grammar grammar, CodegenOptions options, ref const fp.dynarray.DynamicArray!(fp.string.String) ruleEnumNames, ref const fp.dynarray.DynamicArray!(fp.string.String) nodeTypeNames) @trusted {
+private bool emitNodeWrappers(ref fp.string.String output, ref const parse.grammar.Grammar grammar, CodegenOptions options, ref const fp.dynarray.DynamicArray!(fp.string.String) ruleEnumNames, ref const fp.dynarray.DynamicArray!(fp.string.String) nodeTypeNames, ref const fp.dynarray.DynamicArray!(fp.string.String) fieldEnumNames) @trusted {
 	foreach (i; 0 .. fp.dynarray.size(grammar.rules)) {
-		if (!emitSingleNodeWrapper(output, grammar, options, cast(parse.grammar.RuleId) i, ruleEnumNames, nodeTypeNames))
+		if (!emitSingleNodeWrapper(output, grammar, options, cast(parse.grammar.RuleId) i, ruleEnumNames, nodeTypeNames, fieldEnumNames))
 			return false;
 	}
 	return true;
@@ -551,7 +699,7 @@ version(unittest) static import fp.testing;
 		"  @action(calc.add)\n  | left add <- '+'\n" ~
 		"primary <- '(' ws expr ws ')' / num\n" ~
 		"@token\n@action(calc.num)\nnum <- [0-9]+\n" ~
-		"@trivia\nws <- [ \\t]*\n";
+		"@skipped\nws <- [ \\t]*\n";
 
 	auto generated = generateDBindingsFromPeg(calcPeg, CodegenOptions("calc.cst"));
 	assert(!generated.isNull, "bindings generate cleanly from Pratt + @action PEG");
@@ -601,4 +749,39 @@ version(unittest) static import fp.testing;
 		fp.testing.restoreAllocator(previous);
 		if (!partial.isNull) fp.string.free(partial.get);
 	}
+}
+
+@system unittest {
+	// Emits `FieldId` enum, typed/untyped field accessors, layout checks for fields, and ternary Pratt operand accessors.
+	static immutable string fieldPeg =
+		"@default_skip(ws)\n" ~
+		"prog <- stmt+ !.\n" ~
+		"stmt <- target:ident '=' value:expr ';' (tag:ident)*\n" ~
+		"@pratt\n" ~
+		"expr <- primary\n" ~
+		"  -- ternary:\n" ~
+		"  | ternary cond <- '?' expr ':'\n" ~
+		"  -- additive:\n" ~
+		"  | left add <- '+'\n" ~
+		"primary <- ident / num\n" ~
+		"@token\nident <- [a-z]+\n" ~
+		"@token\nnum <- [0-9]+\n" ~
+		"@skipped\nws <- [ \\t\\r\\n]*\n";
+
+	auto generated = generateDBindingsFromPeg(fieldPeg, CodegenOptions("fields.cst"));
+	assert(!generated.isNull, "bindings generate cleanly for fields and ternary Pratt");
+	scope(exit) fp.string.free(generated.get);
+
+	const code = fp.string.slice(generated.get);
+	assert(fp.string.contains(code, "enum FieldId : parse.grammar.FieldId", 0), "FieldId enum emitted");
+	assert(fp.string.contains(code, "target = 0,", 0), "target field id emitted");
+	assert(fp.string.contains(code, "value = 1,", 0), "value field id emitted");
+	assert(fp.string.contains(code, "tag = 2,", 0), "tag field id emitted");
+	assert(fp.string.contains(code, "IdentNode targetOf(", 0), "typed single-target field accessor emitted");
+	assert(fp.string.contains(code, "ExprNode valueOf(", 0), "typed expr field accessor emitted");
+	assert(fp.string.contains(code, "tagCountOf(", 0), "field count helper emitted");
+	assert(fp.string.contains(code, "firstOperandOf(", 0), "ternary Pratt firstOperandOf emitted");
+	assert(fp.string.contains(code, "secondOperandOf(", 0), "ternary Pratt secondOperandOf emitted");
+	assert(fp.string.contains(code, "thirdOperandOf(", 0), "ternary Pratt thirdOperandOf emitted");
+	assert(fp.string.contains(code, "expectedFields", 0), "verifyCompiledLayout checks field table layout");
 }

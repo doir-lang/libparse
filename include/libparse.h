@@ -171,6 +171,10 @@ PARSE_API int parse_compiled_rule_action(
 	const parse_compiled_t* compiled,
 	uint32_t rule_id,
 	parse_rule_action_info_t* out_info);
+PARSE_API uint16_t parse_compiled_field_id(
+	const parse_compiled_t* compiled,
+	const char* field_name,
+	size_t field_name_len);
 
 PARSE_API parse_actions_t* parse_actions_create(void);
 PARSE_API void parse_actions_destroy(parse_actions_t* actions);
@@ -209,6 +213,8 @@ PARSE_API void* parse_tree_ecrs_context(parse_tree_t* tree);
 PARSE_API size_t parse_tree_node_count(const parse_tree_t* tree);
 PARSE_API int parse_tree_node_info(const parse_tree_t* tree, uint32_t entity_id, parse_node_info_t* out_info);
 PARSE_API uint32_t parse_tree_child_at(const parse_tree_t* tree, uint32_t entity_id, size_t index);
+PARSE_API uint16_t parse_tree_node_field(const parse_tree_t* tree, uint32_t entity_id);
+PARSE_API uint32_t parse_tree_child_by_field(const parse_tree_t* tree, uint32_t entity_id, uint16_t field_id, size_t occurrence);
 PARSE_API uint32_t parse_tree_node_at_offset(const parse_tree_t* tree, size_t byte_offset);
 PARSE_API int parse_tree_print_lossless(const parse_tree_t* tree, char** out_text, size_t* out_len);
 
