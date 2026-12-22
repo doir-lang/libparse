@@ -97,7 +97,7 @@ typedef struct parse_node_info {
 	uint32_t child_count;
 	size_t start_byte;
 	size_t end_byte;
-	uint16_t token_kind;
+	uint16_t token_kind; /* UINT16_MAX for none, UINT16_MAX - 1 for a backtick keyword. */
 	uint8_t node_kind;
 	uint8_t flags;
 } parse_node_info_t;

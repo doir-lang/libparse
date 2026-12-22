@@ -2501,7 +2501,12 @@ private parse.grammar.ExprId lowerKeywordTerm(ref LowerContext lower, ecrs.regis
 	immutable boundary = buildWordBoundaryNot(lower, raw.startByte, result);
 	if (litExpr == parse.grammar.invalidExpr || boundary == parse.grammar.invalidExpr)
 		return parse.grammar.invalidExpr;
-	immutable created = seqOf(*lower.target, [litExpr, boundary]);
+	immutable keywordExpr = parse.grammar.exprToken(*lower.target, litExpr, parse.grammar.keywordToken);
+	if (keywordExpr == parse.grammar.invalidExpr) {
+		failLower(lower, result, raw.startByte, "allocation refused");
+		return parse.grammar.invalidExpr;
+	}
+	immutable created = seqOf(*lower.target, [keywordExpr, boundary]);
 	if (created == parse.grammar.invalidExpr) failLower(lower, result, raw.startByte, "allocation refused");
 	return created;
 }

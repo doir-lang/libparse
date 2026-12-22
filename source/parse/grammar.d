@@ -57,6 +57,9 @@ enum LabelId invalidLabel = uint.max;
 /// Sentinel indicating no explicit token kind.
 enum TokenKind invalidToken = ushort.max;
 
+/// Reserved token kind of a leaf matched by a backtick keyword; `parse.editor.collectSemanticTokens` classifies it as `SemanticKind.keyword`.
+enum TokenKind keywordToken = ushort.max - 1;
+
 /// Sentinel indicating no lexical hook.
 enum HookId noHook = ushort.max;
 
@@ -327,6 +330,7 @@ enum OpCode : ubyte {
 	matchLiteral, /// Matches `literals[operand]`.
 	matchByte, /// Matches single literal byte `cast(char) aux` (`operand` indexes `literals` for diagnostics).
 	matchTwoBytes, /// Matches two literal bytes packed in `aux` (`operand` indexes `literals` for diagnostics).
+	matchLiteralToken, /// Matches `literals[operand]` and emits it as one leaf of token kind `aux`.
 	matchByteOrJump, /// Matches single literal byte `cast(char) aux`, or jumps to `operand` without failing.
 	matchTwoBytesOrJump, /// Matches two literal bytes packed in `aux`, or jumps to `operand` without failing.
 	matchCharClass, /// Matches one UTF-8 codepoint against `charClasses[operand]`.
@@ -2462,7 +2466,7 @@ ExprId exprLexicalHook(ref Grammar grammar, HookId hookId) {
 /// Params:
 ///   grammar = Target grammar.
 ///   inner = Inner expression id.
-///   tokenKind = Token kind stored on the emitted CST leaf.
+///   tokenKind = Token kind stored on the emitted CST leaf (`keywordToken` and `invalidToken` are reserved).
 ///
 /// Returns: New `ExprId`, or `invalidExpr` on refusal.
 ///
@@ -3739,11 +3743,17 @@ private void computeFollowSets(ref const Grammar grammar, ref CompiledGrammar co
 	}
 }
 
-private const(char)[] leadingLiteral(ref const Grammar grammar, ExprId exprId) @trusted {
+// An explicit token matches exactly what its inner expression matches, so checks on matched text look through it.
+private ExprId unwrapToken(ref const Grammar grammar, ExprId exprId) @trusted {
 	const node = grammar.expressions[exprId];
+	return node.kind == ExprKind.token ? node.first : exprId;
+}
+
+private const(char)[] leadingLiteral(ref const Grammar grammar, ExprId exprId) @trusted {
+	const node = grammar.expressions[unwrapToken(grammar, exprId)];
 	if (node.kind == ExprKind.literal) return fp.string.slice(grammar.literals[node.first]);
 	if (node.kind == ExprKind.sequence && node.second > 0) {
-		const head = grammar.expressions[grammar.children[node.first]];
+		const head = grammar.expressions[unwrapToken(grammar, grammar.children[node.first])];
 		if (head.kind == ExprKind.literal) return fp.string.slice(grammar.literals[head.first]);
 	}
 	return null;
@@ -4124,7 +4134,7 @@ private bool emitPredictiveChoiceAlts(ref const Grammar grammar, ref CompiledGra
 // bounded: depth is capped at 8 hops
 private int leadingOneByte(ref const Grammar grammar, ExprId exprId, size_t depth) @trusted {
 	if (exprId == invalidExpr || depth >= 8) return -1;
-	const node = grammar.expressions[exprId];
+	const node = grammar.expressions[unwrapToken(grammar, exprId)];
 	if (node.kind == ExprKind.literal) {
 		const text = fp.string.slice(grammar.literals[node.first]);
 		return text.length > 0 ? cast(int)(cast(ubyte) text[0]) : -1;
@@ -4142,7 +4152,7 @@ private int leadingOneByte(ref const Grammar grammar, ExprId exprId, size_t dept
 // bounded: depth is capped at 8 hops
 private uint leadingTwoBytes(ref const Grammar grammar, ExprId exprId, size_t depth) @trusted {
 	if (exprId == invalidExpr || depth >= 8) return uint.max;
-	const node = grammar.expressions[exprId];
+	const node = grammar.expressions[unwrapToken(grammar, exprId)];
 	if (node.kind == ExprKind.literal) {
 		const text = fp.string.slice(grammar.literals[node.first]);
 		if (text.length < 2) return uint.max;
@@ -4854,6 +4864,11 @@ private bool emitExpr(ref const Grammar grammar, ref CompiledGrammar compiled, E
 		case ExprKind.ruleRef:
 			return emitRuleRefExpr(grammar, compiled, node.first, depth, insideToken, inChoice, committedLabel);
 		case ExprKind.token:
+			// An enclosing token already covers this text, and its leaf replaces any emitted inside it.
+			if (insideToken) return emitExpr(grammar, compiled, node.first, depth + 1, true, inChoice, committedLabel);
+			const inner = grammar.expressions[node.first];
+			if (inner.kind == ExprKind.literal)
+				return emitInstruction(compiled, OpCode.matchLiteralToken, inner.first, cast(ushort) node.second);
 			if (!emitInstruction(compiled, OpCode.openToken, node.second)) return false;
 			if (!emitExpr(grammar, compiled, node.first, depth + 1, true, inChoice, committedLabel)) return false;
 			return emitInstruction(compiled, OpCode.closeToken);
@@ -5034,7 +5049,7 @@ private bool emitZeroOrMore(ref const Grammar grammar, ref CompiledGrammar compi
 // bounded: depth is capped at 6 hops
 private bool collectAsciiLiteralChoice(ref const Grammar grammar, ExprId exprId, bool insideToken, size_t depth, ref fp.dynarray.DynamicArray!uint litIndices) @trusted {
 	if (exprId == invalidExpr || depth >= 6 || fp.dynarray.size(litIndices) >= 64) return false;
-	const node = grammar.expressions[exprId];
+	const node = grammar.expressions[unwrapToken(grammar, exprId)];
 	if (node.kind == ExprKind.literal) {
 		const text = fp.string.slice(grammar.literals[node.first]);
 		if (text.length == 0 || cast(ubyte) text[0] >= 128) return false;

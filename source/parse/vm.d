@@ -1194,6 +1194,7 @@ version (WebAssembly) {
 		TailHandler[parse.grammar.OpCode.max + 1] table = &tailFallback;
 		table[parse.grammar.OpCode.halt] = &tailHalt;
 		table[parse.grammar.OpCode.matchLiteral] = &tailMatchLiteral;
+		table[parse.grammar.OpCode.matchLiteralToken] = &tailMatchLiteralToken;
 		table[parse.grammar.OpCode.matchByte] = &tailMatchByte;
 		table[parse.grammar.OpCode.matchTwoBytes] = &tailMatchTwoBytes;
 		table[parse.grammar.OpCode.matchByteOrJump] = &tailMatchByteOrJump;
@@ -1555,6 +1556,26 @@ version (WebAssembly) {
 			}
 		}
 		return tailFailLiteral(state, codePtr, sourcePtr, codeIndex, offset, budget);
+	}
+
+	private StepStatus tailMatchLiteralToken(VmState* state, const(parse.grammar.Instruction)* codePtr, const(char)* sourcePtr, uint codeIndex, size_t offset, size_t budget) @trusted {
+		immutable instruction = codePtr[codeIndex];
+		const literal = fp.string.slice(state.literalsPtr[instruction.operand]);
+		if (offset + literal.length > state.sourceLen || sourcePtr[offset .. offset + literal.length] != literal)
+			return tailFailLiteral(state, codePtr, sourcePtr, codeIndex, offset, budget);
+		immutable nextOffset = offset + literal.length;
+		if (state.suppressEventsDepth == 0) {
+			if (state.events.count >= state.events.capacity)
+				return tailFallback(state, codePtr, sourcePtr, codeIndex, offset, budget);
+			auto slot = &state.events.items[state.events.count++];
+			slot.startByte = cast(uint) offset;
+			slot.endByte = cast(uint) nextOffset;
+			slot.ruleId = parse.grammar.invalidRule;
+			slot.tokenKind = instruction.aux;
+			slot.kind = parse.cst.EventKind.leafToken;
+			slot.flags = 0;
+		}
+		return tailDispatch(state, codePtr, sourcePtr, codeIndex + 1, nextOffset, budget);
 	}
 
 	private StepStatus tailMatchCharClass(VmState* state, const(parse.grammar.Instruction)* codePtr, const(char)* sourcePtr, uint codeIndex, size_t offset, size_t budget) @trusted {
@@ -2355,6 +2376,8 @@ private StepStatus stepInstruction(ref VmState state, parse.grammar.Instruction 
 			return StepStatus.halted;
 		case parse.grammar.OpCode.matchLiteral:
 			return execMatchLiteral(state, instruction.operand);
+		case parse.grammar.OpCode.matchLiteralToken:
+			return execMatchLiteralToken(state, instruction.operand, instruction.aux);
 		case parse.grammar.OpCode.matchByte:
 			return execMatchByte(state, cast(char) instruction.aux, instruction.operand);
 		case parse.grammar.OpCode.matchTwoBytes:
@@ -3001,6 +3024,20 @@ private StepStatus execMatchLiteral(ref VmState state, uint literalIndex) @trust
 	}
 	noteFailureAt(state, state.offset, literal);
 	return StepStatus.failed;
+}
+
+private StepStatus execMatchLiteralToken(ref VmState state, uint literalIndex, parse.grammar.TokenKind tokenKind) @trusted {
+	const literal = fp.string.slice(state.literalsSlice.ptr[literalIndex]);
+	if (!fp.string.startsWith(state.source, literal, state.offset)) {
+		noteFailureAt(state, state.offset, literal);
+		return StepStatus.failed;
+	}
+	immutable start = cast(uint) state.offset;
+	state.offset += literal.length;
+	if (!pushEvent(state, parse.cst.ParseEvent(start, cast(uint) state.offset, parse.grammar.invalidRule, tokenKind, parse.cst.EventKind.leafToken, 0)))
+		return StepStatus.failed;
+	++state.instructionIndex;
+	return StepStatus.continued;
 }
 
 pragma(inline, true)
@@ -4303,7 +4340,7 @@ private bool tryBoundedTypoRepair(ref VmState state) @trusted {
 	if (state.instructionIndex >= state.codeSlice.length) return false;
 	immutable instruction = state.codeSlice.ptr[state.instructionIndex];
 	const(char)[] expected;
-	if (instruction.opcode == parse.grammar.OpCode.matchLiteral || instruction.opcode == parse.grammar.OpCode.matchByte || instruction.opcode == parse.grammar.OpCode.matchTwoBytes || instruction.opcode == parse.grammar.OpCode.matchByteToken)
+	if (instruction.opcode == parse.grammar.OpCode.matchLiteral || instruction.opcode == parse.grammar.OpCode.matchLiteralToken || instruction.opcode == parse.grammar.OpCode.matchByte || instruction.opcode == parse.grammar.OpCode.matchTwoBytes || instruction.opcode == parse.grammar.OpCode.matchByteToken)
 		expected = fp.string.slice(state.literalsSlice.ptr[instruction.operand]);
 	else
 		return false;
@@ -5580,4 +5617,32 @@ version(unittest) {
 		assert(leaves[1].tokenKind == 7, "the middle leaf carries the token kind");
 		assert(leaves[1].byteLength == 3, "the token covers the word");
 	}
+}
+
+@system unittest {
+	// A misspelled backtick keyword is still repaired like a plain literal.
+	static import parse.peg;
+	static immutable string pegSource = "@default_skip(ws)\nprogram <- statement+ !.\n@top\nstatement <- `begin` name ^ `end` ';'\n@token\nname <- !<reserved> [a-z]+\n@skipped\nws <- [ ]*\n";
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, pegSource);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "keyword grammar loads");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "keyword grammar compiles");
+
+	auto good = parseDocument(compiled, "begin alpha end;");
+	scope(exit) free(good);
+	assert(good.ok, "correct keywords parse");
+	size_t keywordCount = 0;
+	foreach (leaf; parse.cst.documentTokensOf(good.tree.store, good.tree.root))
+		if (leaf.tokenKind == parse.grammar.keywordToken) ++keywordCount;
+	assert(keywordCount == 2, "both keywords have their own leaf");
+
+	auto misspelled = parseDocument(compiled, "begin alpha ebd;");
+	scope(exit) free(misspelled);
+	assert(!misspelled.ok, "misspelled keyword is an error");
+	assert(misspelled.errorCount == 1, "misspelled keyword is repaired with one diagnostic");
+	assert(parse.cst.validateInvariants(misspelled.tree.store, misspelled.tree.root), "repaired tree satisfies all invariants");
 }

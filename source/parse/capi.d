@@ -58,7 +58,7 @@ extern(C) struct ParseNodeInfo {
 	uint child_count; /// Number of ordered CST child entities.
 	size_t start_byte; /// Inclusive UTF-8 start byte offset.
 	size_t end_byte; /// Exclusive UTF-8 end byte offset.
-	ushort token_kind; /// Leaf token kind, or `UINT16_MAX`.
+	ushort token_kind; /// Leaf token kind, `UINT16_MAX - 1` for a backtick keyword, or `UINT16_MAX`.
 	ubyte node_kind; /// `parse.cst.NodeKind` discriminator.
 	ubyte flags; /// `parse.cst.NodeFlag` bitmask.
 }

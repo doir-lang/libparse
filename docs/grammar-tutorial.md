@@ -89,7 +89,7 @@ You can place `@` annotations immediately above any rule definition in `.peg` te
 | `@extend(expr, fixity, anchor)` | Injects a rule as an operator into an existing `@pratt` rule from anywhere (including another `.peg` file), anchored by `top`, `bottom`, `same: target`, `above: target`, or `below: target`. |
 | `@skip`, `@skip(ws)`, `@skip(none)` | Enables or disables automatic whitespace skipping between sequence terms inside a single rule (bare `@skip` uses the active `@default_skip` or first `@skipped` rule; `@skip(none)` opts a rule out of `@default_skip(ws)`). |
 | `@expect("label")` | Supplies a human-readable expected description for syntax diagnostics whenever the rule fails (for example `@expect("an identifier")`). |
-| `@keyword` | Registers the rule's literal(s) in the `<reserved>` keyword set and enforces a `@word(...)` boundary automatically. |
+| `@keyword` | Registers the rule's literal(s) in the `<reserved>` keyword set, enforces a `@word(...)` boundary automatically, and implies `@semantic(keyword)` unless the rule has its own `@semantic(...)`. |
 | `@align`, `@indent` | Opens a backtrackable column-layout scope on rule entry (`@align` records the current column; `@indent` requires column strictly greater than the enclosing indent) and automatically emits `FoldingKind.block` folding ranges in `parse.editor`. |
 | `@with(flag)`, `@without(flag)` | Enables or disables a named scoped mode flag for the duration of the rule, queried via `<if(flag)>` and `<unless(flag)>` (useful for suspending indentation inside `( ... )` or `[ ... ]`). |
 | `@hook(name)` | Binds the rule to a registered `LexicalHookFn` or backtrack-safe `ContextHookFn` validated at `compileGrammar` time. |
@@ -390,6 +390,12 @@ On `"let return_val = yield;"`:
 - `` `let` `` matches `let` (followed by space, not `IdentCont`).
 - `ident` accepts `return_val` (`return` is followed by `_`, which IS in `IdentCont`, so `<reserved>` does not reject it).
 - `ident` rejects `yield` because `@keyword` registered `"yield"` in `<reserved>`.
+
+Backtick keywords are also highlighted: each one is its own CST leaf with the reserved token kind `parse.grammar.keywordToken`, which `parse.editor.collectSemanticTokens` reports as `SemanticKind.keyword`.
+Inside a rule that has its own `@semantic(...)` kind, that kind covers the keyword instead.
+
+`@keyword` likewise implies `@semantic(keyword)`, so the rule is highlighted as a keyword without a second annotation.
+An explicit `@semantic(...)` on the same rule wins in either order, and `@semantic(none)` turns the highlighting off.
 
 You can also use `<reserved>` positively (without `!`) when a grammar needs to match any reserved word explicitly.
 If `@word(...)` is omitted, the word-continuation class defaults to `[A-Za-z0-9_]`.
@@ -1066,7 +1072,7 @@ Because `parse.query.ParseEngine` embeds `ecrs.query.QueryEngine` at offset 0:
 | `!.` | End of input |
 | `.` | Any single UTF-8 codepoint |
 | `'abc'`, `"abc"`, `'abc'i` | Exact or ASCII case-insensitive literal with escapes (`\n`, `\t`, `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\\`, `\'`, `\"`) |
-| `` `kw` ``, `@word(Rule)`, `@keyword`, `<reserved>` | Word-bounded keyword literal and auto-collected reserved keyword set |
+| `` `kw` ``, `@word(Rule)`, `@keyword`, `<reserved>` | Word-bounded keyword literal (highlighted as a keyword) and auto-collected reserved keyword set |
 | `[a-z0-9]`, `[^"\n]`, `[a-z -- aeiou]`, `\p{XID_Start}`, `\P{White_Space}` | Character class, class subtraction (`--`), or O(1) built-in Unicode property |
 | `field:expr` | Named CST child field (`SyntaxNode.fieldId`) |
 | `$name = expr`, `<push($name, e)>`, `$name`, `i$name`, `<scope(e)>` | Backtrackable scoped captures and exact / case-insensitive backreferences |

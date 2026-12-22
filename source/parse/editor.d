@@ -161,7 +161,7 @@ std.typecons.Nullable!(fp.string.String) renderDiagnostics(const(char)[] filenam
 
 // --- transport-free LSP queries ----------------------------------------------
 
-/// Collects ordered semantic tokens from the ECRS CST rooted at `root` based on rule `SemanticKind` and comment trivia.
+/// Collects ordered semantic tokens from the ECRS CST rooted at `root` based on rule `SemanticKind`, backtick keywords, and comment trivia.
 /// Release the returned array with `fp.dynarray.free`.
 ///
 /// Params:
@@ -535,27 +535,26 @@ private bool emitSemanticSpan(const(char)[] source, ref const fp.dynarray.Dynami
 	return fp.dynarray.pushBack(tokens, SemanticToken(startByte, byteLength, position.line, position.column, kind, 0));
 }
 
+private parse.grammar.SemanticKind leafSemanticKind(ref const parse.grammar.CompiledGrammar grammar, parse.cst.TokenEntry entry) @trusted {
+	if (entry.tokenKind == parse.grammar.keywordToken) return parse.grammar.SemanticKind.keyword;
+	return entry.ruleId < fp.dynarray.size(grammar.rules) ? grammar.rules[entry.ruleId].semanticKind : parse.grammar.SemanticKind.none;
+}
+
 private bool collectSemanticFromFlatTokens(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, const(parse.cst.TokenEntry)[] docTokens, ref fp.dynarray.DynamicArray!SemanticToken tokens) @trusted {
-	immutable ruleCount = fp.dynarray.size(grammar.rules);
-	const rulesPtr = grammar.rules.ptr;
 	foreach (entry; docTokens) {
-		if (entry.ruleId >= ruleCount || entry.byteLength == 0) continue;
-		immutable kind = rulesPtr[entry.ruleId].semanticKind;
-		if (kind == parse.grammar.SemanticKind.none) continue;
+		immutable kind = leafSemanticKind(grammar, entry);
 		if (!emitSemanticSpan(source, lineStarts, entry.startByte, entry.byteLength, kind, tokens)) return false;
 	}
 	return true;
 }
 
-private bool emitSemanticTokenRange(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, const(parse.cst.TokenEntry)[] docTokens, size_t startIndex, size_t endIndex, ref fp.dynarray.DynamicArray!SemanticToken tokens) @trusted {
+// A keyword leaf inside a rule that has its own kind is skipped, because the span of that rule already covers it.
+private bool emitSemanticTokenRange(ref const parse.grammar.CompiledGrammar grammar, const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, const(parse.cst.TokenEntry)[] docTokens, size_t startIndex, size_t endIndex, parse.grammar.SemanticKind enclosingKind, ref fp.dynarray.DynamicArray!SemanticToken tokens) @trusted {
 	if (docTokens.length == 0 || startIndex >= endIndex || endIndex > docTokens.length) return true;
-	immutable ruleCount = fp.dynarray.size(grammar.rules);
-	const rulesPtr = grammar.rules.ptr;
 	foreach (index; startIndex .. endIndex) {
 		immutable entry = docTokens[index];
-		if (entry.ruleId >= ruleCount || entry.byteLength == 0) continue;
-		immutable kind = rulesPtr[entry.ruleId].semanticKind;
-		if (kind == parse.grammar.SemanticKind.none) continue;
+		if (enclosingKind != parse.grammar.SemanticKind.none && entry.tokenKind == parse.grammar.keywordToken) continue;
+		immutable kind = leafSemanticKind(grammar, entry);
 		if (!emitSemanticSpan(source, lineStarts, entry.startByte, entry.byteLength, kind, tokens)) return false;
 	}
 	return true;
@@ -577,14 +576,14 @@ private bool collectSemanticFromTree(ref const parse.grammar.CompiledGrammar gra
 	immutable tokenEnd = cast(size_t) node.firstToken + node.tokenCount;
 	foreach (child; parse.cst.childrenOf(store, entity)) {
 		immutable childNode = parse.cst.syntaxNodeOf(store, child);
-		if (!emitSemanticTokenRange(grammar, source, lineStarts, docTokens, tokenCursor, childNode.firstToken, tokens))
+		if (!emitSemanticTokenRange(grammar, source, lineStarts, docTokens, tokenCursor, childNode.firstToken, kind, tokens))
 			return false;
 		if (!collectSemanticFromTree(grammar, store, source, lineStarts, docTokens, child, tokens, depth + 1))
 			return false;
 		immutable childEnd = cast(size_t) childNode.firstToken + childNode.tokenCount;
 		if (childEnd > tokenCursor) tokenCursor = childEnd;
 	}
-	return emitSemanticTokenRange(grammar, source, lineStarts, docTokens, tokenCursor, tokenEnd, tokens);
+	return emitSemanticTokenRange(grammar, source, lineStarts, docTokens, tokenCursor, tokenEnd, kind, tokens);
 }
 
 private bool emitFoldIfMultiline(const(char)[] source, ref const fp.dynarray.DynamicArray!size_t lineStarts, size_t startByte, size_t endByte, FoldingKind kind, ref fp.dynarray.DynamicArray!FoldingRange ranges) @trusted {
@@ -760,6 +759,73 @@ version(unittest) {
 	scope(exit) fp.string.free(rendered.get);
 	assert(fp.string.contains(rendered.get, "D001", 0), "rendered output includes diagnostic code");
 	assert(fp.string.contains(rendered.get, "broken.doir", 0), "rendered output includes filename");
+}
+
+@system unittest { // `@keyword` implies `@semantic(keyword)` unless the rule names another kind, in either annotation order
+	static immutable string pegSource =
+		"@default_skip(ws)\n"
+		~ "program <- plain overridden_before overridden_after silent !.\n"
+		~ "@keyword\nplain <- 'if' / 'while'\n"
+		~ "@semantic(type)\n@keyword\noverridden_before <- 'int'\n"
+		~ "@keyword\n@semantic(operator)\noverridden_after <- 'and'\n"
+		~ "@keyword\n@semantic(none)\nsilent <- 'end'\n"
+		~ "@skipped\nws <- [ ]*\n";
+	parse.grammar.Grammar grammar;
+	scope(exit) parse.grammar.free(grammar);
+	auto loaded = parse.peg.parsePegInto(grammar, pegSource);
+	scope(exit) parse.peg.free(loaded);
+	assert(loaded.ok, "keyword grammar loads");
+	auto compiled = parse.grammar.compileGrammar(grammar);
+	scope(exit) parse.grammar.free(compiled);
+	assert(compiled.ok, "keyword grammar compiles");
+	auto parsed = parse.vm.parseDocument(compiled, "while int and end");
+	scope(exit) parse.vm.free(parsed);
+	assert(parsed.ok, "keyword sample parses");
+	auto tokens = collectSemanticTokens(compiled, parsed.tree.store, parsed.tree.root);
+	scope(exit) fp.dynarray.free(tokens);
+	assert(fp.dynarray.size(tokens) == 3, "`@semantic(none)` suppresses the implied keyword token");
+	assert(tokens[0].kind == parse.grammar.SemanticKind.keyword, "`@keyword` alone classifies as a keyword");
+	assert(tokens[0].startByte == 0, "keyword token starts at the word");
+	assert(tokens[0].byteLength == "while".length, "keyword token excludes the skipped whitespace");
+	assert(tokens[1].kind == parse.grammar.SemanticKind.type, "`@semantic` written before `@keyword` wins");
+	assert(tokens[2].kind == parse.grammar.SemanticKind.operator_, "`@semantic` written after `@keyword` wins");
+}
+
+@system unittest { // backtick keywords are keyword tokens in flat, structural, and Pratt grammars, and never merge with a neighbouring literal or overlap an enclosing kind
+	static immutable string pegSource =
+		"@word(continuation)\n@default_skip(ws)\n"
+		~ "program <- statement+ !.\n"
+		~ "statement <- '(' `if` expression ')' / `let` identifier ';' / named\n"
+		~ "@keyword\nnamed <- `end`\n"
+		~ "@pratt\nexpression <- identifier\n  -- conjunction:\n  | left and <- `and`\n"
+		~ "@token\nidentifier <- !<reserved> [a-z]+\n"
+		~ "@token\ncontinuation <- [a-z]\n"
+		~ "@skipped\nws <- [ ]*\n";
+	static immutable string text = "(if a and b) let letter; end";
+	static immutable string[4] expected = ["if", "and", "let", "end"];
+	foreach (withStructuralKind; 0 .. 2) {
+		parse.grammar.Grammar grammar;
+		scope(exit) parse.grammar.free(grammar);
+		auto loaded = parse.peg.parsePegInto(grammar, pegSource);
+		scope(exit) parse.peg.free(loaded);
+		assert(loaded.ok, "backtick grammar loads");
+		// Without a structural kind, the collector reads the flat token stream instead of walking the tree.
+		if (withStructuralKind == 0)
+			parse.grammar.setRuleSemantic(grammar, parse.grammar.findRule(grammar, "named"), parse.grammar.SemanticKind.none);
+		auto compiled = parse.grammar.compileGrammar(grammar);
+		scope(exit) parse.grammar.free(compiled);
+		assert(compiled.ok, "backtick grammar compiles");
+		auto parsed = parse.vm.parseDocument(compiled, text);
+		scope(exit) parse.vm.free(parsed);
+		assert(parsed.ok, "backtick sample parses");
+		auto tokens = collectSemanticTokens(compiled, parsed.tree.store, parsed.tree.root);
+		scope(exit) fp.dynarray.free(tokens);
+		assert(fp.dynarray.size(tokens) == expected.length, "each keyword yields exactly one token");
+		foreach (i, word; expected) {
+			assert(tokens[i].kind == parse.grammar.SemanticKind.keyword, "backtick keyword is classified as a keyword");
+			assert(text[tokens[i].startByte .. tokens[i].startByte + tokens[i].byteLength] == word, "token covers exactly the keyword");
+		}
+	}
 }
 
 @system unittest { // recursive @skipped @semantic(comment) emits one semantic token and fold across nested block comments
